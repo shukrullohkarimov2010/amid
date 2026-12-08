@@ -1,0 +1,93 @@
+<?php
+
+use App\Services\Analytics\MartRefresher;
+use Illuminate\Support\Facades\Schedule;
+
+/*
+|--------------------------------------------------------------------------
+| Console Routes (Расписание задач)
+|--------------------------------------------------------------------------
+|
+| ТЗ v2.1 — Раздел 6.3: Ночная выгрузка 1С → ClickHouse
+|
+*/
+
+// Ежедневная ночная выгрузка из 1С в ClickHouse в 03:00
+Schedule::command('etl:1c-to-clickhouse')
+    ->dailyAt('03:00')
+    ->withoutOverlapping()
+    ->runInBackground()
+    ->sendOutputTo(storage_path('logs/etl-1c.log'));
+
+// Данные «почти в реальном времени»: каждые пять минут подтягиваются свежие
+// продажи, остатки и номенклатура подключённой базы. Полная перезагрузка
+// ниже и кнопка «Загрузить данные» остаются: они заменяют витрину целиком.
+// Обновление само пропускается, если идёт полная загрузка или витрина
+// выгружена из другой базы, и записывает причину в журнал.
+Schedule::command('mart:refresh')
+    ->everyFiveMinutes()
+    ->when(fn (): bool => (bool) config('one-c.auto_refresh', true))
+    ->withoutOverlapping(10)
+    ->runInBackground()
+    ->sendOutputTo(storage_path('logs/mart-refresh.log'));
+
+// Розничная база на MS SQL Server: полная загрузка (чеки за 30 дней, справочники, остатки)
+// каждую ночь. Идёт около часа, поэтому ночью и по своему замку: обновление остатков днём
+// (mart:refresh) её не перебивает. Для остальных баз эта задача ничего не делает.
+Schedule::command('mart:sync')
+    ->timezone((string) config('one-c.sqlserver.timezone', 'Asia/Dushanbe'))
+    ->dailyAt((string) config('one-c.sqlserver.full_load_at', '02:00'))
+    ->when(fn (): bool => (bool) config('one-c.auto_refresh', true) && MartRefresher::connectedToSqlServer())
+    ->withoutOverlapping(240)
+    ->runInBackground()
+    ->sendOutputTo(storage_path('logs/mart-sync.log'));
+
+// Еженедельная полная перезагрузка данных в воскресенье в 04:00
+Schedule::command('etl:1c-to-clickhouse --full')
+    ->weeklyOn(0, '04:00')
+    ->withoutOverlapping()
+    ->runInBackground()
+    ->sendOutputTo(storage_path('logs/etl-1c-full.log'));
+
+/*
+|--------------------------------------------------------------------------
+| Наблюдение за контуром
+|--------------------------------------------------------------------------
+|
+| Проверки идут ПОСЛЕ ночной выгрузки и в таком порядке: сначала готовность
+| контура, потом работоспособность инструментов. Порядок существенный —
+| упавшая витрина делает второй отчёт бессмысленным, и читать его пришлось бы
+| зря.
+|
+| Журналы перезаписываются (не дописываются) намеренно: нужен ответ на
+| вопрос «что сейчас», а история отказов лежит в laravel.log. Растущий
+| без предела файл отчёта никто не читает.
+|
+| Приёмка ответов (agent:evaluate) сюда не ставится: она занимает языковую
+| модель на десять минут, и запускать её ночью на боевой установке значило бы
+| отнимать модель у тех, кто работает. Её место — в проверке перед выкладкой.
+*/
+Schedule::command('analytics:preflight')
+    ->dailyAt('05:00')
+    ->withoutOverlapping()
+    ->runInBackground()
+    ->sendOutputTo(storage_path('logs/preflight.log'));
+
+// Загруженные таблицы живут ограниченное время (uploads.ttl_days), а разбор,
+// за которым давно никто не стоит, помечается неудачным.
+Schedule::command('uploads:purge')
+    ->everyTenMinutes()
+    ->withoutOverlapping()
+    ->runInBackground();
+
+// Запросы на подключение базы без ответа за 14 дней помечаются истёкшими.
+// Страницы и значок и без этого не считают просроченное живым.
+Schedule::command('db-access:expire')
+    ->hourly()
+    ->withoutOverlapping();
+
+Schedule::command('analytics:tools-selftest')
+    ->dailyAt('05:10')
+    ->withoutOverlapping()
+    ->runInBackground()
+    ->sendOutputTo(storage_path('logs/tools-selftest.log'));

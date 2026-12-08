@@ -1,0 +1,237 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\Analytics;
+
+use App\Services\Data\ClickHouseService;
+use Illuminate\Support\Facades\Cache;
+use Throwable;
+
+/**
+ * Что лежит в витрине и по какое число — для страницы «1С» администратора.
+ *
+ * Отвечает на вопрос, ради которого панель и открывают: ЕСТЬ ли в витрине данные
+ * и ДО КАКОГО ЧИСЛА. Только чтение, лёгкие агрегаты (min/max/count по таблицам),
+ * ответ запоминается на 90 секунд. Наружу не выходит ни одно исключение: сбой
+ * ClickHouse превращается в состояние «unavailable», а текст сбоя в ответ не попадает.
+ *
+ * Состояния:
+ *  - empty        — таблицы витрины пусты;
+ *  - fresh        — последняя продажа не старше двух дней;
+ *  - stale        — старше двух дней;
+ *  - unavailable  — ClickHouse не отвечает;
+ *  - unknown      — данные есть, но даты последней продажи нет.
+ */
+final class MartCoverage
+{
+    private const CACHE_KEY = 'analytics:mart-coverage';
+
+    /** Сколько секунд держится удачный ответ. */
+    private const CACHE_TTL_SECONDS = 90;
+
+    /** Недоступность держится недолго: возвращение ClickHouse должно быть видно быстро. */
+    private const UNAVAILABLE_TTL_SECONDS = 15;
+
+    /** Сколько дней отставания ещё считается свежим. */
+    public const FRESH_LAG_DAYS = 2;
+
+    public function __construct(
+        private readonly ClickHouseService $clickHouse,
+        private readonly AnalyticsSchema $schema,
+        private readonly DataFreshnessProbe $freshness,
+        private readonly MartOrigin $origin,
+    ) {}
+
+    /**
+     * @param  bool  $fresh  пропустить кэш: загрузка идёт или только что закончилась
+     * @return array{
+     *     state: string,
+     *     has_data: bool,
+     *     sales: array{first_date: string|null, last_date: string|null, rows: int|null, lag_days: int|null},
+     *     stock: array{balance_date: string|null, rows: int|null},
+     *     nomenclature_rows: int|null,
+     *     stores_rows: int|null,
+     *     loaded_at: string|null,
+     *     checked_at: string
+     * }
+     */
+    public function describe(bool $fresh = false): array
+    {
+        $cached = $fresh ? null : Cache::get(self::CACHE_KEY);
+
+        if (is_array($cached)) {
+            /** @var array<string, mixed> $cached */
+            return $cached;
+        }
+
+        $coverage = $this->measure();
+
+        Cache::put(
+            self::CACHE_KEY,
+            $coverage,
+            $coverage['state'] === 'unavailable' ? self::UNAVAILABLE_TTL_SECONDS : self::CACHE_TTL_SECONDS,
+        );
+
+        return $coverage;
+    }
+
+    /** Уже посчитанный ответ, если он в кэше; ClickHouse не трогается. */
+    public function cached(): ?array
+    {
+        $cached = Cache::get(self::CACHE_KEY);
+
+        return is_array($cached) ? $cached : null;
+    }
+
+    /** Забыть запомненное: после окончания загрузки панель должна показать новое сразу. */
+    public function forget(): void
+    {
+        Cache::forget(self::CACHE_KEY);
+    }
+
+    /**
+     * Дата последней продажи в витрине (ГГГГ-ММ-ДД) — всё, что видят остальные роли.
+     * Без счётчиков и технических деталей; нет данных или сбой — null.
+     */
+    public function dataUntil(): ?string
+    {
+        try {
+            $status = $this->freshness->probe();
+        } catch (Throwable) {
+            return null;
+        }
+
+        if (! ($status['available'] ?? false)) {
+            return null;
+        }
+
+        return $this->day($status['sales_last_date'] ?? null);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function measure(): array
+    {
+        $checkedAt = now()->toIso8601String();
+
+        try {
+            $sales = $this->freshness->measureNow();
+        } catch (Throwable) {
+            return $this->unavailable($checkedAt);
+        }
+
+        if (! ($sales['available'] ?? false)) {
+            return $this->unavailable($checkedAt);
+        }
+
+        $counts = $this->counts();
+        $salesRows = isset($sales['sales_rows']) ? (int) $sales['sales_rows'] : null;
+        $lastDate = $this->day($sales['sales_last_date'] ?? null);
+        $lag = isset($sales['lag_days']) ? (int) $sales['lag_days'] : null;
+
+        $hasData = ($salesRows ?? 0) > 0
+            || ($counts['stock'] ?? 0) > 0
+            || ($counts['nomenclature'] ?? 0) > 0
+            || ($counts['stores'] ?? 0) > 0;
+
+        $state = match (true) {
+            ! $hasData => 'empty',
+            $lastDate === null || $lag === null => 'unknown',
+            $lag <= self::FRESH_LAG_DAYS => 'fresh',
+            default => 'stale',
+        };
+
+        return [
+            'state' => $state,
+            'has_data' => $hasData,
+            'sales' => [
+                'first_date' => $this->day($sales['sales_first_date'] ?? null),
+                'last_date' => $lastDate,
+                'rows' => $salesRows,
+                'lag_days' => $lag,
+            ],
+            'stock' => [
+                'balance_date' => $this->day($sales['stock_balance_date'] ?? null),
+                'rows' => $counts['stock'],
+            ],
+            'nomenclature_rows' => $counts['nomenclature'],
+            'stores_rows' => $counts['stores'],
+            'loaded_at' => $this->loadedAt(),
+            'checked_at' => $checkedAt,
+        ];
+    }
+
+    /**
+     * Число строк справочников и остатков одним запросом.
+     *
+     * Сбой здесь не делает витрину недоступной: продажи уже прочитаны, а число
+     * строк справочника — вторичное. Неизвестное остаётся null и показывается прочерком.
+     *
+     * @return array{stock: int|null, nomenclature: int|null, stores: int|null}
+     */
+    private function counts(): array
+    {
+        $database = (string) config('services.clickhouse.database', 'analytics');
+
+        try {
+            $rows = $this->clickHouse->readQuery(sprintf(
+                'SELECT (SELECT count() FROM %s) AS stock_rows, (SELECT count() FROM %s) AS nomenclature_rows, (SELECT count() FROM %s.stores) AS stores_rows',
+                $this->schema->qualifiedName(AnalyticsSchema::TABLE_STOCK),
+                $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
+                $database,
+            ));
+        } catch (Throwable) {
+            return ['stock' => null, 'nomenclature' => null, 'stores' => null];
+        }
+
+        $row = $rows[0] ?? [];
+
+        return [
+            'stock' => isset($row['stock_rows']) ? (int) $row['stock_rows'] : null,
+            'nomenclature' => isset($row['nomenclature_rows']) ? (int) $row['nomenclature_rows'] : null,
+            'stores' => isset($row['stores_rows']) ? (int) $row['stores_rows'] : null,
+        ];
+    }
+
+    private function loadedAt(): ?string
+    {
+        try {
+            $recorded = $this->origin->recorded();
+        } catch (Throwable) {
+            return null;
+        }
+
+        $finished = $recorded['finished_at'] ?? null;
+
+        return is_string($finished) && $finished !== '' ? $finished : null;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function unavailable(string $checkedAt): array
+    {
+        return [
+            'state' => 'unavailable',
+            'has_data' => false,
+            'sales' => ['first_date' => null, 'last_date' => null, 'rows' => null, 'lag_days' => null],
+            'stock' => ['balance_date' => null, 'rows' => null],
+            'nomenclature_rows' => null,
+            'stores_rows' => null,
+            'loaded_at' => null,
+            'checked_at' => $checkedAt,
+        ];
+    }
+
+    /** Дата без времени: ГГГГ-ММ-ДД или null. */
+    private function day(mixed $value): ?string
+    {
+        if (! is_string($value) || preg_match('/^\d{4}-\d{2}-\d{2}/', $value) !== 1) {
+            return null;
+        }
+
+        return substr($value, 0, 10);
+    }
+}

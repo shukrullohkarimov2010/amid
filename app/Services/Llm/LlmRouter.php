@@ -1,0 +1,231 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\Llm;
+
+use App\Contracts\LLMDriver;
+use App\Drivers\LLM\AnthropicDriver;
+use App\Drivers\LLM\OllamaDriver;
+use App\Drivers\LLM\OpenAiDriver;
+use App\Drivers\LLM\OpenAiResponsesDriver;
+use App\DTO\LLMResponse;
+
+/**
+ * Языковая модель, выбранная для текущего запроса.
+ *
+ * Стоит на месте LLMDriver: агент по-прежнему видит один драйвер, а какая модель отвечает,
+ * решает выбор пользователя в чате. Без выбора отвечает модель из LLM_DRIVER.
+ *
+ * Облачный вариант виден в списке, только если для него задан ключ: пункт, при выборе которого
+ * ответом будет «ключ не задан», хуже отсутствия пункта. Данные магазина, которые инструменты
+ * вернули модели, при облачном выборе уходят на серверы провайдера — поэтому в списке у каждой
+ * модели есть вид (local | cloud), и чат показывает его рядом с названием.
+ *
+ * Векторизация базы знаний всегда идёт через Ollama: смена модели чата не должна менять
+ * пространство, в котором лежат документы.
+ */
+final class LlmRouter implements LLMDriver
+{
+    public const LOCAL = 'local';
+
+    public const ANTHROPIC = 'anthropic';
+
+    public const OPENAI = 'openai';
+
+    private ?string $selected = null;
+
+    /** @var array<string, LLMDriver> */
+    private array $drivers = [];
+
+    public function __construct(
+        private readonly OllamaDriver $ollama,
+        private readonly ?CustomerNameMasker $masker = null,
+    ) {}
+
+    /**
+     * Модели, из которых можно выбирать.
+     *
+     * @return list<array{id: string, kind: string, model: string, label: string, hint: string, web: bool}>
+     */
+    public function choices(): array
+    {
+        $all = $this->known();
+
+        if (! (bool) config('services.llm.allow_switch', true)) {
+            return array_values(array_filter($all, fn (array $choice): bool => $choice['id'] === $this->defaultId()));
+        }
+
+        return $all;
+    }
+
+    /**
+     * Подсказка о сильных сторонах модели: по её названию, иначе по виду.
+     */
+    private function hint(string $kind, string $model): string
+    {
+        $hints = (array) config('services.llm.hints', []);
+
+        return (string) ($hints[$model] ?? $hints[$kind] ?? '');
+    }
+
+    /**
+     * @return list<array{id: string, kind: string, model: string, label: string, hint: string, web: bool}>
+     */
+    private function known(): array
+    {
+        $localModel = (string) config('services.ollama.model', 'llama3.1:8b');
+        $choices = [[
+            'id' => self::LOCAL,
+            'kind' => 'local',
+            'model' => $localModel,
+            'label' => 'Локальная',
+            'hint' => $this->hint('local', $localModel),
+            'web' => false,
+        ]];
+
+        if ((string) config('services.anthropic.api_key', '') !== '') {
+            $choices[] = [
+                'id' => self::ANTHROPIC,
+                'kind' => 'cloud',
+                'model' => (string) config('services.anthropic.model'),
+                'label' => 'Облачная',
+                'hint' => $this->hint('cloud', (string) config('services.anthropic.model')),
+                'web' => false,
+            ];
+        }
+
+        if ((string) config('services.openai.api_key', '') !== '') {
+            // Первая модель списка — «openai», остальные — «openai:<модель>»: каждая отдельным пунктом в чате.
+            foreach ($this->openAiModels() as $index => $model) {
+                $choices[] = [
+                    'id' => $index === 0 ? self::OPENAI : self::OPENAI.':'.$model,
+                    'kind' => 'cloud',
+                    'model' => $model,
+                    'label' => 'Облачная',
+                    'hint' => $this->hint('cloud', $model),
+                    // Встроенный поиск в интернете — только у моделей OpenAI (API Responses).
+                    'web' => true,
+                ];
+            }
+        }
+
+        return $choices;
+    }
+
+    /** Модель по умолчанию — та, что задана LLM_DRIVER, если для неё есть всё нужное. */
+    public function defaultId(): string
+    {
+        $configured = match ((string) config('services.llm.driver', 'ollama')) {
+            'anthropic' => self::ANTHROPIC,
+            'openai' => self::OPENAI,
+            default => self::LOCAL,
+        };
+
+        return in_array($configured, array_column($this->known(), 'id'), true) || $configured === self::LOCAL
+            ? $configured
+            : self::LOCAL;
+    }
+
+    public function isAvailable(string $id): bool
+    {
+        return in_array($id, array_column($this->choices(), 'id'), true);
+    }
+
+    /**
+     * Выбрать модель для запроса. Пустой выбор возвращает модель по умолчанию.
+     *
+     * @throws \InvalidArgumentException если такой модели нет в списке
+     */
+    public function select(?string $id): void
+    {
+        if ($id === null || $id === '') {
+            $this->selected = null;
+
+            return;
+        }
+
+        if (! $this->isAvailable($id)) {
+            throw new \InvalidArgumentException("Модель «{$id}» недоступна.");
+        }
+
+        $this->selected = $id;
+    }
+
+    public function selectedId(): string
+    {
+        return $this->selected ?? $this->defaultId();
+    }
+
+    /**
+     * Описание выбранной модели для подписи под ответом.
+     *
+     * @return array{id: string, kind: string, model: string, label: string}
+     */
+    public function selected(): array
+    {
+        foreach ($this->known() as $choice) {
+            if ($choice['id'] === $this->selectedId()) {
+                return $choice;
+            }
+        }
+
+        return $this->known()[0];
+    }
+
+    public function chat(array $messages, array $tools = [], array $options = []): LLMResponse
+    {
+        return $this->driver()->chat($messages, $tools, $options);
+    }
+
+    public function embed(string $text): array
+    {
+        return $this->ollama->embed($text);
+    }
+
+    public function stream(array $messages, array $tools = []): iterable
+    {
+        return $this->driver()->stream($messages, $tools);
+    }
+
+    /**
+     * Модели OpenAI из настройки; пусто — одна модель OPENAI_MODEL.
+     *
+     * @return list<string>
+     */
+    private function openAiModels(): array
+    {
+        $models = array_values(array_filter((array) config('services.openai.models', []), 'is_string'));
+
+        return $models === [] ? [(string) config('services.openai.model')] : $models;
+    }
+
+    /**
+     * Какой API у модели: gpt-6.1-sol вызывает инструменты только через Responses, остальные — через Chat Completions.
+     */
+    private function openAiDriver(string $id): LLMDriver
+    {
+        $model = $id === self::OPENAI ? $this->openAiModels()[0] : substr($id, strlen(self::OPENAI) + 1);
+
+        return in_array($model, (array) config('services.openai.responses_models', []), true)
+            ? new OpenAiResponsesDriver($this->ollama, $model)
+            : new OpenAiDriver($this->ollama, $model);
+    }
+
+    private function masked(LLMDriver $driver): LLMDriver
+    {
+        return new MaskingLlmDriver($driver, $this->masker ?? app(CustomerNameMasker::class));
+    }
+
+    public function driver(): LLMDriver
+    {
+        $id = $this->selectedId();
+
+        return $this->drivers[$id] ??= match (true) {
+            // Облачные модели получают данные магазина за маской: имена покупателей уходят номерами.
+            $id === self::ANTHROPIC => $this->masked(new AnthropicDriver($this->ollama)),
+            str_starts_with($id, self::OPENAI) => $this->masked($this->openAiDriver($id)),
+            default => $this->ollama,
+        };
+    }
+}

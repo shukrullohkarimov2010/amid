@@ -1,0 +1,32 @@
+// Отправка сообщения в чат после редизайна: ответ или честная ошибка, кнопки «Остановить»/«Копировать».
+import fs from 'node:fs';
+import path from 'node:path';
+import { launch, newPage } from './cdp.mjs';
+
+const B = process.env.QA_BASE ?? 'http://127.0.0.1:8091';
+const out = process.env.QA_OUT ?? path.resolve('shots_c');
+const port = 9600 + Math.floor(Math.random() * 90);
+const b = await launch(port);
+const p = await newPage(port, { width: 1440, height: 900 });
+await p.send('Network.setBlockedURLs', { urls: ['*fonts.bunny.net*'] });
+const ready = () => p.waitFor('!!document.body && document.readyState === "complete"', 20000);
+await p.goto(B + '/login', 500); await ready();
+await p.eval(`(() => { document.querySelector('input[name=email]').value='qa-admin@example.test'; document.querySelector('input[name=password]').value=${JSON.stringify(process.env.QA_PASSWORD)}; document.querySelector('form[action$="/login"]').submit(); })()`);
+await p.sleep(3000);
+await p.goto(B + '/chat', 500); await ready(); await p.sleep(1500);
+await p.eval(`document.getElementById('new-chat').click()`);
+await p.sleep(600);
+await p.eval(`(() => { const t = document.getElementById('query-input'); t.value = 'Привет! Что ты умеешь?'; t.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+await p.eval(`document.getElementById('send-button').click()`);
+await p.sleep(2500);
+const during = await p.eval(`({ btn: document.getElementById('send-button').className, label: document.getElementById('send-button').getAttribute('aria-label'), stop: !!document.querySelector('[data-stop], #stop-button, .chat-stop') })`);
+console.log('скелетон в панели', await p.eval(`!!document.querySelector('#dashboard-body .ai-chart-skeleton')`));
+console.log('во время ответа', JSON.stringify(during));
+await p.waitFor(`document.querySelectorAll('#chat-messages .chat-message.ai').length >= 2 && !document.querySelector('.typing-indicator')`, 90000);
+await p.sleep(1000);
+const after = await p.eval(`({ msgs: document.querySelectorAll('#chat-messages .chat-message').length, last: [...document.querySelectorAll('#chat-messages .chat-message')].pop()?.innerText.slice(0, 200), copy: document.querySelectorAll('.chat-copy').length })`);
+console.log('после ответа', JSON.stringify(after));
+const r = await p.send('Page.captureScreenshot', { format: 'png' });
+fs.writeFileSync(path.join(out, 'chat_after_send_1440.png'), Buffer.from(r.data, 'base64'));
+console.log('ошибки консоли', p.logs.filter((l) => /error|exception/.test(l.type) && !/fonts\.bunny|ERR_BLOCKED/i.test(l.text)).map((l) => l.text.slice(0, 120)));
+b.close(); process.exit(0);

@@ -1,0 +1,697 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\Tools;
+
+use App\Contracts\KnowsTheAssortment;
+use App\DTO\Agent\ResolvedSubject;
+use App\Exceptions\DataSourceUnavailableException;
+use App\Services\Agent\SubjectResolver;
+use App\Services\Analytics\AnalyticsSchema;
+use App\Services\Analytics\SqlEscaper;
+use App\Services\Authorization\CategoryScope;
+use App\Services\Data\ClickHouseService;
+use Illuminate\Support\Facades\Cache;
+
+/**
+ * Проверка значений отбора по категориальным колонкам до выполнения запроса.
+ *
+ * Живой дефект банка (Q026): модель построила отбор category = «молочка»,
+ * в данных такого значения нет (есть «Молочные продукты»), запрос вернул
+ * выручку 0 и долю 0, и ответ гласил «доля молочки в выручке сети — 0 %».
+ * Ноль здесь не результат, а следствие неверного названия, и отличить его
+ * от настоящего нуля читателю нечем.
+ *
+ * Проверяются только eq и in по колонкам с конечным набором значений
+ * (enumerable в AnalyticsSchema: category, warehouse, unit, status).
+ * Остальное — product_name, sku, document_id, даты, операторы contains,
+ * word_starts, ne, gt и прочие — иная семантика и сюда не попадает.
+ *
+ * Исходы по каждому значению:
+ *  - найдено после нормализации (регистр, ё/е, кавычки, пробелы) — подставляется
+ *    написание из данных, поведение прежнее;
+ *  - не найдено, но категория называется обиходным словом из словаря
+ *    SubjectResolver («молочка») — подставляется категория и сообщается,
+ *    как слово понято;
+ *  - не найдено вовсе — значение отбрасывается, а если не осталось ни одного,
+ *    запрос не выполняется.
+ */
+final class FilterValueResolver
+{
+    private const CHECKED_OPERATORS = ['eq', 'in'];
+
+    /**
+     * Колонки, где слово, стоящее в начале нескольких названий, раскрывается до них всех.
+     *
+     * Поставщики названы семействами («Туркуаз Арнест», «Туркуаз Рошен»). Склад и категория сюда не входят намеренно: город вместо
+     * названия склада предлагает варианты и не считает молча по всем магазинам города — это решено отдельно и закреплено тестом.
+     */
+    private const EXPANDABLE_COLUMNS = ['supplier'];
+
+    private const MAX_SUGGESTIONS = 5;
+
+    /** Столько значений и меньше перечисляются все. */
+    public const LIST_ALL_UP_TO = 25;
+
+    /** Ниже этого сходства значение не предлагается как «возможно, имелось в виду». */
+    private const MIN_SIMILARITY = 0.6;
+
+    private const CACHE_TTL_SECONDS = 300;
+
+    /** Предел значений справочника: колонка с тысячами значений не «конечный набор». */
+    private const MAX_KNOWN_VALUES = 5000;
+
+    public function __construct(
+        private readonly ClickHouseService $clickHouse,
+        private readonly AnalyticsSchema $schema,
+    ) {}
+
+    /**
+     * Сверить значения отбора со справочником и подставить написание из данных.
+     *
+     * @param  array<string, mixed>  $arguments  аргументы инструмента
+     * @return array{
+     *     arguments: array<string, mixed>,
+     *     resolutions: list<array{column: string, requested: string, resolved: string}>,
+     *     not_found: list<array{column: string, requested: string, suggestions: list<string>, available_count: int, available_values?: list<string>}>,
+     *     blocked: bool
+     * }
+     */
+    public function check(string $table, array $arguments): array
+    {
+        $result = ['arguments' => $arguments, 'resolutions' => [], 'not_found' => [], 'blocked' => false, 'expanded' => []];
+
+        if (! $this->schema->hasTable($table) || ! is_array($arguments['filters'] ?? null)) {
+            return $result;
+        }
+
+        $enumerable = $this->schema->enumerableColumns($table);
+        $filters = array_values($arguments['filters']);
+
+        foreach ($filters as $position => $filter) {
+            if (! is_array($filter) || ! is_string($filter['column'] ?? null) || ! in_array($filter['column'], $enumerable, true)) {
+                continue;
+            }
+
+            $operator = strtolower((string) ($filter['operator'] ?? 'eq'));
+
+            if (! in_array($operator, self::CHECKED_OPERATORS, true)) {
+                continue;
+            }
+
+            $key = array_key_exists('value', $filter) ? 'value' : 'values';
+            $requested = $this->requestedValues($filter[$key] ?? null);
+
+            if ($requested === null) {
+                continue;
+            }
+
+            $known = $this->knownValues($table, $filter['column']);
+
+            if ($known === []) {
+                continue;
+            }
+
+            $outcome = $this->resolveFilter($filter['column'], $requested, $known, $table);
+
+            array_push($result['resolutions'], ...$outcome['resolutions']);
+            array_push($result['not_found'], ...$outcome['not_found']);
+
+            if ($outcome['expanded']) {
+                $result['expanded'][] = $filter['column'];
+            }
+
+            if ($outcome['values'] === []) {
+                $result['blocked'] = true;
+
+                continue;
+            }
+
+            $filters[$position][$key] = count($outcome['values']) === 1 && ! is_array($filter[$key]) ? $outcome['values'][0] : $outcome['values'];
+            $filters[$position]['operator'] = count($outcome['values']) > 1 ? 'in' : $operator;
+        }
+
+        $result['arguments']['filters'] = $filters;
+
+        return $result;
+    }
+
+    /**
+     * Сверить именованные аргументы инструмента («category», «warehouse», список «warehouses»).
+     *
+     * Для инструментов без списка фильтров: аргументы превращаются в отборы eq/in, проверяются так же,
+     * как отборы сводной таблицы, и возвращаются в аргументы в написании данных. Пустые и незаданные
+     * аргументы не проверяются и запросов к витрине не порождают.
+     *
+     * @param  array<string, mixed>  $arguments  аргументы инструмента
+     * @param  array<string, string>  $map  имя аргумента => колонка таблицы
+     * @return array{
+     *     arguments: array<string, mixed>,
+     *     resolutions: list<array{column: string, requested: string, resolved: string}>,
+     *     not_found: list<array{column: string, requested: string, suggestions: list<string>, available_count: int, available_values?: list<string>}>,
+     *     blocked: bool
+     * }
+     */
+    public function checkNamed(string $table, array $arguments, array $map): array
+    {
+        $filters = [];
+        $names = [];
+
+        foreach ($map as $argument => $column) {
+            $raw = $arguments[$argument] ?? null;
+
+            if (is_string($raw) && trim($raw) !== '') {
+                $filters[] = ['column' => $column, 'operator' => 'eq', 'value' => $raw];
+                $names[] = $argument;
+            } elseif (is_array($raw) && $raw !== []) {
+                $filters[] = ['column' => $column, 'operator' => 'in', 'value' => array_values($raw)];
+                $names[] = $argument;
+            }
+        }
+
+        $result = ['arguments' => $arguments, 'resolutions' => [], 'not_found' => [], 'blocked' => false];
+
+        if ($filters === []) {
+            return $result;
+        }
+
+        $check = $this->check($table, ['filters' => $filters]);
+        $result['resolutions'] = $check['resolutions'];
+        $result['not_found'] = $check['not_found'];
+        $result['blocked'] = $check['blocked'];
+
+        foreach ($names as $position => $argument) {
+            $value = $check['arguments']['filters'][$position]['value'] ?? null;
+
+            $result['arguments'][$argument] = is_array($arguments[$argument])
+                ? array_values((array) $value)
+                : (is_array($value) ? (string) ($value[0] ?? '') : $value);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Поля ответа, когда значение отбора не найдено в данных: запрос не выполняется, нулей нет.
+     *
+     * Одинаковы у всех инструментов, чтобы модель читала их одним правилом.
+     *
+     * @param  array{resolutions: list<array{column: string, requested: string, resolved: string}>, not_found: list<array<string, mixed>>}  $check
+     * @return array<string, mixed>
+     */
+    public function notFoundFields(string $table, array $check): array
+    {
+        $titles = [];
+        $lines = [];
+        $outsideScope = false;
+
+        foreach ($check['not_found'] as $missing) {
+            $label = $this->schema->hasTable($table) ? ($this->schema->columns($table)[$missing['column']]['label'] ?? $missing['column']) : $missing['column'];
+            $titles[] = sprintf('«%s» (%s)', $missing['requested'], mb_strtolower((string) $label));
+
+            // Под ограничением по категориям «нет» значит «нет среди закреплённых»: утверждать, что категории
+            // нет в данных вообще, нельзя, а различать «нет» и «не ваша» ответом — значит раскрывать чужие категории.
+            if (CategoryScope::active() !== null && $missing['column'] === 'category') {
+                $outsideScope = true;
+                $line = sprintf('%s «%s»: нет среди закреплённых за пользователем категорий, данные по ней ему не доступны.', $label, $missing['requested']);
+
+                if (($missing['available_values'] ?? []) !== []) {
+                    $line .= ' Закреплены: «'.implode('», «', $missing['available_values']).'».';
+                }
+
+                $lines[] = $line;
+
+                continue;
+            }
+
+            $line = sprintf('%s «%s»: значения «%s» в данных нет.', $label, $missing['requested'], $missing['requested']);
+
+            if ($missing['suggestions'] !== []) {
+                $line .= ' Ближайшие существующие: «'.implode('», «', $missing['suggestions']).'».';
+            } elseif (isset($missing['available_values'])) {
+                $line .= ' Существуют: «'.implode('», «', $missing['available_values']).'».';
+            }
+
+            $lines[] = $line;
+        }
+
+        $fields = [
+            'filter_value_not_found' => true,
+            'filters_not_found' => $check['not_found'],
+            'conclusion' => 'Расчёт не выполнялся: '.implode(' ', $lines),
+            'answer_guidance' => 'Не называй ноль и не пиши, что показатель равен нулю, продаж или остатков не было: запрос не выполнялся, '
+                .'потому что такого значения нет в данных. Скажи прямо, что '.implode(', ', $titles).' в данных не найдено, '
+                .'и перечисли ближайшие существующие варианты из filters_not_found (suggestions, а если их нет — available_values). '
+                .'Чтобы дать число, повтори запрос с точным значением из этого перечня; своих чисел вместо него не подставляй.'
+                .($outsideScope ? ' Категорию, которой нет среди закреплённых, называй так: «не закреплена за вами, данные по ней вам не доступны»; не утверждай, что её нет в данных вообще.' : ''),
+        ];
+
+        if ($check['resolutions'] !== []) {
+            $fields['filter_resolutions'] = $check['resolutions'];
+        }
+
+        return $fields;
+    }
+
+    /**
+     * Дописать к ответу, как поняты названия отбора и какие из них в данных не найдены.
+     *
+     * @param  array<string, mixed>  $response  ответ success()
+     * @param  array{resolutions: list<array{column: string, requested: string, resolved: string}>, not_found: list<array<string, mixed>>}  $check
+     * @return array<string, mixed>
+     */
+    public function withNotes(array $response, array $check): array
+    {
+        if (! is_array($response['data'] ?? null) || ($check['resolutions'] === [] && $check['not_found'] === [])) {
+            return $response;
+        }
+
+        $guidance = [];
+
+        if ($check['resolutions'] !== []) {
+            $response['data']['filter_resolutions'] = $check['resolutions'];
+            $understood = [];
+
+            foreach ($check['resolutions'] as $item) {
+                $understood[$item['requested']][] = '«'.$item['resolved'].'»';
+            }
+
+            $guidance[] = 'Названия в отборе понято так: '.implode('; ', array_map(
+                static fn (string|int $requested, array $resolved): string => sprintf('«%s» → %s', $requested, implode(', ', $resolved)),
+                array_keys($understood),
+                $understood,
+            )).'. Назови в ответе, как понято, и что расчёт сделан по этим значениям; если их несколько, перечисли каждое с его числом.';
+        }
+
+        if ($check['not_found'] !== []) {
+            // Часть значений списка нашлась, часть — нет: расчёт сделан только по найденным.
+            $response['data']['filters_not_found'] = $check['not_found'];
+            $guidance[] = 'Часть значений отбора в данных не найдена ('.implode(', ', array_map(
+                static fn (array $item): string => '«'.$item['requested'].'»',
+                $check['not_found'],
+            )).'): расчёт сделан только по найденным. Скажи об этом прямо и не включай ненайденные в итог.';
+        }
+
+        $response['data']['answer_guidance'] = trim(((string) ($response['data']['answer_guidance'] ?? '')).' '.implode(' ', $guidance));
+
+        return $response;
+    }
+
+    /**
+     * Нормальная форма значения для сравнения: регистр, ё/е, кавычки, пробелы.
+     */
+    public static function normalize(string $value): string
+    {
+        $value = str_replace('ё', 'е', mb_strtolower($value));
+        $value = (string) preg_replace('/[«»"“”„‟\'`´‘’]+/u', '', $value);
+        $value = (string) preg_replace('/[\s\x{00A0}]+/u', ' ', $value);
+
+        return trim($value, ' .,;:!?');
+    }
+
+    /**
+     * Значения отбора как строки; null — отбор не по скалярам, проверять нечего.
+     *
+     * @return list<string>|null
+     */
+    private function requestedValues(mixed $raw): ?array
+    {
+        $values = is_array($raw) ? array_values($raw) : [$raw];
+        $strings = [];
+
+        foreach ($values as $value) {
+            if (! is_string($value) && ! is_int($value) && ! is_float($value)) {
+                return null;
+            }
+
+            $strings[] = (string) $value;
+        }
+
+        return $strings === [] ? null : $strings;
+    }
+
+    /**
+     * @param  list<string>  $requested
+     * @param  list<string>  $known
+     * @return array{
+     *     values: list<string>,
+     *     resolutions: list<array{column: string, requested: string, resolved: string}>,
+     *     not_found: list<array{column: string, requested: string, suggestions: list<string>, available_count: int, available_values?: list<string>}>,
+     *     expanded: bool
+     * }
+     */
+    private function resolveFilter(string $column, array $requested, array $known, string $table): array
+    {
+        $index = [];
+
+        foreach ($known as $value) {
+            $index[self::normalize($value)][] = $value;
+        }
+
+        $values = [];
+        $resolutions = [];
+        $notFound = [];
+        $expanded = false;
+        $refreshed = false;
+
+        foreach ($requested as $value) {
+            $matches = $index[self::normalize($value)] ?? null;
+
+            if ($matches === null && ! $refreshed) {
+                $refreshed = true;
+
+                // Перечень мог устареть: значение появилось после кэширования. Перед отказом читаем заново.
+                $fresh = $this->knownValues($table, $column, true);
+
+                if ($fresh !== $known) {
+                    $known = $fresh;
+                    $index = [];
+
+                    foreach ($known as $item) {
+                        $index[self::normalize($item)][] = $item;
+                    }
+
+                    $matches = $index[self::normalize($value)] ?? null;
+                }
+            }
+
+            if ($matches !== null) {
+                // Совпавшее написание: точное, если есть, иначе все варианты, различающиеся только регистром.
+                array_push($values, ...(in_array($value, $matches, true) ? [$value] : $matches));
+
+                continue;
+            }
+
+            $colloquial = $column === 'category' ? $this->colloquialCategory($value, $known) : null;
+
+            if ($colloquial !== null) {
+                $values[] = $colloquial;
+                $resolutions[] = ['column' => $column, 'requested' => $value, 'resolved' => $colloquial];
+
+                continue;
+            }
+
+            // «Туркуаз» — не название поставщика, а начало названий: «Туркуаз Арнест», «Туркуаз Рошен». Слово, стоящее целым словом
+            // в нескольких значениях, раскрывается до них всех, а не объявляется ненайденным.
+            $family = in_array($column, self::EXPANDABLE_COLUMNS, true) ? $this->nameFamily($value, $known) : [];
+
+            if ($family !== []) {
+                foreach ($family as $name) {
+                    $values[] = $name;
+                    $resolutions[] = ['column' => $column, 'requested' => $value, 'resolved' => $name];
+                }
+
+                $expanded = $expanded || count($family) > 1;
+
+                continue;
+            }
+
+            $notFound[] = $this->describeMissing($column, $value, $known);
+        }
+
+        return ['values' => array_values(array_unique($values)), 'resolutions' => $resolutions, 'not_found' => $notFound, 'expanded' => $expanded];
+    }
+
+    /**
+     * Категория по разговорному названию — тем же разбором, что и у вопроса пользователя.
+     *
+     * Словарь («молочка», «алкоголь», «табак», «заморозка» и основы слов) живёт в SubjectResolver
+     * и здесь не дублируется: ему подставляется справочник реальных категорий.
+     * Принимается только однословное название и только если категория единственная:
+     * «продукты питания» не должно молча стать «Детским питанием».
+     *
+     * @param  list<string>  $categories
+     */
+    private function colloquialCategory(string $requested, array $categories): ?string
+    {
+        $normalized = self::normalize($requested);
+
+        if ($normalized === '' || str_contains($normalized, ' ')) {
+            return null;
+        }
+
+        $subject = (new SubjectResolver($this->categoryAssortment($categories)))->resolve($normalized);
+
+        if ($subject === null || $subject->source !== ResolvedSubject::IN_CATEGORY || ! in_array($subject->term, $categories, true)) {
+            return null;
+        }
+
+        return $subject->term;
+    }
+
+    /**
+     * Значения справочника, в которых названное слово стоит целым словом: «Туркуаз» → «Туркуаз Арнест», «Туркуаз Рошен».
+     *
+     * Граница слова — не буква и не цифра, поэтому «Колгейт» найдёт «Туркуаз Колгейт-Палмалив», но не «Колгейтовский».
+     * Слишком короткое слово, слово без букв и слово, под которое подпадает больше значений, чем перечисляется целиком,
+     * не раскрываются: это уже не название, а случайное совпадение.
+     *
+     * @param  list<string>  $known
+     * @return list<string>
+     */
+    private function nameFamily(string $requested, array $known): array
+    {
+        $needle = self::normalize($requested);
+
+        if (mb_strlen($needle) < 3 || preg_match('/\p{L}/u', $needle) !== 1) {
+            return [];
+        }
+
+        $pattern = '/(?<![\p{L}\d])'.preg_quote($needle, '/').'(?![\p{L}\d])/u';
+        $matches = [];
+
+        foreach ($known as $value) {
+            if (preg_match($pattern, self::normalize($value)) === 1) {
+                $matches[] = $value;
+            }
+        }
+
+        return count($matches) <= self::LIST_ALL_UP_TO ? $matches : [];
+    }
+
+    /**
+     * @param  list<string>  $known
+     * @return array{column: string, requested: string, suggestions: list<string>, available_count: int, available_values?: list<string>}
+     */
+    private function describeMissing(string $column, string $requested, array $known): array
+    {
+        $needle = self::normalize($requested);
+        $scored = [];
+
+        foreach ($known as $value) {
+            $score = $this->similarity($needle, self::normalize($value));
+
+            if ($score >= self::MIN_SIMILARITY) {
+                $scored[$value] = $score;
+            }
+        }
+
+        uksort($scored, static fn (string $a, string $b): int => [$scored[$b], $a] <=> [$scored[$a], $b]);
+
+        $entry = [
+            'column' => $column,
+            'requested' => $requested,
+            'suggestions' => array_slice(array_keys($scored), 0, self::MAX_SUGGESTIONS),
+            'available_count' => count($known),
+        ];
+
+        if (count($known) <= self::LIST_ALL_UP_TO) {
+            $entry['available_values'] = $known;
+        }
+
+        return $entry;
+    }
+
+    /**
+     * Сходство двух нормализованных строк от 0 до 1: вхождение, общее начало слов, расстояние Левенштейна.
+     */
+    private function similarity(string $needle, string $candidate): float
+    {
+        if ($needle === '' || $candidate === '') {
+            return 0.0;
+        }
+
+        if (mb_strlen($needle) >= 3 && (str_contains($candidate, $needle) || str_contains($needle, $candidate))) {
+            return 1.0;
+        }
+
+        // Каждое слово названного значения ищет себе пару среди слов кандидата; оценка — среднее по словам,
+        // взвешенное длиной: «молочная продукция» ближе к «Молочные продукты», чем к «Алкогольная продукция».
+        $weight = 0;
+        $sum = 0.0;
+
+        foreach (explode(' ', $needle) as $word) {
+            if (mb_strlen($word) < 3) {
+                continue;
+            }
+
+            $bestForWord = 0.0;
+
+            foreach (explode(' ', $candidate) as $other) {
+                if (mb_strlen($other) < 3) {
+                    continue;
+                }
+
+                $prefix = $this->commonPrefix($word, $other);
+                $shorter = min(mb_strlen($word), mb_strlen($other));
+
+                if ($prefix >= 4 || ($prefix >= 3 && $shorter <= 4)) {
+                    $bestForWord = max($bestForWord, 0.7 + 0.3 * $prefix / max(mb_strlen($word), mb_strlen($other)));
+                }
+            }
+
+            $weight += mb_strlen($word);
+            $sum += $bestForWord * mb_strlen($word);
+        }
+
+        $best = $weight > 0 ? $sum / $weight : 0.0;
+
+        $length = max(mb_strlen($needle), mb_strlen($candidate));
+
+        return max($best, 1 - $this->distance($needle, $candidate) / $length);
+    }
+
+    private function commonPrefix(string $a, string $b): int
+    {
+        $left = mb_str_split($a);
+        $right = mb_str_split($b);
+        $length = 0;
+
+        while (isset($left[$length], $right[$length]) && $left[$length] === $right[$length]) {
+            $length++;
+        }
+
+        return $length;
+    }
+
+    /** Расстояние Левенштейна по символам, а не по байтам: кириллица в UTF-8 двухбайтная. */
+    private function distance(string $a, string $b): int
+    {
+        $left = mb_str_split($a);
+        $right = mb_str_split($b);
+        $previous = range(0, count($right));
+
+        foreach ($left as $i => $charA) {
+            $current = [$i + 1];
+
+            foreach ($right as $j => $charB) {
+                $current[$j + 1] = min($previous[$j + 1] + 1, $current[$j] + 1, $previous[$j] + ($charA === $charB ? 0 : 1));
+            }
+
+            $previous = $current;
+        }
+
+        return $previous[count($right)];
+    }
+
+    /**
+     * Существующие значения колонки в написании данных.
+     *
+     * Пустой список означает «проверить нечем»: колонка пуста, значений слишком много
+     * или витрина не ответила, — отбор тогда выполняется как прежде.
+     *
+     * @return list<string>
+     */
+    private function knownValues(string $table, string $column, bool $fresh = false): array
+    {
+        // Под ограничением по категориям список значений свой: другим категориям он не принадлежит
+        // и в общий кэш попасть не должен.
+        $scope = CategoryScope::active();
+        $key = 'analytics:filter-values:'.$table.':'.$column.($scope === null ? '' : ':scope:'.md5(implode("\n", $scope)));
+
+        if ($fresh) {
+            Cache::forget($key);
+        }
+
+        try {
+            /** @var list<string> $values */
+            $values = Cache::remember($key, self::CACHE_TTL_SECONDS, function () use ($table, $column): array {
+                $rows = $this->clickHouse->readQuery(sprintf(
+                    'SELECT DISTINCT %1$s AS value FROM %2$s WHERE %1$s != %3$s%5$s ORDER BY value LIMIT %4$d',
+                    $column,
+                    $this->schema->qualifiedName($table),
+                    SqlEscaper::literal(''),
+                    self::MAX_KNOWN_VALUES + 1,
+                    $this->schema->hasColumn($table, 'category') ? CategoryScope::andCondition('category') : '',
+                ));
+
+                $values = [];
+
+                foreach ($rows as $row) {
+                    $value = (string) ($row['value'] ?? '');
+
+                    if ($value !== '') {
+                        $values[] = $value;
+                    }
+                }
+
+                return $values;
+            });
+        } catch (DataSourceUnavailableException) {
+            return [];
+        }
+
+        if ($values === []) {
+            Cache::forget($key);
+        }
+
+        return count($values) > self::MAX_KNOWN_VALUES ? [] : $values;
+    }
+
+    /**
+     * Справочник, у которого известны только категории: остального SubjectResolver здесь не спрашивает.
+     *
+     * @param  list<string>  $categories
+     */
+    private function categoryAssortment(array $categories): KnowsTheAssortment
+    {
+        return new class($categories) implements KnowsTheAssortment
+        {
+            /**
+             * @param  list<string>  $categories
+             */
+            public function __construct(private readonly array $categories) {}
+
+            public function countInProductNames(array $stems): array
+            {
+                return array_fill_keys($stems, 0);
+            }
+
+            public function categories(): array
+            {
+                return $this->categories;
+            }
+
+            public function warehouses(): array
+            {
+                return [];
+            }
+
+            public function countNamesEndingWith(array $suffixes): array
+            {
+                return array_fill_keys($suffixes, 0);
+            }
+
+            public function countNamesWithAllStems(array $stems): int
+            {
+                return 0;
+            }
+
+            public function namesMatching(string $quoted, array $stems, ?string $suffix): array
+            {
+                return [];
+            }
+
+            public function matchingSku(string $code): ?string
+            {
+                return null;
+            }
+
+            public function categoryOfNameStem(string $stem): ?string
+            {
+                return null;
+            }
+        };
+    }
+}

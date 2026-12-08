@@ -1,0 +1,2447 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Оф * Оформление AMID AI — единая зелёная дизайн-система.
+ *
+ * Слой components ниже — единственный источник вида кнопок, полей, карточек,
+ * таблиц и заголовков. Шаблоны пользуются этими классами, поэтому правка
+ * здесь меняет весь интерфейс разом, а правка в шаблоне — только его.
+ *
+ * Палитра задана в tailwind.config.js (шкалы brand / graphite и токены
+ * canvas / ink / line). Переменные ниже дублируют ключевые цвета для мест,
+ * куда Tailwind не дотягивается: инлайновые SVG, виджеты, скроллбары.
+ */
+
+@layer base {
+    :root {
+        --brand: #347f24;
+        --brand-dark: #285f20;
+        --brand-light: #eaf4e6;
+        --brand-soft: #f3f8f1;
+        --canvas: #f7f8f7;
+        --surface: #ffffff;
+        --ink: #202820;
+        --ink-muted: #737d73;
+        --line: #e5eae3;
+
+        /* Размеры каркаса. От них считаются все полноэкранные области. */
+        --header-h: 64px;
+        --sidebar-w: 16.5rem;
+    }
+
+    html {
+        @apply bg-canvas;
+        -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+        @apply min-w-[320px] bg-canvas font-sans text-ink antialiased;
+        /* Табличные цифры: разряды выстраиваются в столбец. */
+        font-variant-numeric: tabular-nums;
+        font-feature-settings: 'cv11', 'ss01';
+    }
+
+    /* Обводка фокуса — только с клавиатуры. */
+    :where(button, a, input, textarea, select, summary, [tabindex]):focus-visible {
+        @apply outline-none ring-2 ring-brand-500 ring-offset-2 ring-offset-white;
+    }
+
+    /* Плагин forms красит фокус полей и флажки в синий — переводим в зелёный. */
+    html input:focus, html input[type]:focus, html select:focus, html textarea:focus {
+        --tw-ring-color: #4c9a3b;
+        border-color: #4c9a3b;
+    }
+    html [type='checkbox'], html [type='radio'] { color: #347f24; }
+
+    [x-cloak] { display: none !important; }
+
+    h1, h2, h3 { text-wrap: balance; }
+    p { text-wrap: pretty; }
+
+    ::selection { @apply bg-brand-200 text-graphite-950; }
+
+    /* Единая тонкая полоса прокрутки. */
+    .scroll-slim::-webkit-scrollbar { width: 6px; height: 6px; }
+    .scroll-slim::-webkit-scrollbar-track { background: transparent; }
+    .scroll-slim::-webkit-scrollbar-thumb { @apply rounded-full bg-graphite-300; }
+    .scroll-slim::-webkit-scrollbar-thumb:hover { @apply bg-graphite-400; }
+
+    .chat-messages::-webkit-scrollbar { width: 6px; }
+    .chat-messages::-webkit-scrollbar-track { background: transparent; }
+    .chat-messages::-webkit-scrollbar-thumb { @apply rounded-full bg-graphite-300; }
+    .chat-messages::-webkit-scrollbar-thumb:hover { @apply bg-graphite-400; }
+
+    @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+            animation-duration: 0.01ms !important;
+            animation-iteration-count: 1 !important;
+            transition-duration: 0.01ms !important;
+            scroll-behavior: auto !important;
+        }
+    }
+}
+
+@layer components {
+
+    /* ==== Каркас ==================================================== */
+
+    .app-shell {
+        @apply relative min-h-screen bg-canvas;
+    }
+
+    /* Левая колонка. До lg — выезжающая панель, с lg — постоянная. */
+    .app-sidebar {
+        @apply fixed inset-y-0 left-0 z-40 flex w-[16.5rem] max-w-[86vw] -translate-x-full flex-col
+               border-r border-line bg-white transition-transform duration-200 ease-swift;
+    }
+
+    .app-sidebar[data-open='true'] { @apply translate-x-0 shadow-e4; }
+
+    .app-sidebar-backdrop {
+        @apply fixed inset-0 z-30 bg-graphite-950/40 backdrop-blur-[2px] lg:hidden;
+    }
+
+    .app-sidebar-head { @apply flex h-[var(--header-h)] flex-none items-center justify-between gap-2 border-b border-line px-4; }
+    .app-sidebar-scroll { @apply scroll-slim flex-1 overflow-y-auto overflow-x-hidden px-3 py-4; }
+    .app-sidebar-foot { @apply flex-none border-t border-line p-3; }
+
+    .app-main { @apply flex min-h-screen min-w-0 flex-col; }
+
+    .app-header {
+        @apply sticky top-0 z-20 flex h-[var(--header-h)] flex-none items-center gap-3 border-b border-line
+               bg-white/85 px-4 backdrop-blur-xl backdrop-saturate-150 sm:px-6 lg:px-8;
+    }
+
+    .app-content { @apply mx-auto w-full max-w-[84rem] flex-1 px-4 py-8 sm:px-6 lg:px-8 lg:py-10; }
+
+    .app-footer { @apply mx-auto w-full max-w-[84rem] px-4 pb-8 sm:px-6 lg:px-8; }
+
+    /* Страница чата занимает всю область под шапкой: ни полей, ни подвала. */
+    .app-shell:has(.chat-layout) .app-content { max-width: none; padding: 0; }
+    .app-shell:has(.chat-layout) .app-content > header { margin: 0; padding: 2rem clamp(1.25rem, 4vw, 4rem) 1.5rem; }
+    .app-shell:has(.chat-layout) .app-footer { display: none; }
+
+    @media (min-width: 1024px) {
+        .app-sidebar { @apply translate-x-0 shadow-none; width: var(--sidebar-w); max-width: none; transition: width 0.2s cubic-bezier(0.32, 0.72, 0, 1); }
+        .app-main { padding-left: var(--sidebar-w); transition: padding-left 0.2s cubic-bezier(0.32, 0.72, 0, 1); }
+
+        html[data-sidebar='collapsed'] { --sidebar-w: 4.75rem; }
+
+        /* Свёрнутая колонка: остаются значки, подписи прячутся. */
+        html[data-sidebar='collapsed'] .side-label,
+        html[data-sidebar='collapsed'] .side-group-title,
+        html[data-sidebar='collapsed'] .side-user-text,
+        html[data-sidebar='collapsed'] .brand-lockup-word { display: none; }
+
+        html[data-sidebar='collapsed'] .side-link { @apply justify-center px-0; }
+        html[data-sidebar='collapsed'] .side-group + .side-group { @apply mt-3 border-t border-line pt-3; }
+        html[data-sidebar='collapsed'] .app-sidebar-head { @apply justify-center px-2; }
+        html[data-sidebar='collapsed'] .side-collapse-btn { @apply hidden; }
+        html[data-sidebar='collapsed'] .side-expand-btn { @apply flex; }
+        html[data-sidebar='collapsed'] .side-user { @apply justify-center px-0; }
+
+        /* Подсказка к значку в свёрнутой колонке. */
+        html[data-sidebar='collapsed'] .side-link[data-tip]::after {
+            content: attr(data-tip);
+            @apply pointer-events-none absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2 whitespace-nowrap
+                   rounded-control bg-graphite-900 px-2.5 py-1.5 text-xs font-semibold text-white opacity-0 shadow-e3
+                   transition-opacity duration-150;
+        }
+        html[data-sidebar='collapsed'] .side-link[data-tip]:hover::after,
+        html[data-sidebar='collapsed'] .side-link[data-tip]:focus-visible::after { @apply opacity-100; }
+    }
+
+    .side-expand-btn { @apply hidden; }
+
+    .side-group-title { @apply px-3 pb-1.5 pt-1 text-eyebrow uppercase text-graphite-500; }
+    .side-group + .side-group { @apply mt-5; }
+    .side-group > ul { @apply space-y-0.5; }
+
+    .side-expand-btn { @apply hidden w-full items-center justify-center rounded-control py-2 text-graphite-600 transition-colors hover:bg-graphite-100 hover:text-graphite-900; }
+
+    .side-link {
+        @apply relative flex items-center gap-3 rounded-control px-3 py-2.5 text-sm font-semibold text-graphite-600
+               transition-colors duration-150 ease-swift hover:bg-graphite-100 hover:text-graphite-900;
+    }
+    .side-link-icon { @apply h-5 w-5 flex-none text-graphite-500 transition-colors duration-150; }
+    .side-link:hover .side-link-icon { @apply text-graphite-700; }
+
+    /* Текущий раздел — мягкая зелёная плашка. */
+    .side-link-active, .side-link-active:hover { @apply bg-brand-100 text-brand-800; }
+    .side-link-active .side-link-icon, .side-link-active:hover .side-link-icon { @apply text-brand-600; }
+    .side-link-active::before {
+        content: '';
+        @apply absolute -left-3 top-2 bottom-2 w-[3px] rounded-r-full bg-brand-600;
+    }
+
+    .side-user { @apply flex items-center gap-3 rounded-control px-2 py-2; }
+
+    /* Прежние имена пунктов меню — для страниц, не переведённых на боковую панель. */
+    .nav-item {
+        @apply relative rounded-control px-3 py-2 text-sm font-semibold text-graphite-600
+               transition-colors duration-150 ease-swift hover:bg-graphite-100 hover:text-graphite-900;
+    }
+    .nav-item-active { @apply bg-brand-100 text-brand-800 hover:bg-brand-100 hover:text-brand-800; }
+
+    /* Меню (профиль, выпадающие списки). */
+    .menu-panel { @apply overflow-hidden rounded-surface border border-line bg-white p-1.5 shadow-e3; }
+    .menu-item {
+        @apply block w-full rounded-lg px-2.5 py-2 text-left text-sm font-medium text-graphite-700
+               transition-colors duration-100 hover:bg-graphite-100 hover:text-graphite-950;
+    }
+    .menu-item-danger { @apply hover:bg-rose-50 hover:text-rose-700; }
+
+    /* Поиск в шапке. */
+    .header-search { @apply relative w-full max-w-md; }
+    .header-search-input {
+        @apply block w-full rounded-control border border-line bg-graphite-50 py-2 pl-10 pr-14 text-sm text-ink
+               placeholder:text-graphite-500 transition duration-150 ease-swift
+               hover:border-graphite-300 focus:border-brand-500 focus:bg-white focus:ring-1 focus:ring-brand-500;
+    }
+    .kbd {
+        @apply inline-flex items-center rounded-md border border-line bg-white px-1.5 py-0.5 text-[0.6875rem] font-semibold text-graphite-500;
+    }
+
+    /* ==== Плоскости ================================================= */
+
+    .surface, .card { @apply rounded-surface border border-line bg-white shadow-e1; }
+    .surface-raised { @apply rounded-surface border border-line bg-white shadow-e2; }
+    .surface-muted { @apply rounded-control border border-line bg-brand-50/60; }
+    /* Тёмная плоскость — для важных блоков: глубокий зелёный градиент. */
+    .surface-dark {
+        @apply rounded-surface bg-gradient-to-br from-brand-800 via-brand-900 to-brand-950 text-white shadow-e3;
+    }
+
+    .divider { @apply h-px w-full bg-line; }
+
+    .card-header { @apply flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4; }
+    .card-title { @apply text-base font-bold tracking-[-0.01em] text-graphite-950; }
+    .card-body { @apply p-5; }
+    .card-footer { @apply flex flex-wrap items-center justify-end gap-2 border-t border-line bg-graphite-50/60 px-5 py-3; }
+
+    /* ==== Типографика =============================================== */
+
+    .eyebrow, .section-eyebrow { @apply text-eyebrow uppercase text-brand-700; }
+    .page-header { @apply flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between; }
+    .page-title { @apply mt-2 text-[1.75rem] font-bold leading-tight tracking-[-0.02em] text-graphite-950 sm:text-[2rem]; }
+    .page-subtitle, .lede { @apply text-[0.9375rem] leading-7 text-graphite-600; }
+    .section-title { @apply text-lg font-bold tracking-[-0.01em] text-graphite-950; }
+    .hint { @apply text-sm leading-6 text-graphite-600; }
+    .link { @apply font-semibold text-brand-700 underline decoration-brand-300 underline-offset-4 transition-colors hover:text-brand-800 hover:decoration-brand-600; }
+
+    /* ==== Показатели ================================================ */
+
+    .metric-value { @apply text-[1.75rem] font-bold leading-none tracking-[-0.03em] text-graphite-950 tabular-nums sm:text-[2rem]; }
+    .metric-label { @apply text-sm font-semibold text-graphite-600; }
+
+    .stat-card {
+        @apply card relative overflow-hidden p-5 transition-shadow duration-200 ease-swift hover:shadow-e2;
+    }
+    .stat-icon { @apply grid h-10 w-10 flex-none place-items-center rounded-control bg-brand-100 text-brand-700; }
+    .stat-label { @apply text-sm font-semibold text-graphite-600; }
+    .stat-value { @apply text-[1.75rem] font-bold leading-none tracking-[-0.03em] text-graphite-950 tabular-nums; }
+    .stat-delta { @apply inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold; }
+    .stat-delta-up { @apply stat-delta bg-brand-100 text-brand-800; }
+    .stat-delta-down { @apply stat-delta bg-rose-50 text-rose-700; }
+
+    /* Карточка показателя: подъёма нет, она никуда не ведёт. */
+    .metric-card { @apply stat-card; }
+
+    /* Ссылочная карточка нажатие обещает — и потому реагирует. */
+    .card-link {
+        @apply block rounded-control border border-line bg-white p-4 shadow-e1 transition duration-150 ease-swift
+               hover:-translate-y-px hover:border-brand-300 hover:bg-brand-50 hover:shadow-e2;
+    }
+
+    /* ==== Кнопки ==================================================== */
+
+    .btn {
+        @apply inline-flex select-none items-center justify-center gap-2 whitespace-nowrap rounded-control
+               px-4 text-sm font-semibold leading-none transition duration-150 ease-swift
+               disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50;
+        min-height: 2.5rem;
+    }
+
+    .btn-primary, .button-primary {
+        @apply btn bg-brand-600 text-white shadow-brand hover:bg-brand-700 active:bg-brand-800 active:shadow-e1;
+    }
+
+    .btn-secondary, .button-secondary {
+        @apply btn border border-graphite-200 bg-white text-graphite-700 shadow-e1
+               hover:border-graphite-300 hover:bg-graphite-50 hover:text-graphite-900 active:bg-graphite-100;
+    }
+
+    .btn-soft {
+        @apply btn bg-brand-100 text-brand-800 hover:bg-brand-200 active:bg-brand-300;
+    }
+
+    .btn-ghost, .button-ghost {
+        @apply btn text-graphite-600 hover:bg-graphite-100 hover:text-graphite-900 active:bg-graphite-200;
+    }
+
+    .btn-danger, .button-danger {
+        @apply btn bg-rose-600 text-white shadow-e1 hover:bg-rose-700 active:bg-rose-800;
+    }
+
+    .btn-sm, .button-sm { @apply px-3 text-[0.8125rem]; min-height: 2rem; }
+    .btn-lg, .button-lg { @apply px-5 text-[0.9375rem]; min-height: 2.875rem; }
+
+    /* Кнопка-иконка квадратная. */
+    .btn-icon, .button-icon { @apply px-0; width: 2.5rem; }
+
+    /* Состояние «выполняется»: кольцо вместо подписи, кнопка не нажимается повторно. */
+    .btn-loading { @apply pointer-events-none relative; }
+    .btn-loading::before {
+        content: '';
+        @apply h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent;
+    }
+
+    /* ==== Поля ====================================================== */
+
+    .label, .field-label { @apply mb-1.5 block text-sm font-semibold text-graphite-700; }
+
+    .input, .field-control {
+        @apply block w-full rounded-control border-graphite-200 bg-white px-3.5 py-2.5 text-sm text-graphite-950
+               shadow-e1 transition duration-150 ease-swift placeholder:text-graphite-500
+               hover:border-graphite-300 focus:border-brand-500 focus:ring-1 focus:ring-brand-500
+               disabled:cursor-not-allowed disabled:bg-graphite-50 disabled:text-graphite-500;
+    }
+
+    .input-invalid, .input[aria-invalid='true'], .field-control[aria-invalid='true'] {
+        @apply border-rose-400 focus:border-rose-500 focus:ring-rose-500;
+    }
+
+    .field-hint { @apply mt-1.5 text-xs leading-5 text-graphite-600; }
+    .field-error { @apply mt-1.5 text-xs font-medium leading-5 text-rose-700; }
+    .field-success { @apply mt-1.5 text-xs font-medium leading-5 text-brand-700; }
+
+    /* Уведомление внутри формы / страницы. */
+    .alert { @apply flex items-start gap-3 rounded-control border px-4 py-3 text-sm leading-6; }
+    .alert-success { @apply alert border-brand-200 bg-brand-50 text-brand-900; }
+    .alert-error { @apply alert border-rose-200 bg-rose-50 text-rose-800; }
+    .alert-warning { @apply alert border-amber-200 bg-amber-50 text-amber-900; }
+    .alert-info { @apply alert border-sky-200 bg-sky-50 text-sky-900; }
+
+    /* ==== Значки и статусы ========================================== */
+
+    .badge {
+        @apply inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold;
+    }
+
+    .badge-brand { @apply badge bg-brand-100 text-brand-800; }
+    .badge-neutral { @apply badge bg-graphite-100 text-graphite-700; }
+    .badge-success { @apply badge bg-brand-100 text-brand-800; }
+    .badge-warning { @apply badge bg-amber-50 text-amber-800; }
+    .badge-danger { @apply badge bg-rose-50 text-rose-800; }
+    .badge-info { @apply badge bg-sky-50 text-sky-800; }
+
+    .status-dot { @apply inline-block h-1.5 w-1.5 rounded-full bg-brand-500 ring-4 ring-brand-500/15; }
+
+    /* ==== Таблицы =================================================== */
+
+    .table-wrap { @apply surface overflow-hidden; }
+    .table-scroll { @apply scroll-slim overflow-x-auto; }
+    .table, .table-base { @apply w-full text-left text-sm; }
+
+    .table thead th, .table-base thead th {
+        @apply whitespace-nowrap border-b border-line bg-graphite-50 px-4 py-3
+               text-xs font-bold uppercase tracking-wider text-graphite-600;
+    }
+
+    .table tbody td, .table-base tbody td { @apply border-b border-graphite-100 px-4 py-3 align-middle text-graphite-700; }
+    .table tbody tr:last-child td, .table-base tbody tr:last-child td { @apply border-b-0; }
+    .table tbody tr, .table-base tbody tr { @apply transition-colors duration-100; }
+    .table tbody tr:hover, .table-base tbody tr:hover { @apply bg-brand-50/70; }
+
+    .cell-num { @apply text-right tabular-nums; }
+
+    /* ==== Пустое состояние и загрузка =============================== */
+
+    .empty-state { @apply rounded-surface border border-dashed border-graphite-300 bg-brand-50/50 px-6 py-12 text-center; }
+    .empty-icon { @apply mx-auto mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-brand-100 text-brand-700; }
+    .empty-title { @apply font-semibold text-graphite-900; }
+    .empty-text { @apply mx-auto mt-1.5 max-w-sm text-sm leading-6 text-graphite-600; }
+
+    /* Скелетон: серая плашка с бегущим бликом. Блик отключается вместе с анимациями. */
+    .skeleton { @apply relative overflow-hidden rounded-control bg-graphite-100; }
+    .skeleton::after {
+        content: '';
+        @apply absolute inset-0 -translate-x-full;
+        background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.7), transparent);
+        animation: shimmer 1.4s infinite;
+    }
+    .skeleton-text { @apply skeleton h-3.5 w-full; }
+    .skeleton-title { @apply skeleton h-5 w-2/5; }
+    .skeleton-block { @apply skeleton h-24 w-full; }
+
+    /* ==== Уведомления (toast) ======================================= */
+
+    .toast-region {
+        @apply pointer-events-none fixed inset-x-4 bottom-4 z-[90] flex flex-col items-stretch gap-2 sm:inset-x-auto sm:right-6 sm:bottom-6 sm:w-[22rem];
+    }
+    .toast {
+        @apply pointer-events-auto flex items-start gap-3 rounded-surface border border-line bg-white p-3.5 pr-3 shadow-e4 animate-toast-in;
+    }
+    .toast-icon { @apply grid h-8 w-8 flex-none place-items-center rounded-full; }
+    .toast[data-type='success'] .toast-icon { @apply bg-brand-100 text-brand-700; }
+    .toast[data-type='error'] .toast-icon { @apply bg-rose-50 text-rose-700; }
+    .toast[data-type='warning'] .toast-icon { @apply bg-amber-50 text-amber-700; }
+    .toast[data-type='info'] .toast-icon { @apply bg-sky-50 text-sky-700; }
+
+    /* ==== Окна ====================================================== */
+
+    .modal-backdrop { @apply absolute inset-0 bg-graphite-950/50 backdrop-blur-[2px]; }
+    .modal-panel { @apply mb-6 transform overflow-hidden rounded-surface border border-line bg-white shadow-e4 transition-all sm:mx-auto sm:w-full; }
+
+    /* ==== Знак марки ================================================ */
+
+    .brand-mark { @apply grid place-items-center rounded-control bg-gradient-to-br from-brand-600 to-brand-800 font-extrabold text-white; }
+
+    /* === Chat Styles === */
+    /*
+     * Три колонки: история, показатели, чат. Панель показателей получает
+     * свободное место, а чат — фиксированную ширину: диалог читается столбцом
+     * привычной ширины, а таблицы и графики от лишних пикселей только выигрывают.
+     */
+    .chat-layout {
+        display: grid;
+        grid-template-columns: 276px minmax(0, 1fr) minmax(380px, 460px);
+        min-height: calc(100dvh - var(--header-h));
+        overflow: hidden;
+        border-top: 0;
+        border-radius: 0;
+        background: white;
+    }
+
+    .chat-fullscreen {
+        width: 100%;
+        min-height: calc(100dvh - var(--header-h));
+    }
+
+    .chat-sidebar {
+        min-width: 0;
+        min-height: calc(100vh - 72px);
+        background: linear-gradient(180deg, #f6f7f9 0%, #eceef2 100%);
+        border: 0;
+        border-right: 1px solid rgb(215 219 227 / 0.9);
+        border-radius: 0;
+    }
+
+    /*
+     * Свёрнутая панель чатов.
+     *
+     * Колонка убирается целиком, и её место достаётся диалогу с показателями:
+     * узкая полоска-заглушка отнимала бы ширину, ничего не показывая.
+     */
+    .chat-layout.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
+    .chat-layout.sidebar-collapsed .chat-sidebar { display: none; }
+
+    /* Кнопка возврата показывается только когда панель скрыта. */
+    .chat-sidebar-restore {
+        display: none;
+        padding: 0.5rem;
+        border-radius: 0.5rem;
+        color: #6b7488;
+        transition: background-color 0.15s ease, color 0.15s ease;
+    }
+
+    .chat-sidebar-restore:hover { background: #eceef2; color: #2f343f; }
+    .chat-layout.sidebar-collapsed .chat-sidebar-restore { display: inline-flex; }
+
+    .chat-history-list::-webkit-scrollbar { width: 5px; }
+    .chat-history-list::-webkit-scrollbar-track { background: transparent; }
+    .chat-history-list::-webkit-scrollbar-thumb { background: #b4bbc8; border-radius: 999px; }
+
+    .chat-history-menu {
+        min-width: 11rem;
+    }
+    .chat-history-menu-item {
+        @apply cursor-pointer;
+    }
+    .chat-history-open {
+        @apply w-full text-left;
+    }
+    .chat-history-card {
+        @apply cursor-pointer;
+    }
+
+    .chat-header {
+        min-height: 72px;
+        background: rgb(255 255 255 / 0.96);
+        backdrop-filter: blur(6px);
+    }
+
+    /*
+     * Правая часть шапки чата.
+     *
+     * Раньше это был обычный flex-ряд без переноса: значок источника рос
+     * вместе с именем файла без предела и на узкой колонке чата выталкивал
+     * «Передать»/«Очистить» за правый край — кнопки не исчезали, а просто
+     * становились недостижимы без горизонтальной прокрутки, которой в шапке
+     * нет. flex-wrap — страховка на случай, если ширина всё равно не сойдётся;
+     * основной фикс — потолок ширины у самого бейджа ниже.
+     */
+    .chat-header-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 0.5rem;
+        row-gap: 0.5rem;
+        min-width: 0;
+    }
+
+    .chat-source-badge {
+        max-width: 8rem;
+    }
+
+    @media (min-width: 640px) {
+        .chat-source-badge { max-width: 13rem; }
+    }
+
+    @media (min-width: 1024px) {
+        .chat-source-badge { max-width: 18rem; }
+    }
+
+    /* Единый стиль для компактных кнопок-иконок в шапке чата. */
+    .chat-toolbar-btn {
+        @apply inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-graphite-200
+               bg-white px-2.5 text-xs font-semibold text-graphite-600 shadow-e1 transition
+               duration-150 ease-swift hover:border-graphite-300 hover:bg-graphite-50 hover:text-graphite-900
+               disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-graphite-200
+               disabled:hover:bg-white disabled:hover:text-graphite-600;
+    }
+
+    /* «Передать» — единственное действие в шапке, которое ведёт наружу
+       диалога, поэтому выделено акцентным цветом, а не серым наравне
+       с остальными: иначе его не отличить от «Очистить»/«Загрузить». */
+    .chat-toolbar-btn-accent:not(:disabled) {
+        @apply border-brand-300 bg-brand-50 text-brand-700 hover:border-brand-400 hover:bg-brand-100 hover:text-brand-800;
+    }
+
+    .chat-container {
+        @apply flex flex-col;
+        min-width: 0;
+        height: calc(100vh - 72px);
+        min-height: 500px;
+        border-radius: 0;
+    }
+
+    /* --- Панель показателей ---------------------------------------- */
+
+    .chat-dashboard {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        height: calc(100vh - 72px);
+        border-right: 1px solid rgb(215 219 227 / 0.9);
+        background: linear-gradient(180deg, #fafbfc 0%, #f1f3f7 100%);
+    }
+
+    .chat-dashboard-header {
+        display: flex;
+        align-items: baseline;
+        gap: 0.5rem;
+        min-height: 72px;
+        padding: 0 1.25rem;
+        border-bottom: 1px solid rgb(215 219 227 / 0.9);
+    }
+
+    /*
+     * Панель действий беседы под шапкой чата: слева название диалога,
+     * справа «Передать» и «Очистить», разведённые разделителем и отступом.
+     * «Очистить» нейтральна, пока на неё не навели курсор или фокус, —
+     * случайное нажатие дороже, чем лишний взгляд на цвет.
+     */
+    .chat-convo-bar {
+        @apply flex items-center justify-between gap-3 border-b border-line bg-graphite-50/70 px-5 py-2.5 sm:px-7;
+    }
+    .chat-convo-eyebrow { @apply text-[0.625rem] font-bold uppercase leading-none tracking-[0.14em] text-graphite-500; }
+    .chat-convo-title { @apply mt-1 truncate text-sm font-semibold leading-5 text-graphite-900; }
+    .chat-convo-actions { @apply flex flex-none items-center gap-2; }
+    .chat-convo-sep { @apply mx-1 h-6 w-px flex-none bg-graphite-300; }
+    .chat-convo-btn {
+        @apply inline-flex h-9 flex-none items-center justify-center gap-2 rounded-control border border-graphite-200 bg-white px-3
+               text-xs font-semibold text-graphite-700 shadow-e1 transition duration-150 ease-swift
+               hover:border-brand-300 hover:bg-brand-50 hover:text-brand-800
+               disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:border-graphite-200 disabled:hover:bg-white disabled:hover:text-graphite-700;
+    }
+    .chat-convo-btn-danger:hover:not(:disabled), .chat-convo-btn-danger:focus-visible {
+        @apply border-rose-300 bg-rose-50 text-rose-700;
+    }
+    .chat-convo-btn-danger:focus-visible { @apply ring-rose-400; }
+    /* Узкий экран: остаются значки; названия есть в aria-label и title. */
+    @media (max-width: 519px) {
+        .chat-convo-bar { @apply px-3; }
+        .chat-convo-label { @apply sr-only; }
+        .chat-convo-btn { @apply w-9 px-0; }
+    }
+
+    .chat-dashboard-title { @apply text-sm font-bold tracking-tight text-graphite-900; }
+    .chat-dashboard-hint { @apply text-xs text-graphite-600; }
+
+    /* Прокручивается панель, а не страница: чат рядом должен остаться на месте. */
+    .chat-dashboard-body {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 1rem 1.25rem 1.5rem;
+    }
+
+    .chat-dashboard-body::-webkit-scrollbar { width: 6px; }
+    .chat-dashboard-body::-webkit-scrollbar-track { background: transparent; }
+    .chat-dashboard-body::-webkit-scrollbar-thumb { background: #b4bbc8; border-radius: 999px; }
+
+    /* Внутри панели у сетки виджетов своих внешних отступов быть не должно. */
+    .chat-dashboard-body .ai-chart-container { margin-top: 0; }
+
+    /*
+     * Карточка показателя не уже 240px, поэтому в колонке каждое число
+     * занимало целую строку и четыре числа съедали полэкрана. Числа встают
+     * в ряд по ширине колонки, всё остальное — на всю её ширину.
+     */
+    .chat-dashboard-body .ai-chart-container,
+    .chat-dashboard-body .ai-widget-more-body {
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+    }
+
+    .chat-dashboard-body .ai-widget:not(.ai-widget-kpi):not(.ai-widget-trend):not(.ai-widget-gauge) { grid-column: 1 / -1; }
+
+    .chat-dashboard-empty {
+        @apply flex h-full flex-col items-center justify-center gap-3 px-6 text-center text-sm text-graphite-600;
+    }
+
+    .chat-dashboard-empty-icon { font-size: 1.75rem; }
+
+    /*
+     * Ниже 1280px колонка показателей сжалась бы до нечитаемой ширины,
+     * поэтому она убирается, а виджеты возвращаются внутрь сообщения.
+     */
+    /*
+     * Три колонки — высота у сетки одна, и все колонки тянутся по ней.
+     *
+     * Раньше у панели показателей была собственная высота «экран минус шапка», а у чата — ещё и
+     * минимум 500px. В невысоком окне чат оказывался выше панели, и под серой панелью
+     * показывалась белая полоса. Теперь высоту задаёт сама сетка, а панель занимает всю её строку.
+     */
+    @media (min-width: 1280px) {
+        .chat-layout {
+            height: max(calc(100vh - 69px), 502px);
+            grid-template-rows: minmax(0, 1fr);
+        }
+
+        .chat-dashboard,
+        .chat-container { height: auto; min-height: 0; }
+    }
+    @media (max-width: 1279px) {
+        .chat-layout { grid-template-columns: 276px minmax(0, 1fr); }
+        .chat-layout.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
+        .chat-dashboard { display: none; }
+    }
+
+    @media (max-width: 1023px) {
+        .chat-layout,
+        .chat-layout.sidebar-collapsed { grid-template-columns: 1fr; border-radius: 1.25rem; }
+        .chat-fullscreen { width: 100%; margin-left: 0; margin-right: 0; }
+        .chat-sidebar { min-height: auto; border-right: 0; border-bottom: 1px solid rgb(215 219 227 / 0.9); }
+        .chat-history-list { max-height: 220px; }
+        .chat-container { height: calc(100vh - 460px); min-height: 500px; }
+    }
+
+    .chat-messages {
+        @apply flex-1 overflow-y-auto space-y-5 px-5 py-8 sm:px-10 lg:px-16;
+        scroll-behavior: smooth;
+    }
+
+    /* Message row */
+    .chat-message {
+        @apply flex w-full max-w-5xl gap-3;
+        opacity: 0;
+        transform: translateY(12px);
+        transition: opacity 0.3s ease, transform 0.3s ease;
+    }
+    .chat-message.message-enter-active {
+        opacity: 1;
+        transform: translateY(0);
+    }
+    .chat-message.user {
+        @apply ml-auto flex-row-reverse;
+    }
+
+    /*
+     * Телефон. Шапка (две строки кнопок), плашка источника и поле ввода занимали больше половины
+     * экрана 375x740: на саму переписку оставалось около 170px, а выбор модели вылезал за правый край.
+     * Шапка сжимается до одной строки заголовка и одной строки кнопок, переписка берёт остальное.
+     */
+    @media (max-width: 639px) {
+        .chat-container { height: calc(100dvh - 76px); min-height: 440px; }
+        .chat-header { min-height: 0; padding: 0.5rem 0.75rem; flex-wrap: wrap; gap: 0.5rem; }
+        .chat-header .chat-ai-avatar { display: none; }
+        .chat-header-actions { flex: 1 1 100%; justify-content: flex-start; gap: 0.375rem; }
+        .chat-header-actions label { flex: 1 1 0; min-width: 0; }
+        #llm-select { max-width: 100%; width: 100%; }
+        .chat-source-badge { max-width: 9rem; }
+        .chat-messages { padding: 1rem 0.75rem; }
+        .chat-source-banner { padding: 0.5rem 0.75rem; font-size: 0.75rem; gap: 0.5rem; }
+        .chat-input-area { padding: 0.5rem 0.75rem 0.75rem; }
+    }
+    .chat-message.error {
+        @apply flex-row;
+    }
+
+    /* Avatar */
+    .chat-avatar {
+        @apply grid h-9 w-9 flex-none place-items-center rounded-xl text-xs font-bold shadow-sm;
+    }
+    .chat-avatar.ai {
+        @apply bg-gradient-to-br from-brand-500 to-brand-700 text-white shadow-brand-500/20;
+    }
+    .chat-avatar.user {
+        @apply bg-gradient-to-br from-graphite-800 to-graphite-900 text-white shadow-graphite-900/20;
+    }
+    .chat-avatar.error {
+        @apply bg-gradient-to-br from-rose-400 to-rose-500 text-white shadow-rose-400/20;
+    }
+
+    /* Bubble */
+    .chat-bubble {
+        @apply max-w-[min(100%,_760px)] rounded-2xl px-5 py-4 shadow-sm;
+    }
+    .chat-bubble.ai {
+        @apply rounded-tl-md border border-graphite-200/80 bg-white text-graphite-700 shadow-[0_4px_18px_rgba(15,23,42,.04)];
+    }
+    .chat-bubble.user {
+        @apply rounded-tr-md bg-gradient-to-br from-brand-600 to-brand-700 text-white;
+    }
+    .chat-bubble.error {
+        @apply rounded-tl-md border border-rose-200 bg-rose-50 text-rose-700;
+    }
+
+    .chat-text {
+        @apply break-words text-[15px] leading-7;
+    }
+
+    .chat-markdown p { @apply mb-4 last:mb-0; }
+    .chat-markdown strong { @apply font-bold text-graphite-950; }
+    .chat-markdown h1, .chat-markdown h2, .chat-markdown h3 { @apply mb-3 mt-5 font-bold leading-tight text-graphite-950 first:mt-0; }
+    .chat-markdown h1 { @apply text-2xl; }
+    .chat-markdown h2 { @apply text-xl; }
+    .chat-markdown h3 { @apply text-lg; }
+    .chat-markdown ul { @apply mb-4 list-disc space-y-1 pl-5; }
+    .chat-markdown ol { @apply mb-4 list-decimal space-y-1 pl-5; }
+    .chat-markdown code { @apply rounded bg-graphite-100 px-1.5 py-0.5 font-mono text-xs text-brand-700; }
+    .chat-markdown pre { @apply mb-4 overflow-x-auto rounded-xl bg-graphite-950 p-4 font-mono text-xs leading-6 text-graphite-100; }
+    .chat-markdown pre code { @apply bg-transparent p-0 text-graphite-100; }
+    .chat-markdown blockquote { @apply mb-4 border-l-4 border-brand-300 pl-4 text-graphite-500; }
+    .chat-markdown hr { @apply my-4 border-t border-graphite-200; }
+
+    /* Таблицы ответа. Прокрутка живёт внутри обёртки: широкая таблица
+       иначе растягивает всю колонку чата. */
+    .chat-table { @apply -mx-1 mb-4 overflow-x-auto px-1; }
+    .chat-markdown table { @apply w-full border-collapse text-left text-[13px] leading-6; }
+    .chat-markdown th, .chat-markdown td { @apply whitespace-nowrap border-b border-graphite-100 px-3 py-1.5 align-top; }
+    .chat-markdown th { @apply border-b-graphite-200 font-semibold text-graphite-950; }
+    .chat-markdown tbody tr:last-child td { @apply border-b-0; }
+
+    /* Meta footer */
+    .chat-meta {
+        @apply mt-3 flex items-center gap-1.5 border-t border-graphite-100 pt-2 text-xs text-graphite-600;
+    }
+    .chat-meta-dot {
+        @apply inline-block h-1 w-1 rounded-full bg-graphite-300;
+    }
+    .chat-meta-sep {
+        @apply text-graphite-400;
+    }
+
+    /*
+     * Плашка о наполнении витрины над перепиской.
+     *
+     * Янтарная, пока витрина заполняется или заполнена не той базой: числа в ответах
+     * могут быть неполными, и это должно быть видно ещё до первого вопроса. Зелёная —
+     * короткое «готово» после окончания загрузки. Бегущее колечко только у «идёт загрузка».
+     */
+    .chat-source-banner {
+        @apply flex items-start gap-3 border-b border-amber-200 bg-amber-50 px-5 py-3 text-sm leading-snug text-amber-900 sm:px-10 lg:px-16;
+    }
+
+    .chat-source-banner-icon {
+        @apply mt-0.5 inline-block h-4 w-4 shrink-0 rounded-full border-2 border-amber-400;
+    }
+
+    .chat-source-banner[data-state='loading'] .chat-source-banner-icon {
+        @apply animate-spin border-amber-200 border-t-amber-500;
+    }
+
+    .chat-source-banner[data-state='ready'] {
+        @apply border-brand-200 bg-brand-50 text-brand-900;
+    }
+
+    .chat-source-banner[data-state='ready'] .chat-source-banner-icon {
+        @apply border-brand-500 bg-brand-500;
+    }
+
+    .chat-source-banner-text strong {
+        @apply font-semibold;
+    }
+    /* Suggestion buttons */
+    .chat-suggestion {
+        @apply inline-flex items-center gap-1.5 rounded-2xl border border-graphite-200 bg-white px-4 py-2 text-sm font-medium text-graphite-700 shadow-sm transition-all duration-200 ease-swift hover:-translate-y-px hover:border-brand-400 hover:bg-brand-50 hover:text-brand-800 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40 active:translate-y-0 active:scale-[0.98];
+    }
+
+    /*
+     * «Что спросить дальше» — в самой ленте, под последним ответом.
+     *
+     * Левый отступ равен аватару с зазором (h-9 + gap-3 = 3rem), поэтому блок стоит
+     * ровно под пузырём ответа, а не под аватаром. Чипы переносятся по содержимому;
+     * стрелка проявляется при наведении — так же, как у вариантов уточняющего вопроса.
+     */
+    .chat-followups {
+        @apply flex w-full max-w-5xl flex-col gap-2.5 pl-12;
+        animation: chat-clarify-in 0.25s ease-out;
+    }
+
+    .chat-followups-label {
+        @apply flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-graphite-400;
+    }
+
+    .chat-followups-label svg {
+        @apply text-brand-500;
+    }
+
+    .chat-followups-list {
+        @apply flex flex-wrap gap-2;
+    }
+
+    .chat-followup {
+        @apply inline-flex max-w-full items-center gap-2 rounded-2xl border border-graphite-200 bg-white px-4 py-2 text-left text-sm font-medium leading-snug text-graphite-700 shadow-sm transition-all duration-200 ease-swift hover:-translate-y-px hover:border-brand-400 hover:bg-brand-50 hover:text-brand-800 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40 active:translate-y-0 active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50;
+    }
+
+    .chat-followup::after {
+        content: '→';
+        @apply -translate-x-1 text-brand-500 opacity-0 transition-all duration-200;
+    }
+
+    .chat-followup:hover::after,
+    .chat-followup:focus-visible::after {
+        @apply translate-x-0 opacity-100;
+    }
+    /*
+     * Уточняющий вопрос: варианты ответа внутри самого сообщения.
+     *
+     * Чипы выровнены по левому краю и переносятся по содержимому, а не растягиваются на ширину
+     * пузыря: короткий вариант остаётся коротким, длинный занимает строку. Стрелка проявляется
+     * при наведении и подсказывает, что нажатие отправит вопрос сразу. «Напишу сам» отличается
+     * пунктиром и цветом бренда — это не ещё один вариант, а выход из списка.
+     */
+    .chat-clarify {
+        @apply mt-4 flex flex-wrap items-center gap-2 border-t border-graphite-100 pt-3.5;
+    }
+
+    .chat-clarify-label {
+        @apply w-full pb-0.5 text-[11px] font-semibold uppercase tracking-wider text-graphite-400;
+    }
+
+    .chat-clarify-chip {
+        @apply inline-flex max-w-full items-center gap-2 rounded-2xl border border-graphite-200 bg-white px-4 py-2.5 text-left text-sm font-medium leading-snug text-graphite-700 shadow-sm transition-all duration-200 ease-swift hover:-translate-y-px hover:border-brand-400 hover:bg-brand-50 hover:text-brand-800 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40 active:translate-y-0 active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50;
+    }
+
+    .chat-clarify-chip::after {
+        content: '→';
+        @apply -translate-x-1 text-brand-500 opacity-0 transition-all duration-200;
+    }
+
+    .chat-clarify-chip:hover::after,
+    .chat-clarify-chip:focus-visible::after {
+        @apply translate-x-0 opacity-100;
+    }
+
+    .chat-clarify-own {
+        @apply inline-flex items-center gap-2 rounded-2xl border border-dashed border-brand-300 bg-brand-50/60 px-4 py-2.5 text-sm font-semibold text-brand-700 transition-all duration-200 ease-swift hover:border-brand-500 hover:bg-brand-50 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40 active:scale-[0.98];
+    }
+
+    .chat-clarify-form {
+        @apply mt-1 flex w-full items-center gap-2 rounded-2xl border border-graphite-200 bg-graphite-50 p-1.5 pl-4 transition-all duration-200 focus-within:border-brand-400 focus-within:bg-white focus-within:ring-2 focus-within:ring-brand-500/20;
+        animation: chat-clarify-in 0.18s ease-out;
+    }
+
+    .chat-clarify-field {
+        @apply min-w-0 flex-1 appearance-none rounded-none border-0 bg-transparent px-0 py-2 text-sm text-graphite-900 shadow-none outline-none ring-0 placeholder:text-graphite-400 focus:border-0 focus:outline-none focus:ring-0;
+    }
+
+    .chat-clarify-send {
+        @apply inline-flex shrink-0 items-center rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors duration-200 hover:bg-brand-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40 disabled:cursor-not-allowed disabled:opacity-40;
+    }
+
+    @keyframes chat-clarify-in {
+        from {
+            opacity: 0;
+            transform: translateY(-4px);
+        }
+        to {
+            opacity: 1;
+            transform: translateY(0);
+        }
+    }
+
+    /*
+     * Поле ввода в духе привычных чатов: одна скруглённая строка по центру, кнопка-кружок
+     * внутри справа, ничего лишнего вокруг.
+     *
+     * Прежние варианты рисовали рамку на самом textarea, потом — карточку с нижней строкой
+     * из подсказки клавиш, счётчика и кнопки. На узкой колонке подсказка переносилась по
+     * слову и ломала всю карточку. Теперь подсказки клавиш нет вовсе (Enter отправляет,
+     * Shift+Enter — новая строка), а число символов показывается только у предела.
+     *
+     * Кнопка прижата книзу: когда текст вырастает в несколько строк, она остаётся у нижнего
+     * края, а не уезжает на середину. Полоса прокрутки включается из скрипта лишь тогда,
+     * когда текст перерос предельную высоту.
+     */
+    .chat-input-area {
+        @apply bg-white px-4 pb-5 pt-3 sm:px-8;
+    }
+
+    .chat-composer {
+        @apply relative mx-auto flex w-full max-w-3xl items-end gap-2 rounded-[28px] border border-graphite-200 bg-white py-2 pl-5 pr-2 shadow-[0_2px_14px_rgba(15,23,42,.07)] transition-all duration-200 hover:border-graphite-300 focus-within:border-graphite-300 focus-within:shadow-[0_6px_26px_rgba(15,23,42,.12)];
+    }
+
+    .chat-input {
+        @apply block max-h-[200px] min-h-[40px] w-full flex-1 resize-none appearance-none rounded-none border-0 bg-transparent px-0 py-2 text-[15px] leading-6 text-graphite-900 shadow-none outline-none ring-0 placeholder:text-graphite-400 focus:border-0 focus:outline-none focus:ring-0;
+        overflow-y: hidden;
+        scrollbar-width: thin;
+    }
+
+    .chat-input::-webkit-scrollbar { width: 6px; }
+    .chat-input::-webkit-scrollbar-track { background: transparent; }
+    .chat-input::-webkit-scrollbar-thumb { @apply rounded-full bg-graphite-300; }
+
+    /* Число символов — над правым краем строки и только у предела. */
+    .char-count {
+        @apply pointer-events-none absolute -top-6 right-4 select-none text-xs tabular-nums font-semibold text-amber-600 opacity-0 transition-opacity duration-200;
+    }
+
+    .char-count[data-state='near'] {
+        @apply opacity-100;
+    }
+
+    .chat-send-btn {
+        @apply grid h-10 w-10 flex-none place-items-center rounded-full bg-brand-600 text-white transition-all duration-200 hover:bg-brand-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50;
+    }
+
+    /* Пока вопроса нет — приглушена, как у привычных чатов; цвет приходит вместе с текстом. */
+    .chat-send-btn[data-empty='true'] {
+        @apply bg-graphite-200 text-graphite-400 hover:bg-graphite-200;
+    }
+
+    .chat-send-btn.sending {
+        @apply animate-pulse bg-brand-500;
+    }
+    /* Connection dot */
+    .connection-dot {
+        @apply inline-block h-1.5 w-1.5 rounded-full;
+    }
+    .connection-dot.online {
+        @apply bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,.4)];
+    }
+    .connection-dot.offline {
+        @apply bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,.4)];
+    }
+
+    /* Typing indicator */
+    .typing-indicator {
+        @apply mt-2 inline-flex items-center gap-1;
+    }
+    .typing-indicator span {
+        @apply h-1.5 w-1.5 rounded-full bg-brand-400;
+        animation: typing-bounce 1.4s ease-in-out infinite;
+    }
+    .typing-indicator span:nth-child(2) { animation-delay: 0.2s; }
+    .typing-indicator span:nth-child(3) { animation-delay: 0.4s; }
+
+    @keyframes typing-bounce {
+        0%, 80%, 100% { transform: scale(0.6); opacity: 0.4; }
+        40% { transform: scale(1); opacity: 1; }
+    }
+
+    /* Chat header avatar */
+    .chat-ai-avatar {
+        @apply grid h-10 w-10 place-items-center rounded-xl bg-gradient-to-br from-brand-500 to-brand-700 text-white shadow-lg shadow-brand-500/25;
+    }
+
+    /* Chat error */
+    .chat-error {
+        @apply mt-2 text-sm text-rose-700;
+    }
+}
+
+/*
+ * График в ответе ассистента.
+ *
+ * Всё живёт внутри .ai-chart-container и ничего не задаёт снаружи: правила
+ * ниже не касаются ни одного элемента вёрстки чата. `contain` отсекает
+ * влияние на раскладку страницы окончательно — пересчёт размеров графика
+ * не заставляет браузер пересобирать ленту сообщений.
+ */
+.ai-chart-container {
+    /*
+     * Цвета совпадают с палитрой графиков (см. ai-widgets.js): подписи и
+     * сетка носят цвет текста, а не цвет ряда, а поверхность карточки —
+     * та самая, против которой проверялся контраст палитры.
+     */
+    --ai-line: rgba(11, 11, 11, 0.10);
+    --ai-text: #52514e;
+    --ai-muted: #898781;
+    --ai-ink: #0b0b0b;
+    --ai-surface: #ffffff;
+    --ai-plane: #f9f9f7;
+    --ai-accent: #2a78d6;
+    --ai-up: #006300;
+    --ai-down: #d03b3b;
+
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 0.75rem;
+    width: 100%;
+    margin-top: 0.875rem;
+    box-sizing: border-box;
+    /* Без `size`: с ним Chart.js перестаёт замечать изменение ширины
+       контейнера и не пересчитывает холст под новый размер экрана. */
+    contain: layout paint;
+    color: var(--ai-text);
+    font-size: 0.8125rem;
+    line-height: 1.35;
+}
+
+.ai-widget {
+    box-sizing: border-box;
+    padding: 1rem 1.125rem 1.125rem;
+    border: 1px solid var(--ai-line);
+    border-radius: 0.875rem;
+    background: var(--ai-surface);
+    box-shadow: 0 1px 2px rgba(11, 11, 11, 0.04);
+    min-width: 0;
+}
+
+/* Виджеты с осями и таблицы занимают всю ширину панели. */
+.ai-widget-chart,
+.ai-widget-table,
+.ai-widget-heatmap,
+.ai-widget-toplist,
+.ai-widget-funnel,
+.ai-widget-waterfall,
+.ai-widget-sharebar {
+    grid-column: 1 / -1;
+}
+
+.ai-widget-title {
+    margin-bottom: 0.75rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--ai-text);
+}
+
+/* --- Профессиональные виджеты (ai-pro-widgets.js) -------------------- */
+
+.ai-pro-legend { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin-bottom: 0.75rem; font-size: 0.75rem; color: var(--ai-text); }
+.ai-pro-legend-item { display: inline-flex; align-items: center; gap: 0.375rem; }
+.ai-pro-legend-mark { display: inline-block; flex: none; }
+.ai-pro-legend-mark.dot { width: 8px; height: 8px; border-radius: 50%; }
+.ai-pro-legend-mark.bar { width: 14px; height: 8px; border-radius: 2px; }
+.ai-pro-legend-mark.line { width: 3px; height: 12px; border-radius: 1px; }
+
+/* Сводка и ящик: ячейки с числом под подписью. */
+.ai-stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr)); gap: 0.5rem; }
+.ai-stat-grid.is-compact { grid-template-columns: repeat(auto-fit, minmax(5.25rem, 1fr)); margin-top: 0.75rem; }
+.ai-stat-grid.is-compact .ai-stat-value { font-size: 0.8125rem; white-space: nowrap; }
+.ai-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 0.125rem;
+    min-width: 0;
+    padding: 0.5rem 0.625rem;
+    border-radius: 0.625rem;
+    background: var(--ai-plane);
+}
+.ai-stat-label { font-size: 0.6875rem; color: var(--ai-muted); }
+.ai-stat-value { font-size: 0.9375rem; font-weight: 600; color: var(--ai-ink); font-variant-numeric: tabular-nums; overflow-wrap: break-word; }
+.ai-stat-hint { font-size: 0.6875rem; color: var(--ai-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Матрица связей. */
+.ai-corr-grid { display: grid; gap: 3px; align-items: stretch; }
+.ai-corr-head, .ai-corr-rowname { font-size: 0.6875rem; color: var(--ai-text); overflow-wrap: anywhere; }
+.ai-corr-head { align-self: end; text-align: center; padding-bottom: 0.25rem; }
+.ai-corr-rowname { align-self: center; font-weight: 600; }
+.ai-corr-cell {
+    min-width: 0;
+    display: grid;
+    place-items: center;
+    min-height: 2.25rem;
+    border-radius: 0.375rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+.ai-corr-cell.is-self { outline: 1px dashed var(--ai-line); outline-offset: -3px; }
+
+/* Сравнение со средним: полоса и два ориентира. */
+.ai-bullet-row, .ai-diverge-row {
+    display: grid;
+    align-items: center;
+    gap: 0.625rem;
+    margin-bottom: 0.5rem;
+}
+.ai-bullet-row { grid-template-columns: minmax(4.5rem, 7.5rem) minmax(0, 1fr) 4.5rem; }
+.ai-bullet-label, .ai-diverge-label {
+    font-size: 0.75rem;
+    line-height: 1.25;
+    color: var(--ai-text);
+    /* Две строки вместо одной с многоточием: «Алкогольная проду…» дважды подряд не различить. */
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+}
+.ai-bullet-track { position: relative; height: 14px; border-radius: 3px; background: rgba(11, 11, 11, 0.06); }
+.ai-bullet-bar { height: 100%; border-radius: 3px; }
+.ai-bullet-marker { position: absolute; top: -3px; bottom: -3px; width: 3px; margin-left: -1px; border-radius: 1px; }
+.ai-bullet-marker.is-median { top: 1px; bottom: 1px; width: 2px; }
+.ai-bullet-value { text-align: right; font-size: 0.75rem; font-weight: 600; color: var(--ai-ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* Отклонение от среднего: ноль посередине. */
+.ai-diverge-row { grid-template-columns: minmax(4.5rem, 7.5rem) minmax(0, 1fr) 5.5rem; }
+.ai-diverge-track { position: relative; height: 14px; }
+.ai-diverge-track::before { content: ''; position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--ai-muted); }
+.ai-diverge-bar { position: absolute; top: 2px; bottom: 2px; min-width: 2px; border-radius: 2px; }
+.ai-diverge-row .ai-growth-chip { justify-self: end; }
+
+/* Ящик с усами. */
+.ai-box-field { position: relative; height: 44px; margin: 0.5rem 0 0.25rem; }
+.ai-box-whisker { position: absolute; top: 50%; height: 2px; margin-top: -1px; background: var(--ai-muted); }
+.ai-box-body { position: absolute; top: 8px; bottom: 8px; border: 2px solid; border-radius: 4px; box-sizing: border-box; }
+.ai-box-median { position: absolute; top: 4px; bottom: 4px; width: 3px; margin-left: -1px; border-radius: 1px; }
+.ai-box-outlier { position: absolute; top: 50%; width: 10px; height: 10px; margin: -5px 0 0 -5px; border: 2px solid var(--ai-surface); border-radius: 50%; box-sizing: border-box; }
+.ai-box-axis { display: flex; justify-content: space-between; font-size: 0.6875rem; color: var(--ai-muted); }
+
+/* ABC-классы. */
+.ai-abc-strip { display: flex; height: 2rem; margin-bottom: 0.75rem; overflow: hidden; border-radius: 0.5rem; gap: 2px; }
+.ai-abc-part { display: grid; place-items: center; min-width: 1.25rem; font-size: 0.8125rem; font-weight: 700; color: #ffffff; }
+.ai-abc-row { display: flex; align-items: center; gap: 0.75rem; padding: 0.375rem 0; }
+.ai-abc-badge { display: grid; flex: none; place-items: center; width: 1.75rem; height: 1.75rem; border-radius: 0.5rem; font-size: 0.8125rem; font-weight: 700; color: #ffffff; }
+.ai-abc-text { display: flex; flex-direction: column; min-width: 0; }
+.ai-abc-main { font-size: 0.8125rem; font-weight: 600; color: var(--ai-ink); }
+.ai-abc-sub { font-size: 0.75rem; color: var(--ai-muted); }
+
+/* Последний период и лучший/худший. */
+.ai-momentum-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem; }
+.ai-momentum-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.5rem 0; border-top: 1px solid var(--ai-line); }
+.ai-momentum-text { display: flex; flex-direction: column; min-width: 0; }
+.ai-momentum-title { font-size: 0.8125rem; font-weight: 600; color: var(--ai-text); }
+.ai-momentum-base { font-size: 0.75rem; color: var(--ai-muted); }
+
+.ai-extremes-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 0.625rem; }
+.ai-extreme { display: flex; flex-direction: column; align-items: flex-start; gap: 0.25rem; padding: 0.75rem; border-radius: 0.75rem; background: var(--ai-plane); border-left: 3px solid var(--ai-muted); }
+.ai-extreme.up { border-left-color: var(--ai-up); }
+.ai-extreme.down { border-left-color: var(--ai-down); }
+.ai-extreme-name { font-size: 0.75rem; font-weight: 700; color: var(--ai-text); }
+.ai-extreme-when { font-size: 0.75rem; color: var(--ai-muted); }
+.ai-extreme .ai-kpi-value { font-size: 1.25rem; }
+.ai-extreme-hint { font-size: 0.6875rem; color: var(--ai-muted); }
+
+/* Шапка тренда над графиком. */
+.ai-trend-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin-bottom: 0.5rem; }
+.ai-trend-detail { font-size: 0.75rem; color: var(--ai-muted); }
+
+@media (max-width: 480px) {
+    .ai-bullet-row { grid-template-columns: minmax(3.5rem, 5rem) minmax(0, 1fr) 3.75rem; }
+    .ai-diverge-row { grid-template-columns: minmax(3.5rem, 5rem) minmax(0, 1fr) 4.75rem; }
+}
+
+/* --- Виджеты, привязанные к теме запроса (ai-topic-widgets.js) ------- */
+
+.ai-kpi-delta.flat { color: var(--ai-muted); background: var(--ai-plane); }
+.ai-kpi-value.is-muted { color: var(--ai-muted); }
+.ai-spark-axis { display: flex; justify-content: space-between; margin-top: 0.125rem; font-size: 0.625rem; color: var(--ai-muted); }
+.ai-compare-foot { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.625rem; }
+.ai-compare-foot .ai-widget-note { margin: 0; }
+.ai-gauge-value { text-align: center; }
+.ai-widget-gauge .ai-kpi-caption { text-align: center; }
+.ai-funnel-share { font-weight: 500; color: var(--ai-muted); }
+.ai-diverge-row.is-wide { grid-template-columns: minmax(4.5rem, 8rem) minmax(0, 1fr) auto; }
+.ai-waterfall-net { display: flex; align-items: center; justify-content: space-between; margin-top: 0.5rem; padding-top: 0.625rem; border-top: 1px solid var(--ai-line); font-weight: 600; color: var(--ai-ink); }
+.ai-cell-text { white-space: normal; min-width: 7rem; max-width: 16rem; }
+.ai-empty-hint { padding-bottom: 0.5rem; font-size: 0.75rem; color: var(--ai-muted); }
+.ai-widget-empty { border-style: dashed; }
+.ai-widget-heatmap .ai-heat-cell { display: grid; place-items: center; min-height: 2.75rem; font-size: 0.9375rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ai-widget-heatmap .ai-heat-col, .ai-widget-heatmap .ai-heat-row { display: grid; place-items: center; font-size: 0.8125rem; font-weight: 700; color: var(--ai-text); }
+
+/* --- Панель на весь экран ------------------------------------------- */
+
+.ai-panel-bar { grid-column: 1 / -1; display: flex; justify-content: flex-end; }
+
+.ai-panel-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.3125rem 0.625rem;
+    border: 1px solid var(--ai-line);
+    border-radius: 999px;
+    background: var(--ai-surface);
+    color: var(--ai-text);
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease;
+}
+.ai-panel-btn svg { width: 0.875rem; height: 0.875rem; }
+.ai-panel-btn:hover { border-color: var(--ai-accent); color: var(--ai-ink); }
+.ai-panel-btn:focus-visible { outline: 2px solid var(--ai-accent); outline-offset: 2px; }
+
+/*
+ * Полный экран: сетка из двенадцати колонок. Числа занимают по три (по две
+ * на широком экране), графики — по половине или трети ширины, таблицы и
+ * блок подробностей — всю строку. Так на большом мониторе виджеты лежат
+ * плиткой, а не вытянутой лентой в узкой колонке.
+ */
+.ai-chart-container.is-full {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 1.25rem 1.5rem 2rem;
+    overflow-y: auto;
+    align-content: start;
+    background: var(--ai-plane);
+    grid-template-columns: repeat(12, minmax(0, 1fr)) !important;
+    gap: 1rem;
+    font-size: 0.875rem;
+}
+
+.ai-chart-container.is-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    height: auto;
+}
+
+.ai-chart-container.is-full .ai-panel-bar {
+    position: sticky;
+    top: -1.25rem;
+    z-index: 5;
+    margin: -1.25rem -1.5rem 0;
+    padding: 0.75rem 1.5rem;
+    background: color-mix(in srgb, var(--ai-plane) 90%, transparent);
+    backdrop-filter: blur(6px);
+}
+
+.ai-chart-container.is-full > .ai-widget,
+.ai-chart-container.is-full .ai-widget-more-body > .ai-widget { grid-column: span 6 !important; }
+.ai-chart-container.is-full > .ai-widget-kpi,
+.ai-chart-container.is-full > .ai-widget-trend,
+.ai-chart-container.is-full > .ai-widget-gauge { grid-column: span 3 !important; }
+.ai-chart-container.is-full > .ai-widget-table,
+.ai-chart-container.is-full > .ai-widget-empty,
+.ai-chart-container.is-full > .ai-widget-progress,
+.ai-chart-container.is-full > .ai-widget-multiples,
+.ai-chart-container.is-full > .ai-widget-calendar,
+.ai-chart-container.is-full .ai-widget-more-body > .ai-widget-table,
+.ai-chart-container.is-full .ai-widget-more-body > .ai-widget-multiples,
+.ai-chart-container.is-full .ai-widget-more-body > .ai-widget-calendar { grid-column: 1 / -1 !important; }
+.ai-chart-container.is-full .ai-widget-more { grid-column: 1 / -1 !important; }
+.ai-chart-container.is-full .ai-widget-more-body {
+    grid-template-columns: repeat(12, minmax(0, 1fr)) !important;
+    gap: 1rem;
+}
+.ai-chart-container.is-full .ai-widget-canvas { height: 340px; }
+
+@media (min-width: 1500px) {
+    .ai-chart-container.is-full > .ai-widget,
+    .ai-chart-container.is-full .ai-widget-more-body > .ai-widget { grid-column: span 4 !important; }
+    .ai-chart-container.is-full > .ai-widget-kpi,
+    .ai-chart-container.is-full > .ai-widget-trend,
+    .ai-chart-container.is-full > .ai-widget-gauge { grid-column: span 2 !important; }
+    .ai-chart-container.is-full > .ai-widget-table,
+    .ai-chart-container.is-full > .ai-widget-empty,
+    .ai-chart-container.is-full > .ai-widget-progress,
+    .ai-chart-container.is-full .ai-widget-more-body > .ai-widget-table { grid-column: 1 / -1 !important; }
+}
+
+@media (max-width: 700px) {
+    .ai-chart-container.is-full > .ai-widget,
+    .ai-chart-container.is-full .ai-widget-more-body > .ai-widget { grid-column: 1 / -1 !important; }
+    .ai-chart-container.is-full > .ai-widget-kpi,
+    .ai-chart-container.is-full > .ai-widget-trend,
+    .ai-chart-container.is-full > .ai-widget-gauge { grid-column: span 6 !important; }
+}
+
+/* --- Удобство на полном экране: фильтр, увеличение, сохранение ------- */
+
+.ai-chart-container [hidden] { display: none !important; }
+
+/* Фильтр виден только на полном экране. */
+.ai-panel-filters { display: none; flex-wrap: wrap; gap: 0.375rem; margin-right: auto; }
+.ai-chart-container.is-full .ai-panel-filters { display: flex; }
+.ai-chart-container.is-full .ai-panel-bar { justify-content: space-between; align-items: center; gap: 0.75rem; }
+
+.ai-panel-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.3125rem 0.75rem;
+    border: 1px solid var(--ai-line);
+    border-radius: 999px;
+    background: var(--ai-surface);
+    color: var(--ai-text);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.ai-panel-chip span { font-weight: 500; color: var(--ai-muted); font-variant-numeric: tabular-nums; }
+.ai-panel-chip:hover { border-color: var(--ai-accent); }
+.ai-panel-chip[aria-pressed='true'] { background: var(--ai-accent); border-color: var(--ai-accent); color: #ffffff; }
+.ai-panel-chip[aria-pressed='true'] span { color: rgba(255, 255, 255, 0.85); }
+.ai-panel-chip:focus-visible { outline: 2px solid var(--ai-accent); outline-offset: 2px; }
+
+/* Инструменты виджета: появляются по наведению и по фокусу с клавиатуры. */
+.ai-widget { position: relative; }
+.ai-widget-tools {
+    position: absolute;
+    top: 0.5rem;
+    right: 0.5rem;
+    z-index: 4;
+    display: none;
+    gap: 0.25rem;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+}
+.ai-chart-container.is-full .ai-widget-tools { display: flex; }
+/* У графика в правом углу уже стоит меню типа диаграммы. */
+.ai-chart-container.is-full .ai-widget-chart .ai-widget-tools { right: 2.75rem; }
+.ai-chart-container.is-full .ai-widget:hover .ai-widget-tools,
+.ai-chart-container.is-full .ai-widget:focus-within .ai-widget-tools { opacity: 1; }
+
+.ai-widget-tool {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border: 1px solid var(--ai-line);
+    border-radius: 0.5rem;
+    background: var(--ai-surface);
+    color: var(--ai-text);
+    cursor: pointer;
+}
+.ai-widget-tool svg { width: 0.9375rem; height: 0.9375rem; }
+.ai-widget-tool:hover { border-color: var(--ai-accent); color: var(--ai-ink); }
+.ai-widget-tool[aria-pressed='true'] { background: var(--ai-accent); border-color: var(--ai-accent); color: #ffffff; }
+.ai-widget-tool:focus-visible { outline: 2px solid var(--ai-accent); outline-offset: 2px; }
+
+/* На экране без наведения (планшет) инструменты видны всегда. */
+@media (hover: none) {
+    .ai-chart-container.is-full .ai-widget-tools { opacity: 1; }
+}
+
+/* Увеличенный виджет: вся строка и высокий холст. */
+.ai-chart-container.is-full .ai-widget.is-zoomed { grid-column: 1 / -1 !important; }
+.ai-chart-container.is-full .ai-widget.is-zoomed .ai-widget-canvas { height: min(70vh, 640px) !important; }
+
+/* --- Подробный анализ: свёрнутый блок под основным ответом ---------- */
+
+.ai-widget-more {
+    grid-column: 1 / -1;
+    min-width: 0;
+}
+
+.ai-widget-more-summary {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.75rem 1.125rem;
+    border: 1px dashed var(--ai-line);
+    border-radius: 0.875rem;
+    background: var(--ai-surface);
+    color: var(--ai-text);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+}
+
+.ai-widget-more-summary::-webkit-details-marker { display: none; }
+
+.ai-widget-more-summary::before {
+    content: '';
+    width: 0.4rem;
+    height: 0.4rem;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: rotate(-45deg);
+    transition: transform 0.15s ease;
+}
+
+.ai-widget-more[open] > .ai-widget-more-summary::before { transform: rotate(45deg); }
+.ai-widget-more-summary:hover { border-color: var(--ai-accent); color: var(--ai-ink); }
+.ai-widget-more-summary:focus-visible { outline: 2px solid var(--ai-accent); outline-offset: 2px; }
+
+.ai-widget-more-count {
+    min-width: 1.4rem;
+    padding: 0 0.4rem;
+    border-radius: 999px;
+    background: var(--ai-plane);
+    color: var(--ai-muted);
+    font-size: 0.75rem;
+    text-align: center;
+}
+
+.ai-widget-more-body {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 0.75rem;
+    margin-top: 0.75rem;
+}
+
+/* --- Графики ------------------------------------------------------- */
+
+/*
+ * Виджет-график позиционируется относительно себя: тулбар с переключателем
+ * типа диаграммы лежит в правом верхнем углу и не двигает содержимое.
+ */
+.ai-widget-chart {
+    position: relative;
+}
+
+.ai-widget-toolbar {
+    position: absolute;
+    top: 0.875rem;
+    right: 0.875rem;
+    z-index: 5;
+}
+
+.ai-widget-chart-toggle {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border: 1px solid var(--ai-line);
+    border-radius: 0.5rem;
+    background: var(--ai-surface);
+    color: var(--ai-muted);
+    cursor: pointer;
+    transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.ai-widget-chart-toggle:hover {
+    color: var(--ai-accent);
+    border-color: var(--ai-accent);
+}
+
+.ai-widget-chart-toggle svg {
+    width: 14px;
+    height: 14px;
+}
+
+.ai-chart-menu {
+    position: absolute;
+    top: calc(100% + 0.25rem);
+    right: 0;
+    min-width: 150px;
+    padding: 0.25rem;
+    background: var(--ai-surface);
+    border: 1px solid var(--ai-line);
+    border-radius: 0.625rem;
+    box-shadow: 0 6px 24px rgba(15, 23, 42, 0.12);
+    z-index: 30;
+}
+
+.ai-chart-menu.hidden {
+    display: none;
+}
+
+.ai-chart-menu-item {
+    display: block;
+    width: 100%;
+    padding: 0.4rem 0.6rem;
+    text-align: left;
+    font-size: 0.75rem;
+    line-height: 1.35;
+    color: var(--ai-text);
+    background: transparent;
+    border: none;
+    border-radius: 0.375rem;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+
+.ai-chart-menu-item:hover {
+    background: rgba(99, 102, 241, 0.08);
+    color: var(--ai-accent);
+}
+
+.ai-widget-canvas {
+    position: relative;
+    height: 300px;
+}
+
+/*
+ * Размеры холста задаёт Chart.js, а не эти правила.
+ *
+ * Раньше здесь стояли width/height со !important — они перебивали
+ * собственные размеры библиотеки: на узком экране CSS-ширина холста
+ * становилась 289px, а буфер рисования оставался 1171px, и график
+ * расплывался. Оставлено только то, что библиотека не трогает.
+ */
+.ai-widget-canvas > canvas {
+    display: block;
+    max-width: 100%;
+}
+
+/* --- KPI, тренд, сравнение ----------------------------------------- */
+
+/*
+ * Крупное число набирается пропорциональными цифрами: с табличными
+ * («tabular-nums») значение вроде 121 выглядит разреженным на таком кегле.
+ * Табличные остаются там, где цифры выстраиваются в столбец — в таблицах.
+ */
+.ai-kpi-value {
+    font-size: 1.75rem;
+    font-weight: 600;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    font-variant-numeric: proportional-nums;
+    color: var(--ai-ink);
+}
+
+.ai-kpi-caption {
+    margin-top: 0.25rem;
+    font-size: 0.75rem;
+    color: var(--ai-muted);
+}
+
+.ai-kpi-delta,
+.ai-trend {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    margin-top: 0.4rem;
+    padding: 0.15rem 0.45rem;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    font-weight: 600;
+}
+
+.ai-kpi-delta.up, .ai-trend.up { color: var(--ai-up); background: rgba(16, 185, 129, 0.12); }
+.ai-kpi-delta.down, .ai-trend.down { color: var(--ai-down); background: rgba(244, 63, 94, 0.12); }
+.ai-trend .ai-kpi-value { font-size: 1.125rem; }
+.ai-kpi-arrow { font-size: 0.625rem; line-height: 1; }
+
+.ai-sparkline {
+    display: block;
+    width: 100%;
+    height: 34px;
+    margin-top: 0.5rem;
+}
+
+.ai-sparkline polyline {
+    fill: none;
+    stroke: var(--ai-accent);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    vector-effect: non-scaling-stroke;
+}
+
+.ai-compare { display: flex; align-items: center; gap: 0.75rem; }
+.ai-compare-side { flex: 1; min-width: 0; }
+.ai-compare-arrow { color: var(--ai-muted); font-size: 1.125rem; }
+
+/*
+ * Разброс: подпись слева, число справа, по строке на величину.
+ *
+ * Раньше три числа делили ширину карточки поровну и налезали друг
+ * на друга: десятизначная выручка в сто пикселей не помещается,
+ * а число — неразрывный токен, переносить его некуда.
+ */
+.ai-range-item {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.3125rem 0;
+    border-bottom: 1px solid var(--ai-line);
+}
+
+.ai-range-item:last-child { border-bottom: 0; padding-bottom: 0; }
+
+.ai-range-label { flex: none; font-size: 0.75rem; color: var(--ai-muted); }
+
+/* Табличные цифры: три числа выстраиваются в столбец и сравниваются взглядом. */
+.ai-range-value {
+    min-width: 0;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--ai-ink);
+    overflow-wrap: anywhere;
+    text-align: right;
+}
+
+/* Прогресс-строки, водопад ------------------ */
+
+.ai-progress-row,
+.ai-top-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.3rem;
+}
+
+.ai-progress-label, .ai-top-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Числа в списках носят цвет чернил темы, а не жёстко заданный: иначе
+   в тёмной теме они остаются тёмными на тёмном. */
+.ai-progress-value, .ai-top-value { font-weight: 600; color: var(--ai-ink); flex: none; font-variant-numeric: tabular-nums; }
+
+.ai-progress-track,
+.ai-top-track {
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.18);
+    overflow: hidden;
+}
+
+.ai-progress-bar {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--ai-accent), #06b6d4);
+    transition: width 0.4s ease;
+}
+
+.ai-top-bar { height: 100%; border-radius: 999px; transition: width 0.4s ease; }
+.ai-top-row + .ai-top-row { margin-top: 0.55rem; }
+
+.ai-share-track {
+    display: flex;
+    height: 14px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: rgba(148, 163, 184, 0.18);
+}
+
+.ai-share-seg { height: 100%; transition: width 0.4s ease; }
+.ai-share-legend { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.6rem; }
+.ai-share-chip { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.75rem; }
+.ai-share-dot { width: 8px; height: 8px; border-radius: 999px; flex: none; }
+
+.ai-funnel-row,
+.ai-waterfall-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.ai-funnel-row + .ai-funnel-row,
+.ai-waterfall-row + .ai-waterfall-row { margin-top: 0.4rem; }
+
+.ai-funnel-label,
+.ai-waterfall-label {
+    flex: 0 0 34%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ai-funnel-bar { height: 18px; border-radius: 0.35rem; transition: width 0.4s ease; }
+.ai-funnel-value, .ai-waterfall-value { flex: none; font-weight: 600; color: var(--ai-ink); font-variant-numeric: tabular-nums; }
+
+.ai-waterfall-track { flex: 1; height: 16px; background: rgba(148, 163, 184, 0.14); border-radius: 0.35rem; }
+.ai-waterfall-bar { height: 100%; border-radius: 0.35rem; transition: width 0.4s ease; }
+.ai-waterfall-bar.up { background: var(--ai-up); }
+.ai-waterfall-bar.down { background: var(--ai-down); }
+
+/* --- Датчик -------------------------------------------------------- */
+
+.ai-gauge { display: block; width: 100%; max-width: 190px; margin: 0 auto 0.25rem; }
+.ai-gauge-track, .ai-gauge-fill { fill: none; stroke-width: 9; stroke-linecap: round; }
+.ai-gauge-track { stroke: rgba(148, 163, 184, 0.2); }
+.ai-gauge-fill { stroke: var(--ai-accent); transition: stroke-dasharray 0.5s ease; }
+.ai-widget-gauge { text-align: center; }
+
+/* --- Таблицы и тепловая матрица ------------------------------------ */
+
+/* Широкая таблица прокручивается внутри себя, страница не разъезжается. */
+.ai-table-scroll { overflow-x: auto; }
+.ai-table { width: 100%; border-collapse: collapse; font-size: 0.75rem; white-space: nowrap; }
+.ai-table th, .ai-table td { padding: 0.4rem 0.55rem; text-align: left; border-bottom: 1px solid var(--ai-line); }
+.ai-table th { font-weight: 600; color: var(--ai-muted); }
+.ai-table tfoot td { font-weight: 650; color: var(--ai-ink); border-bottom: none; border-top: 2px solid var(--ai-line); }
+
+.ai-heat-grid { display: grid; gap: 2px; overflow-x: auto; font-size: 0.6875rem; }
+.ai-heat-corner { }
+.ai-heat-col, .ai-heat-row { padding: 0.25rem 0.35rem; color: var(--ai-muted); white-space: nowrap; }
+.ai-heat-col { text-align: center; }
+.ai-heat-cell { padding: 0.35rem 0.25rem; text-align: center; border-radius: 0.25rem; }
+
+/* --- Пустое состояние ---------------------------------------------- */
+
+.ai-widget-empty { text-align: center; }
+.ai-empty-text { padding: 0.75rem 0; color: var(--ai-muted); }
+
+/* --- Адаптивность --------------------------------------------------- */
+
+@media (max-width: 768px) {
+    .ai-chart-container { grid-template-columns: 1fr; gap: 0.625rem; }
+    .ai-widget { padding: 0.625rem; }
+    .ai-widget-canvas { height: 250px; }
+    .ai-kpi-value { font-size: 1.25rem; }
+    .ai-funnel-label, .ai-waterfall-label { flex-basis: 40%; }
+}
+
+@media (max-width: 480px) {
+    .ai-widget-canvas { height: 210px; }
+    .ai-compare { flex-direction: column; align-items: stretch; gap: 0.35rem; }
+    .ai-compare-arrow { display: none; }
+}
+
+/*
+ * Тёмный набор включается выбором темы, а не настройкой операционной системы.
+ *
+ * Прежде здесь стоял @media (prefers-color-scheme: dark) — и у пользователя
+ * с тёмной ОС карточки показателей становились серыми внутри светлого чата:
+ * приложение своей тёмной темы не имеет, поэтому переключалась только панель
+ * виджетов. Тёмная тема выбирается сознательно; тогда включаются и цвета,
+ * проверенные против тёмной поверхности.
+ */
+html.dark .ai-chart-container,
+html[data-theme='dark'] .ai-chart-container {
+    --ai-line: rgba(255, 255, 255, 0.10);
+    --ai-text: #c3c2b7;
+    --ai-muted: #898781;
+    --ai-ink: #ffffff;
+    --ai-surface: #2f343f;
+    --ai-plane: #0d0d0d;
+    --ai-accent: #3987e5;
+    --ai-up: #0ca30c;
+    --ai-down: #e66767;
+}
+
+html.dark .ai-chart-menu,
+html[data-theme='dark'] .ai-chart-menu {
+    background: #2f343f;
+}
+
+/* --- Аналитические виджеты ------------------------------------------ */
+
+/*
+ * Пояснение под графиком: там, где вывод нужно назвать словами — «80 %
+ * итога дают четыре позиции». Тон приглушённый: это подпись к данным,
+ * а не сами данные.
+ */
+.ai-widget-note {
+    margin: 0.75rem 0 0;
+    font-size: 0.75rem;
+    line-height: 1.45;
+    color: var(--ai-muted);
+}
+
+.ai-widget-subtitle {
+    margin: -0.375rem 0 0.75rem;
+    font-size: 0.75rem;
+    color: var(--ai-muted);
+}
+
+/* Концентрация */
+.ai-widget-concentration { grid-column: span 2; }
+.ai-conc-row { display: flex; align-items: center; gap: 0.625rem; margin-bottom: 0.5rem; }
+.ai-conc-label { flex: none; width: 3.75rem; font-size: 0.75rem; color: var(--ai-text); }
+.ai-conc-track { flex: 1; height: 8px; border-radius: 999px; background: rgba(11, 11, 11, 0.06); overflow: hidden; }
+.ai-conc-fill { height: 100%; border-radius: 999px; transition: width 0.4s ease; }
+.ai-conc-value {
+    flex: none;
+    width: 4rem;
+    text-align: right;
+    font-size: 0.75rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--ai-ink);
+}
+
+.ai-conc-index { margin-top: 0.875rem; padding-top: 0.75rem; border-top: 1px solid var(--ai-line); }
+.ai-conc-index-value {
+    display: block;
+    font-size: 1.5rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--ai-ink);
+}
+.ai-conc-index-hint { display: block; margin-top: 0.25rem; font-size: 0.6875rem; color: var(--ai-muted); }
+
+/* Структура */
+.ai-widget-treemap { grid-column: 1 / -1; }
+
+/*
+ * Высота задаётся здесь, а не пропорцией полотна: раньше карта тянулась
+ * вслед за шириной колонки и на широком экране занимала пол-экрана,
+ * растягивая вместе с собой шрифт подписей.
+ */
+.ai-treemap {
+    position: relative;
+    width: 100%;
+    height: 300px;
+    border-radius: 0.5rem;
+    overflow: hidden;
+}
+.ai-treemap-tile {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    gap: 0.125rem;
+    padding: 0.5rem 0.625rem;
+    border-radius: 6px;
+    /* Зазор рисуется рамкой цвета подложки: обводка добавила бы веса
+       чернилам, которые данными не являются. */
+    box-shadow: 0 0 0 2px var(--ai-surface);
+    overflow: hidden;
+    cursor: default;
+}
+.ai-treemap-tile.is-rest {
+    background: color-mix(in srgb, var(--ai-ink) 8%, var(--ai-surface));
+    color: var(--ai-muted);
+}
+.ai-treemap-name {
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.25;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+}
+.ai-treemap-share {
+    font-size: 0.8125rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.1;
+}
+.ai-treemap-value {
+    font-size: 0.6875rem;
+    opacity: 0.8;
+    font-variant-numeric: tabular-nums;
+}
+/* Тесной плитке остаётся доля: она отвечает на вопрос карты. */
+.ai-treemap-tile.is-compact { padding: 0.375rem 0.5rem; }
+.ai-treemap-tile.is-compact .ai-treemap-value { display: none; }
+.ai-treemap-tile.is-compact .ai-treemap-name { -webkit-line-clamp: 1; font-size: 0.6875rem; }
+.ai-treemap-tile.is-bare .ai-treemap-name,
+.ai-treemap-tile.is-bare .ai-treemap-share { display: none; }
+
+/* Календарь */
+.ai-widget-calendar { grid-column: 1 / -1; overflow-x: auto; }
+.ai-calendar-grid {
+    display: grid;
+    grid-auto-flow: column;
+    grid-template-rows: repeat(7, 14px);
+    gap: 3px;
+    align-items: center;
+}
+.ai-calendar-weekday { font-size: 0.625rem; color: var(--ai-muted); padding-right: 0.375rem; }
+.ai-calendar-cell { width: 14px; height: 14px; border-radius: 3px; }
+.ai-calendar-cell.empty { background: transparent; }
+.ai-calendar-cell:focus-visible { outline: 2px solid var(--ai-accent); outline-offset: 1px; }
+.ai-calendar-legend { display: flex; align-items: center; gap: 0.25rem; margin-top: 0.75rem; font-size: 0.6875rem; color: var(--ai-muted); }
+.ai-calendar-swatch { width: 14px; height: 10px; border-radius: 2px; }
+.ai-calendar-legend-label { font-variant-numeric: tabular-nums; }
+
+/* Фасеты */
+.ai-widget-multiples { grid-column: 1 / -1; }
+.ai-multiples-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.75rem; }
+.ai-multiple-title { margin-bottom: 0.375rem; font-size: 0.6875rem; font-weight: 600; color: var(--ai-text); }
+.ai-multiple-canvas { position: relative; height: 120px; }
+
+/* Изменения периода */
+.ai-delta-cell { white-space: nowrap; }
+.ai-delta-mark { display: inline-block; margin-right: 0.25rem; font-weight: 700; }
+.ai-delta-mark.up { color: var(--ai-up); }
+.ai-delta-mark.down { color: var(--ai-down); }
+.ai-delta-mark.flat { color: var(--ai-muted); }
+
+/* Числа в колонку: моноширинные цифры выравнивают разряды по вертикали. */
+.ai-cell-number { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ai-cell-strong { font-weight: 600; color: var(--ai-ink); }
+.ai-cell-name { font-weight: 500; }
+
+/* Прирост — главная цифра строки, поэтому у неё своя плашка. */
+.ai-growth-chip {
+    display: inline-block;
+    padding: 0.125rem 0.5rem;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.ai-growth-chip.up { color: var(--ai-up); background: color-mix(in srgb, var(--ai-up) 12%, transparent); }
+.ai-growth-chip.down { color: var(--ai-down); background: color-mix(in srgb, var(--ai-down) 12%, transparent); }
+.ai-growth-chip.flat { color: var(--ai-muted); background: var(--ai-plane); }
+
+.ai-period-line { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.ai-period-arrow { color: var(--ai-muted); }
+.ai-period-to { font-weight: 600; color: var(--ai-text); }
+
+/* Было и стало */
+.ai-widget-slope { grid-column: 1 / -1; }
+.ai-slope-head {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 0.75rem;
+    font-size: 0.75rem;
+    color: var(--ai-muted);
+}
+.ai-slope-period { font-weight: 600; }
+.ai-slope-arrow { opacity: 0.6; }
+.ai-slope-row {
+    display: grid;
+    grid-template-columns: minmax(90px, 1fr) minmax(0, 3fr) auto;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.5rem 0;
+    border-top: 1px solid var(--ai-line);
+}
+.ai-slope-row:first-of-type { border-top: none; }
+.ai-slope-name { font-size: 0.8125rem; font-weight: 600; color: var(--ai-ink); }
+.ai-slope-pair { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+.ai-slope-line { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+.ai-slope-track {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--ai-plane);
+    overflow: hidden;
+}
+.ai-slope-bar { height: 100%; border-radius: 999px; }
+/* Прошлый период приглушён: сравнивают с ним, а смотрят на текущий. */
+.ai-slope-line.from { opacity: 0.75; }
+.ai-slope-value {
+    flex: 0 0 auto;
+    font-size: 0.75rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--ai-text);
+    white-space: nowrap;
+}
+.ai-slope-line.to .ai-slope-value { font-weight: 600; color: var(--ai-ink); }
+
+@media (max-width: 768px) {
+    .ai-widget-concentration { grid-column: 1 / -1; }
+    .ai-multiple-canvas { height: 100px; }
+}
+
+/* === RESTORED C+F: правила чата и виджетов, потерянные из исходника при параллельной записи (восстановлены из рабочей сборки 17:18; при уборке слить с основными блоками) === */
+.chat-layout{display:grid;grid-template-columns:276px minmax(0,1fr) clamp(380px,34vw,520px);min-height:calc(100dvh - var(--header-h));overflow:hidden;border-top:0;border-radius:0;background:#fff}
+.chat-fullscreen{width:100%;min-height:calc(100dvh - var(--header-h))}
+.chat-sidebar{min-width:0;min-height:calc(100dvh - var(--header-h));background:linear-gradient(180deg,#f7f8f7,#f3f8f1);border:0;border-right:1px solid #e5eae3;border-radius:0}
+.chat-sidebar-restore{display:none;padding:.5rem;border-radius:.5rem;color:#737d73;transition:background-color .15s ease,color .15s ease}
+.chat-sidebar-restore:hover{background:#eaf4e6;color:#285f20}
+.chat-history-list::-webkit-scrollbar-thumb{background:#cfd6cd;border-radius:999px}
+/* === История чатов: лёгкие строки без рамок, поиск и меню в шапке (после слоёв, чтобы перекрывать утилиты) === */
+.chat-history-header-btn{display:inline-flex;align-items:center;justify-content:center;min-width:2.25rem;min-height:2.25rem;padding:0 .5rem;border-radius:.5rem;color:#5c665c;transition:background-color .15s ease,color .15s ease}
+.chat-history-header-btn:hover{background:#fff;color:#202820}
+.chat-history-search{position:relative}
+.chat-history-search-icon{position:absolute;left:.75rem;top:50%;width:1rem;height:1rem;margin-top:-.5rem;color:#737d73;pointer-events:none}
+.chat-history-search-input{width:100%;height:2.25rem;padding:0 .75rem 0 2.25rem;border:1px solid #e5eae3;border-radius:.625rem;background:#fff;font-size:.8125rem;color:#202820;outline:none;transition:border-color .15s ease,box-shadow .15s ease}
+.chat-history-search-input::placeholder{color:#5c665c;opacity:1}
+.chat-history-search-input::-webkit-search-cancel-button{-webkit-appearance:none;appearance:none;height:.875rem;width:.875rem;cursor:pointer;background:currentColor;opacity:.55;-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3'%3E%3Cpath d='M6 6l12 12M18 6L6 18'/%3E%3C/svg%3E") center/contain no-repeat}
+.chat-history-search-input:hover{border-color:#cfd6cd}
+.chat-history-search-input:focus{border-color:#4c9a3b;box-shadow:0 0 0 3px rgb(76 154 59 / .18)}
+.chat-history-group{display:flex;align-items:center;gap:.25rem;width:100%;margin-top:.5rem;padding:.375rem .75rem;border-radius:.5rem;background:none;text-align:left;font-size:.75rem;line-height:1rem;font-weight:600;color:#5c665c;cursor:pointer;transition:background-color .15s ease,color .15s ease}
+.chat-history-section:first-child .chat-history-group{margin-top:0}
+.chat-history-group:hover{background:rgb(32 40 32 / .05);color:#202820}
+.chat-history-group:focus-visible{outline:none;box-shadow:inset 0 0 0 2px #4c9a3b}
+.chat-history-group.is-locked{cursor:default}
+.chat-history-group.is-locked:hover{background:none;color:#5c665c}
+.chat-history-group.has-active{color:#285f20}
+.chat-history-group-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-history-chevron{flex:none;opacity:.7;transition:transform .15s ease,opacity .15s ease}
+.chat-history-group:hover .chat-history-chevron{opacity:1}
+.chat-history-group[aria-expanded="false"] .chat-history-chevron{transform:rotate(-90deg)}
+.chat-history-section-body[hidden]{display:none}
+.chat-history-empty{padding:1.5rem .75rem;text-align:center;font-size:.8125rem;line-height:1.25rem;color:#5c665c}
+.chat-history-row{position:relative;display:flex;align-items:center;min-height:2.5rem;margin-bottom:2px;border-radius:.625rem;color:#434c43;cursor:pointer;transition:background-color .15s ease,color .15s ease}
+.chat-history-row:hover,.chat-history-row:focus-within{background:#ebf2e8;color:#202820}
+.chat-history-row.is-active{background:#e1efdb;color:#1f4a19}
+.chat-history-row.is-active::before{content:"";position:absolute;left:0;top:.5rem;bottom:.5rem;width:3px;border-radius:0 3px 3px 0;background:#347f24}
+.chat-history-open-row{display:flex;align-items:center;gap:.5rem;flex:1 1 auto;min-width:0;min-height:2.5rem;padding:.5rem .75rem .5rem .75rem;border-radius:.625rem;background:none;text-align:left;font-size:.875rem;line-height:1.25rem;color:inherit}
+.chat-history-open-row:focus-visible,.chat-history-menu-toggle:focus-visible,.chat-history-pin:focus-visible{outline:none;box-shadow:inset 0 0 0 2px #4c9a3b}
+.chat-history-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.chat-history-row.is-active .chat-history-title{font-weight:600}
+.chat-history-time{flex:none;font-size:.6875rem;line-height:1rem;font-weight:400;color:#5c665c;font-variant-numeric:tabular-nums}
+/* Правый слот строки зарезервирован под две кнопки (булавка и «···»): время всегда слева от него, поэтому они не пересекаются ни при каком вводе (мышь, touch, гибрид). Ширина слота постоянна и не зависит от того, видны ли кнопки. */
+.chat-history-actions{position:relative;flex:none;display:flex;align-items:center;align-self:stretch;width:3.5rem;margin-right:.25rem}
+.chat-history-pin,.chat-history-menu-toggle{display:flex;align-items:center;justify-content:center;flex:none;width:1.75rem;height:1.75rem;border-radius:.5rem;line-height:1;color:#5c665c;opacity:0;transition:opacity .15s ease,background-color .15s ease,color .15s ease}
+.chat-history-pin:hover,.chat-history-menu-toggle:hover{background:rgb(32 40 32 / .08);color:#202820}
+.chat-history-icon{display:block;flex:none;pointer-events:none}
+.chat-history-pin[aria-pressed="true"] .chat-history-icon{fill:currentColor}
+.chat-history-row.is-pinned .chat-history-pin{opacity:1;color:#347f24}
+.chat-history-row.is-pinned .chat-history-pin:hover{background:rgb(52 127 36 / .12);color:#285f20}
+.chat-history-row:hover .chat-history-pin,.chat-history-row:focus-within .chat-history-pin,.chat-history-row:has([data-menu]:not([class~="hidden"])) .chat-history-pin,.chat-history-pin:focus-visible,.chat-history-row:hover .chat-history-menu-toggle,.chat-history-row:focus-within .chat-history-menu-toggle,.chat-history-row:has([data-menu]:not([class~="hidden"])) .chat-history-menu-toggle,.chat-history-menu-toggle:focus-visible{opacity:1}
+@media(hover:none),(pointer:coarse){.chat-history-actions{width:5rem}.chat-history-pin,.chat-history-menu-toggle{opacity:1;width:2.5rem;height:2.5rem}.chat-history-header-btn{min-width:2.75rem;min-height:2.75rem}.chat-history-group{min-height:2.75rem}}
+@media(prefers-reduced-motion:reduce){.chat-history-pin,.chat-history-menu-toggle,.chat-history-group,.chat-history-chevron{transition:none}}
+.chat-history-menu-item{display:flex;align-items:center;gap:.625rem}
+.chat-history-menu-icon{flex:none;width:1rem;height:1rem;opacity:.85}
+.chat-history-menu-item:hover .chat-history-menu-icon,.chat-history-menu-item:focus-visible .chat-history-menu-icon{opacity:1}
+.chat-history-group.is-locked .chat-history-chevron{display:none}
+@media(hover:none),(pointer:coarse),(max-width:1023px){.chat-history-row,.chat-history-open-row{min-height:2.75rem}}
+@media(max-width:1699px){.chat-header .chat-ai-avatar{display:none}}
+#connection-status{white-space:nowrap}
+.chat-container{display:flex;flex-direction:column;min-width:0;height:calc(100dvh - var(--header-h));min-height:500px;border-radius:0}
+.chat-dashboard .chat-source-banner{margin-left:1.25rem;margin-right:1.25rem;margin-top:1rem;flex:none;border-radius:.625rem;border-width:1px;padding:.75rem 1rem;font-size:.8125rem}
+@media(min-width:640px){.chat-dashboard .chat-source-banner{padding-left:1rem;padding-right:1rem}}
+@media(min-width:1024px){.chat-dashboard .chat-source-banner{padding-left:1rem;padding-right:1rem}}
+.chat-dashboard{display:flex;flex-direction:column;min-width:0;height:calc(100dvh - var(--header-h));border-right:1px solid #e5eae3;background:linear-gradient(180deg,#fbfcfb,#f3f8f1)}
+.chat-dashboard-body::-webkit-scrollbar-thumb{background:#cfd6cd;border-radius:999px}
+@media(min-width:1280px){.chat-layout{height:max(calc(100dvh - var(--header-h)),502px);grid-template-rows:minmax(0,1fr)}}
+@media(max-width:1023px){.chat-layout,.chat-layout.sidebar-collapsed{grid-template-columns:1fr;border-radius:0}.chat-fullscreen{width:100%}.chat-sidebar{min-height:auto;border-right:0;border-bottom:1px solid #e5eae3}.chat-container{height:calc(100dvh - var(--header-h));min-height:500px}}
+@media(max-width:639px){.chat-container{height:calc(100dvh - var(--header-h));min-height:440px}}
+.chat-bubble.ai{border-top-left-radius:.375rem;border-width:1px;border-color:#e5eae3cc;--tw-bg-opacity: 1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1));--tw-text-opacity: 1;color:rgb(67 76 67 / var(--tw-text-opacity, 1));--tw-shadow: 0 4px 18px rgba(32,40,32,.05);--tw-shadow-colored: 0 4px 18px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000),var(--tw-ring-shadow, 0 0 #0000),var(--tw-shadow)}
+.chat-bubble.user{border-top-right-radius:.375rem;background-image:linear-gradient(to bottom right,var(--tw-gradient-stops));--tw-gradient-from: #347f24 var(--tw-gradient-from-position);--tw-gradient-to: rgb(52 127 36 / 0) var(--tw-gradient-to-position);--tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to);--tw-gradient-to: #285f20 var(--tw-gradient-to-position);--tw-text-opacity: 1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}
+.chat-copy{margin-top:.5rem;display:inline-flex;align-items:center;border-radius:.375rem;padding:.125rem .375rem;font-size:.75rem;line-height:1rem;--tw-text-opacity: 1;color:rgb(115 125 115 / var(--tw-text-opacity, 1));opacity:.6;transition-property:color,background-color,border-color,text-decoration-color,fill,stroke,opacity,box-shadow,transform,filter,backdrop-filter;transition-timing-function:cubic-bezier(.4,0,.2,1);transition-duration:.15s}
+.chat-copy:hover{--tw-bg-opacity: 1;background-color:rgb(239 242 238 / var(--tw-bg-opacity, 1));--tw-text-opacity: 1;color:rgb(32 40 32 / var(--tw-text-opacity, 1));opacity:1}
+.chat-copy:focus-visible{opacity:1;outline:2px solid transparent;outline-offset:2px;--tw-ring-offset-shadow: var(--tw-ring-inset) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color);--tw-ring-shadow: var(--tw-ring-inset) 0 0 0 calc(2px + var(--tw-ring-offset-width)) var(--tw-ring-color);box-shadow:var(--tw-ring-offset-shadow),var(--tw-ring-shadow),var(--tw-shadow, 0 0 #0000);--tw-ring-color: rgb(76 154 59 / .4)}
+.chat-bubble:hover .chat-copy{opacity:1}
+/* Действия под ответом: «Копировать» и «Ответвить в новом чате» в одном ряду. */
+.chat-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem;margin-top:.5rem}
+.chat-actions .chat-copy{margin-top:0}
+.chat-branch{display:inline-flex;align-items:center;gap:.25rem;border-radius:.375rem;padding:.125rem .375rem;font-size:.75rem;line-height:1rem;color:#5c665c;transition:color .15s ease,background-color .15s ease,box-shadow .15s ease}
+.chat-branch:hover:not(:disabled){background:#eff2ee;color:#202820}
+.chat-branch:focus-visible{outline:none;box-shadow:0 0 0 2px rgb(76 154 59 / .4);color:#202820}
+.chat-branch:disabled{opacity:.5;cursor:not-allowed}
+.chat-branch.is-busy{opacity:1;cursor:progress;color:#285f20}
+.chat-branch.is-busy .chat-branch-icon{animation:chat-branch-spin 1s linear infinite}
+@keyframes chat-branch-spin{to{transform:rotate(360deg)}}
+@media(hover:none),(pointer:coarse){.chat-copy,.chat-branch{min-height:2.25rem;padding-left:.625rem;padding-right:.625rem}}
+.chat-toast{position:fixed;left:50%;bottom:1.5rem;z-index:60;max-width:min(26rem,calc(100vw - 2rem));padding:.625rem .875rem;border:1px solid #cfe3c8;border-radius:.625rem;background:#fff;box-shadow:0 8px 24px rgb(32 40 32 / .12);color:#1f4a19;font-size:.8125rem;line-height:1.25rem;opacity:0;visibility:hidden;pointer-events:none;transform:translate(-50%,.5rem);transition:opacity .2s ease,transform .2s ease,visibility 0s linear .2s}
+.chat-toast.is-visible{opacity:1;visibility:visible;transform:translate(-50%,0);transition:opacity .2s ease,transform .2s ease}
+.chat-toast[data-kind="warning"]{border-color:#ecd9a3;background:#fffaf0;color:#5c4510}
+@media(max-width:1023px){.chat-toast{bottom:5.5rem}}
+@media(prefers-reduced-motion:reduce){.chat-branch.is-busy .chat-branch-icon{animation:none}.chat-toast,.chat-toast.is-visible{transition:none}}
+/* Ветка: плашка над лентой, разделитель после скопированной части, приглушение скопированных сообщений, значок в истории. */
+.chat-branch-banner{display:flex;align-items:center;gap:.5rem;flex:none;min-width:0;padding:.5rem 1.25rem;border-bottom:1px solid #d3e7cc;background:#f3f8f1;color:#285f20;font-size:.8125rem;line-height:1.25rem}
+.chat-branch-banner[hidden]{display:none}
+.chat-branch-banner-icon{display:inline-flex;flex:none;color:#347f24}
+.chat-branch-banner-text{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:#1f4a19}
+.chat-branch-banner-link{flex:none;display:inline-flex;align-items:center;min-height:1.75rem;padding:0 .5rem;border-radius:.375rem;background:none;font-size:.8125rem;font-weight:600;color:#285f20;text-decoration:underline;text-underline-offset:2px;text-decoration-color:rgb(40 95 32 / .45);cursor:pointer;transition:background-color .15s ease,color .15s ease}
+.chat-branch-banner-link:hover{background:#e1efdb;color:#1f4a19}
+.chat-branch-banner-link:focus-visible{outline:none;box-shadow:0 0 0 2px rgb(76 154 59 / .5)}
+.chat-branch-banner-gone{flex:none;color:#5c665c}
+@media(min-width:640px){.chat-branch-banner{padding-left:2.5rem;padding-right:2.5rem}}
+@media(min-width:1024px){.chat-branch-banner{padding-left:4rem;padding-right:4rem}}
+@media(max-width:639px){.chat-branch-banner{padding:.5rem .75rem;font-size:.75rem}.chat-branch-banner-link{font-size:.75rem}}
+@media(hover:none),(pointer:coarse){.chat-branch-banner-link{min-height:2.25rem}}
+@media(prefers-reduced-motion:reduce){.chat-branch-banner-link{transition:none}}
+.chat-branch-divider{display:flex;align-items:center;gap:.75rem;width:100%;max-width:64rem;color:#5c665c;font-size:.75rem;line-height:1rem}
+.chat-branch-divider-line{flex:1 1 0;min-width:1rem;height:1px;background:#d3e7cc}
+.chat-branch-divider-label{flex:0 1 auto;min-width:0;text-align:center;letter-spacing:.01em}
+.chat-message.is-branch-copy .chat-avatar.ai,.chat-message.is-branch-copy .chat-bubble.ai .chat-text{opacity:.9}
+.chat-message.is-branch-copy .chat-bubble.ai{background-color:#fafbfa}
+.chat-message.is-branch-copy .chat-bubble.user{filter:saturate(.75)}
+.chat-history-branch-mark{display:inline-flex;flex:none;align-items:center;margin-right:-.125rem;color:#2f855a}
+.chat-source-banner[data-state=unavailable]{--tw-border-opacity: 1;border-color:rgb(254 202 202 / var(--tw-border-opacity, 1));--tw-bg-opacity: 1;background-color:rgb(254 242 242 / var(--tw-bg-opacity, 1));--tw-text-opacity: 1;color:rgb(127 29 29 / var(--tw-text-opacity, 1))}
+.chat-source-banner[data-state=unavailable] .chat-source-banner-icon{--tw-border-opacity: 1;border-color:rgb(239 68 68 / var(--tw-border-opacity, 1));--tw-bg-opacity: 1;background-color:rgb(239 68 68 / var(--tw-bg-opacity, 1))}
+.chat-followups-label{display:flex;align-items:center;gap:.375rem;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;--tw-text-opacity: 1;color:rgb(92 102 92 / var(--tw-text-opacity, 1))}
+.chat-clarify-label{width:100%;padding-bottom:.125rem;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;--tw-text-opacity: 1;color:rgb(92 102 92 / var(--tw-text-opacity, 1))}
+.chat-clarify-field::-moz-placeholder{--tw-text-opacity: 1;color:rgb(115 125 115 / var(--tw-text-opacity, 1))}
+.chat-clarify-field::placeholder{--tw-text-opacity: 1;color:rgb(115 125 115 / var(--tw-text-opacity, 1))}
+.chat-composer{position:relative;margin-left:auto;margin-right:auto;display:flex;width:100%;max-width:48rem;align-items:flex-end;gap:.5rem;border-radius:28px;border-width:1px;--tw-border-opacity: 1;border-color:rgb(229 234 227 / var(--tw-border-opacity, 1));--tw-bg-opacity: 1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1));padding:.5rem .5rem .5rem 1.25rem;--tw-shadow: 0 2px 14px rgba(32,40,32,.07);--tw-shadow-colored: 0 2px 14px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000),var(--tw-ring-shadow, 0 0 #0000),var(--tw-shadow);transition-property:all;transition-timing-function:cubic-bezier(.4,0,.2,1);transition-duration:.2s}
+.chat-composer:focus-within{--tw-border-opacity: 1;border-color:rgb(207 214 205 / var(--tw-border-opacity, 1));--tw-shadow: 0 6px 26px rgba(32,40,32,.12);--tw-shadow-colored: 0 6px 26px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000),var(--tw-ring-shadow, 0 0 #0000),var(--tw-shadow)}
+.chat-input::-moz-placeholder{--tw-text-opacity: 1;color:rgb(115 125 115 / var(--tw-text-opacity, 1))}
+.chat-input::placeholder{--tw-text-opacity: 1;color:rgb(115 125 115 / var(--tw-text-opacity, 1))}
+.ai-chart-container{--ai-line: rgba(32, 40, 32, .1);--ai-text: #4a544a;--ai-muted: #6b756b;--ai-ink: #202820;--ai-surface: #ffffff;--ai-plane: #f7f8f7;--ai-accent: #347f24;--ai-up: #2d6c20;--ai-down: #d03b3b;display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:.75rem;width:100%;margin-top:.875rem;box-sizing:border-box;contain:layout paint;color:var(--ai-text);font-size:.8125rem;line-height:1.35}
+.ai-widget{box-sizing:border-box;padding:1rem 1.125rem 1.125rem;border:1px solid var(--ai-line);border-radius:.875rem;background:var(--ai-surface);box-shadow:0 1px 2px #2028200a;min-width:0}
+.ai-widget-title{margin-bottom:.75rem;font-size:.75rem;font-weight:600;letter-spacing:.01em;color:var(--ai-text)}
+.ai-pro-legend{display:flex;flex-wrap:wrap;gap:.25rem 1rem;margin-bottom:.75rem;font-size:.75rem;color:var(--ai-text)}
+.ai-pro-legend-item{display:inline-flex;align-items:center;gap:.375rem}
+.ai-stat-grid.is-compact .ai-stat-value{font-size:.8125rem;white-space:nowrap}
+.ai-bullet-track{position:relative;height:14px;border-radius:3px;background:#2028200f}
+.ai-bullet-value{text-align:right;font-size:.75rem;font-weight:600;color:var(--ai-ink);font-variant-numeric:tabular-nums;white-space:nowrap}
+.ai-widget-empty{border-style:dashed}
+.ai-widget{position:relative}
+.ai-chart-container.is-full .ai-widget-chart .ai-widget-tools{right:2.75rem}
+.ai-chart-menu-item:hover{background:var(--ai-soft, #f3f8f1);color:var(--ai-accent)}
+.ai-widget-kpi{container-type:inline-size}
+.ai-kpi-value{font-size:1.75rem;font-weight:600;line-height:1.15;letter-spacing:-.02em;font-variant-numeric:proportional-nums;color:var(--ai-ink);white-space:nowrap}
+@supports (width: 1cqw){.ai-widget-kpi .ai-kpi-value.is-long{font-size:clamp(1.05rem,11cqw,1.75rem)}}
+.ai-kpi-delta.up,.ai-trend.up{color:var(--ai-up);background:color-mix(in srgb,var(--ai-up) 12%,transparent)}
+.ai-kpi-delta.down,.ai-trend.down{color:var(--ai-down);background:color-mix(in srgb,var(--ai-down) 12%,transparent)}
+.ai-progress-track,.ai-top-track{height:8px;border-radius:999px;background:#20282012;overflow:hidden}
+.ai-progress-bar{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--ai-accent),#76ae67);transition:width .4s ease}
+.ai-share-track{display:flex;height:14px;border-radius:999px;overflow:hidden;background:#20282012}
+.ai-waterfall-track{flex:1;height:16px;background:#20282012;border-radius:.35rem}
+.ai-gauge-track{stroke:#20282017}
+.ai-table th{font-weight:600;color:var(--ai-muted)}
+.ai-table tfoot td{font-weight:650;color:var(--ai-ink);border-bottom:none;border-top:2px solid var(--ai-line)}
+.ai-widget-empty{text-align:center}
+@media(max-width:768px){.ai-widget-kpi .ai-kpi-value.is-long{font-size:clamp(1.05rem,11cqw,1.25rem)}}
+html.dark .ai-chart-container,html[data-theme=dark] .ai-chart-container{--ai-line: rgba(255, 255, 255, .1);--ai-text: #c3c9c2;--ai-muted: #8c968b;--ai-ink: #ffffff;--ai-surface: #202820;--ai-plane: #121812;--ai-accent: #4c9a3b;--ai-up: #6aac5b;--ai-down: #e66767}
+html.dark .ai-chart-menu,html[data-theme=dark] .ai-chart-menu{background:#202820}
+.ai-conc-track{flex:1;height:8px;border-radius:999px;background:#2028200f;overflow:hidden}
+.ai-chart-container{--ai-soft: #f3f8f1;--ai-brand-ink: #285f20}
+html.dark .ai-chart-container,html[data-theme=dark] .ai-chart-container{--ai-soft: #1a2a17;--ai-brand-ink: #a3cf98}
+.ai-widget{border-radius:1rem;box-shadow:0 1px 2px #2028200a,0 1px 1px #20282005}
+.ai-widget-title{margin-bottom:.875rem;font-size:.8125rem;font-weight:600;color:var(--ai-ink);letter-spacing:0}
+.ai-widget-kpi,.ai-widget-trend{overflow:hidden}
+.ai-widget-kpi:before,.ai-widget-trend:before{content:"";position:absolute;top:0;left:1.125rem;width:1.75rem;height:3px;border-radius:0 0 3px 3px;background:var(--ai-accent)}
+.ai-widget-kpi .ai-widget-title,.ai-widget-trend .ai-widget-title{margin-bottom:.5rem;font-weight:500;color:var(--ai-muted)}
+.ai-widget-kpi .ai-kpi-value{letter-spacing:-.02em;font-weight:650}
+.ai-table th{padding-top:.5rem;padding-bottom:.5rem;font-size:.6875rem;font-weight:600;letter-spacing:.02em;color:var(--ai-muted);background:var(--ai-plane);border-bottom:1px solid var(--ai-line)}
+.ai-table th:first-child{border-top-left-radius:.5rem}
+.ai-table th:last-child{border-top-right-radius:.5rem}
+.ai-table td{color:var(--ai-text)}
+.ai-table td:first-child{color:var(--ai-ink)}
+.ai-table tbody tr:last-child td{border-bottom-color:transparent}
+.ai-table tbody tr:hover td:not([style]){background:var(--ai-soft)}
+.ai-table th.is-num,.ai-table td.is-num,.ai-table td.ai-cell-number{text-align:right;font-variant-numeric:tabular-nums}
+.ai-table tfoot td{background:var(--ai-plane)}
+.ai-progress-track,.ai-top-track{height:8px;background:color-mix(in srgb,var(--ai-ink) 7%,transparent)}
+.ai-bullet-track,.ai-conc-track,.ai-waterfall-track,.ai-share-track{background:color-mix(in srgb,var(--ai-ink) 7%,transparent)}
+.ai-gauge-track{stroke:color-mix(in srgb,var(--ai-ink) 9%,transparent)}
+.ai-bullet-row,.ai-diverge-row:not(.is-wide){grid-template-columns:minmax(0,1fr) auto;row-gap:.3rem}
+.ai-bullet-label{grid-area:1 / 1}
+.ai-bullet-value{grid-area:1 / 2}
+.ai-bullet-track{grid-area:2 / 1 / 3 / 3}
+.ai-diverge-row:not(.is-wide) .ai-diverge-label{grid-area:1 / 1}
+.ai-diverge-row:not(.is-wide) .ai-growth-chip{grid-area:1 / 2}
+.ai-diverge-row:not(.is-wide) .ai-diverge-track{grid-area:2 / 1 / 3 / 3}
+.ai-bullet-row+.ai-bullet-row,.ai-diverge-row:not(.is-wide)+.ai-diverge-row:not(.is-wide){margin-top:.125rem}
+.ai-stat-grid.is-compact .ai-stat-value{white-space:normal;overflow-wrap:anywhere}
+.ai-widget-empty{padding:1.5rem 1.125rem;background:var(--ai-plane)}
+.ai-widget-empty:before{content:"";display:block;width:2.25rem;height:2.25rem;margin:0 auto .75rem;border-radius:999px;background:var(--ai-soft) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23347f24' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 19V5M4 19h16M8 15v-3M12 15V9M16 15v-5'/%3E%3C/svg%3E") center / 1.25rem no-repeat}
+.ai-widget-empty .ai-widget-title{margin-bottom:.25rem}
+.ai-widget-empty .ai-empty-text,.ai-widget-empty .ai-widget-note{margin-top:0;padding:.25rem 0 0;color:var(--ai-muted)}
+@keyframes ai-skeleton-shimmer{0%{background-position:100% 0}to{background-position:-100% 0}}
+.ai-skeleton-line{display:block;height:.75rem;margin-bottom:.625rem;border-radius:.375rem;background:linear-gradient(90deg,color-mix(in srgb,var(--ai-ink) 6%,transparent) 25%,color-mix(in srgb,var(--ai-ink) 12%,transparent),color-mix(in srgb,var(--ai-ink) 6%,transparent) 75%) 0 0 / 200% 100%;animation:ai-skeleton-shimmer 1.4s ease-in-out infinite}
+.ai-skeleton-line.is-title{width:40%;height:.875rem;margin-bottom:1rem}
+.ai-skeleton-line.is-value{width:55%;height:1.75rem}
+.ai-skeleton-line.is-block{width:100%;height:9rem;margin-bottom:0;border-radius:.625rem}
+@media(prefers-reduced-motion:reduce){.ai-skeleton-line{animation:none}}
+.ai-chart-container.is-full>.ai-widget-kpi,.ai-chart-container.is-full>.ai-widget-trend,.ai-chart-container.is-full>.ai-widget-gauge,.ai-chart-container.is-full>.ai-widget-comparison{align-self:start}
+.ai-widget-comparison{container-type:inline-size}
+.ai-widget-comparison .ai-compare{flex-direction:column;align-items:stretch;gap:.25rem}
+.ai-widget-comparison .ai-compare-arrow{display:block;width:1.25rem;text-align:center;transform:rotate(90deg)}
+.ai-widget-comparison .ai-compare-side .ai-kpi-value{font-size:clamp(1.125rem,8cqw,1.5rem);overflow-wrap:anywhere}
+@container (min-width: 520px){.ai-widget-comparison .ai-compare{flex-direction:row;align-items:center;gap:.75rem}.ai-widget-comparison .ai-compare-arrow{transform:none}}
+.ai-pro-legend{gap:.375rem 1rem}
+.ai-pro-legend-item{color:var(--ai-text)}
+@media(max-width:640px){.ai-widget{padding:.75rem;border-radius:.875rem}.ai-widget-kpi:before,.ai-widget-trend:before{left:.75rem}.ai-table{font-size:.6875rem}.ai-table th,.ai-table td{padding:.4rem .45rem}.ai-widget-title{font-size:.75rem}.ai-widget-canvas{height:240px}}
+.chat-markdown .chat-table{margin-left:0;margin-right:0;padding:0;border:1px solid #e5eae3;border-radius:.75rem}
+.chat-markdown .chat-table table{margin:0}
+.chat-markdown .chat-table th{background:#f7f8f7;color:#5c665c;font-size:.75rem;letter-spacing:.01em}
+.chat-markdown .chat-table tbody tr:hover td{background:#f3f8f1}
+.chat-markdown .chat-table td:not(:first-child){font-variant-numeric:tabular-nums}
+.ai-chart-container.is-full .ai-widget-chart .ai-widget-tools{right:3.25rem}
+.first\:pt-0:first-child{padding-top:0}
+.last\:pb-0:last-child{padding-bottom:0}
+
+/* === Чат: правки по итогам проверки в браузере (Агент I, 17.11) === */
+/* «Копировать»: читаемый контраст (≥ 4.5:1) и спокойный межстрочный интервал ответа. */
+.chat-copy { color: #5c665c; opacity: 1; }
+.chat-bubble.ai,
+.chat-bubble.ai :is(p, li) { line-height: 1.65; }
+
+/* === G: dashboard/analytics (светлый «premium SaaS»: пилюля статуса, показатели, первые шаги, графики страниц) === */
+/* Страницы-обзоры: крупные радиусы, мягкие тени, тонкая граница — без тяжёлых заливок. */
+.g-page .card, .g-page .stat-card { border-radius: 1.25rem; border-color: #e5eae3; box-shadow: 0 1px 2px rgba(32, 40, 32, 0.04), 0 10px 28px -14px rgba(32, 40, 32, 0.10); }
+.g-page .stat-card:hover { box-shadow: 0 1px 2px rgba(32, 40, 32, 0.04), 0 14px 32px -14px rgba(32, 40, 32, 0.14); }
+.g-page .empty-state { border-radius: 1rem; background: #f7f8f7; border-color: #dfe5dc; }
+.g-page .stat-icon { border-radius: 0.875rem; background: #eaf4e6; }
+
+/* Статус данных: небольшая пилюля, подробности — по нажатию. */
+.g-status { position: relative; }
+.g-status-pill {
+    display: inline-flex; align-items: center; gap: 0.5rem; min-height: 2.5rem; padding: 0 0.875rem;
+    border: 1px solid #e5eae3; border-radius: 999px; background: #ffffff; cursor: pointer; list-style: none;
+    font-size: 0.8125rem; font-weight: 600; color: #4a544a;
+    box-shadow: 0 1px 2px rgba(32, 40, 32, 0.04);
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.g-status-pill::-webkit-details-marker { display: none; }
+.g-status-pill:hover { border-color: #cfd6cd; background: #fbfcfb; }
+.g-status-pill:focus-visible { outline: 3px solid #a3cf98; outline-offset: 2px; }
+.g-status-dot { flex: none; width: 0.5rem; height: 0.5rem; border-radius: 999px; background: #9aa59a; }
+.g-status[data-state='ready'] .g-status-dot { background: #347f24; box-shadow: 0 0 0 3px rgba(52, 127, 36, 0.16); }
+.g-status[data-state='info'] .g-status-dot { background: #2a78d6; box-shadow: 0 0 0 3px rgba(42, 120, 214, 0.16); }
+.g-status[data-state='warn'] .g-status-dot, .g-status[data-state='error'] .g-status-dot { background: #c98500; box-shadow: 0 0 0 3px rgba(201, 133, 0, 0.18); }
+.g-status[data-state='warn'] .g-status-pill, .g-status[data-state='error'] .g-status-pill { background: #fffaf0; border-color: #f1e1bd; color: #7a5200; }
+.g-status[data-state='loading'] .g-status-dot { animation: g-pulse 1.4s ease-in-out infinite; }
+@keyframes g-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .g-status[data-state='loading'] .g-status-dot { animation: none; } }
+.g-status-panel {
+    position: absolute; top: calc(100% + 0.5rem); right: 0; z-index: 30; width: min(20rem, calc(100vw - 2rem));
+    padding: 1rem 1.125rem; border: 1px solid #e5eae3; border-radius: 1rem; background: #ffffff;
+    box-shadow: 0 18px 40px -16px rgba(32, 40, 32, 0.22);
+}
+@media (max-width: 1099px) { .g-status-panel { right: auto; left: 0; } }
+.g-status-title { font-size: 0.875rem; font-weight: 700; line-height: 1.4; color: #202820; }
+.g-status-detail { margin-top: 0.25rem; font-size: 0.8125rem; line-height: 1.55; color: #5c665c; }
+.g-status-detail:empty { display: none; }
+
+/* Первые шаги: чистый список; текущий шаг — на светло-мятной подложке. */
+.g-step { display: flex; gap: 1rem; padding: 1rem 1.125rem; border-radius: 1rem; background: transparent; }
+.g-step-mark { flex: none; display: grid; place-items: center; width: 1.875rem; height: 1.875rem; border-radius: 999px; background: #f1f4f0; font-size: 0.8125rem; font-weight: 700; font-variant-numeric: tabular-nums; color: #5c665c; }
+.g-step-current { background: #f3f8f1; }
+.g-step-current .g-step-mark { background: #347f24; color: #ffffff; }
+.g-step-done .g-step-mark { background: #eaf4e6; color: #285f20; }
+.g-step-done p:first-of-type { color: #5c665c; }
+
+/* Мини-график и кольцо. */
+.g-spark { overflow: visible; }
+.g-spark-line { fill: none; stroke: #9aa59a; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.g-spark-dot { fill: #347f24; }
+.g-ring { position: relative; display: inline-grid; place-items: center; }
+.g-ring-track { stroke: #eaf4e6; }
+.g-ring-value { stroke: #347f24; }
+@media (prefers-reduced-motion: no-preference) { .g-ring-value { transition: stroke-dasharray 0.6s ease; } }
+.g-ring-text { position: absolute; font-size: 1.75rem; font-weight: 700; letter-spacing: -0.03em; color: #202820; font-variant-numeric: tabular-nums; }
+.g-ring-text small { margin-left: 1px; font-size: 0.875rem; font-weight: 600; color: #5c665c; }
+
+/* Приглушённые показатели «пока нет данных», график. */
+.g-page .g-kpi-muted { background: #fbfcfb; box-shadow: none; }
+.g-kpi-muted .stat-label { color: #737d73; }
+.g-chart canvas { max-width: 100%; }
+.g-data-table > summary { width: fit-content; }
+
+/* Шапка со статусом и кнопками: на планшете действия уходят под заголовок, а не сжимают его. */
+@media (max-width: 1099px) { .page-header:has(.g-status) { flex-direction: column; align-items: stretch; } }
+
+/* «Спросите ассистента»: светлая карточка с поисковой строкой и чипами-примерами. */
+.g-ask {
+    padding: 2rem 2.25rem 2rem;
+    border: 1px solid #e1ebdd;
+    border-radius: 1.5rem;
+    background: linear-gradient(135deg, #f3f8f1 0%, #ffffff 62%);
+    box-shadow: 0 1px 2px rgba(32, 40, 32, 0.04), 0 18px 40px -22px rgba(40, 95, 32, 0.22);
+}
+.g-ask-title { font-size: 1.625rem; font-weight: 700; line-height: 1.2; letter-spacing: -0.02em; color: #202820; }
+.g-ask-lead { margin-top: 0.5rem; font-size: 0.9375rem; line-height: 1.6; color: #5c665c; }
+.g-ask-form { position: relative; margin-top: 1.5rem; }
+.g-ask-input {
+    width: 100%; height: 3.5rem; padding: 0 4rem 0 1.25rem;
+    border: 1px solid #d5ded2; border-radius: 1rem; background: #ffffff;
+    font-size: 1rem; color: #202820;
+    box-shadow: 0 1px 2px rgba(32, 40, 32, 0.04), 0 10px 26px -14px rgba(32, 40, 32, 0.16);
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.g-ask-input::placeholder { color: #8a948a; }
+.g-ask-input:hover { border-color: #b9c6b5; }
+.g-ask-input:focus { outline: none; border-color: #347f24; box-shadow: 0 0 0 4px rgba(52, 127, 36, 0.16), 0 10px 26px -14px rgba(32, 40, 32, 0.16); }
+.g-ask-send {
+    position: absolute; top: 0.5rem; right: 0.5rem; display: grid; place-items: center;
+    width: 2.5rem; height: 2.5rem; border-radius: 0.75rem; background: #347f24; color: #ffffff;
+    transition: background-color 0.15s ease;
+}
+.g-ask-send:hover { background: #285f20; }
+.g-ask-send:focus-visible { outline: 3px solid #a3cf98; outline-offset: 2px; }
+@media (prefers-reduced-motion: no-preference) { .g-ask-send svg { transition: transform 0.15s ease; } .g-ask-send:hover svg { transform: translateX(2px); } }
+.g-ask-chips, .g-ask-skeleton { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 1rem; padding: 0; list-style: none; }
+.g-chip {
+    display: inline-flex; align-items: center; padding: 0.5rem 0.875rem; border: 1px solid #dfe7dc; border-radius: 999px;
+    background: #ffffff; font-size: 0.875rem; font-weight: 600; line-height: 1.3; color: #3a443a;
+    transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+.g-chip:hover { border-color: #74b366; background: #f3f8f1; color: #285f20; }
+.g-chip:focus-visible { outline: 3px solid #a3cf98; outline-offset: 2px; }
+@media (prefers-reduced-motion: no-preference) { .g-chip { transition-property: border-color, background-color, color, transform; } .g-chip:hover { transform: translateY(-1px); } }
+.g-ask-hint { display: flex; align-items: flex-start; gap: 0.5rem; margin-top: 1rem; font-size: 0.875rem; line-height: 1.55; color: #5c665c; }
+.g-ask-hint svg { margin-top: 0.15rem; color: #737d73; }
+.g-ask-today { margin-top: 1rem; font-size: 0.8125rem; color: #737d73; }
+.g-ask-chips[hidden], .g-ask-skeleton[hidden], .g-ask-hint[hidden], .g-data-grid[hidden], .g-data-error[hidden], .g-data-badge[hidden] { display: none; }
+
+/* Скелетон загрузки. */
+@keyframes g-shimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
+.g-skeleton { display: inline-block; border-radius: 0.5rem; background: linear-gradient(90deg, #eef2ec 25%, #e2e9de 50%, #eef2ec 75%) 0 0 / 200% 100%; animation: g-shimmer 1.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .g-skeleton { animation: none; } }
+.g-skeleton-chip { height: 2.25rem; border-radius: 999px; }
+.g-skeleton-line { display: block; height: 1.5rem; margin-top: 0.875rem; }
+.g-skeleton-line-sm { display: block; height: 0.875rem; margin-top: 0.625rem; }
+
+/* Карточки «Состояние данных». */
+.g-data-grid { display: grid; gap: 1.25rem; grid-template-columns: 1fr; }
+@media (min-width: 640px) { .g-data-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 1100px) { .g-data-grid.is-admin { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.g-data-card {
+    padding: 1.25rem 1.375rem; border: 1px solid #e5eae3; border-radius: 1.25rem; background: #ffffff;
+    box-shadow: 0 1px 2px rgba(32, 40, 32, 0.04), 0 10px 28px -14px rgba(32, 40, 32, 0.10);
+}
+.g-data-label { display: flex; align-items: center; gap: 0.5rem; font-size: 0.8125rem; font-weight: 600; color: #5c665c; }
+.g-data-label svg { color: #8a948a; }
+.g-data-dot { width: 0.5rem; height: 0.5rem; border-radius: 999px; background: #9aa59a; }
+.g-data-card[data-tone='ok'] .g-data-dot { background: #347f24; box-shadow: 0 0 0 3px rgba(52, 127, 36, 0.16); }
+.g-data-card[data-tone='warn'] .g-data-dot { background: #c98500; box-shadow: 0 0 0 3px rgba(201, 133, 0, 0.18); }
+.g-data-card[data-tone='ok'] .g-data-label svg { color: #347f24; }
+.g-data-card[data-tone='warn'] .g-data-label svg { color: #c98500; }
+.g-data-value { margin-top: 0.75rem; font-size: 1.375rem; font-weight: 700; line-height: 1.25; letter-spacing: -0.02em; color: #202820; overflow-wrap: anywhere; }
+.g-data-hint { margin-top: 0.25rem; font-size: 0.875rem; line-height: 1.5; color: #5c665c; }
+.g-data-hint:empty { display: none; }
+.g-data-badge { display: inline-flex; margin-top: 0.75rem; padding: 0.125rem 0.625rem; border: 1px solid #f1e1bd; border-radius: 999px; background: #fffaf0; font-size: 0.75rem; font-weight: 600; color: #7a5200; }
+.g-data-card.is-loading .g-data-value, .g-data-card.is-loading .g-data-hint { display: none; }
+.g-data-card:not(.is-loading) .g-skeleton { display: none; }
+.g-data-error { display: flex; align-items: center; gap: 0.5rem; padding: 1rem 1.25rem; border: 1px dashed #dfe5dc; border-radius: 1rem; background: #fbfcfb; font-size: 0.875rem; color: #5c665c; }
+@media (max-width: 639px) { .g-ask { padding: 1.5rem 1.25rem; border-radius: 1.25rem; } .g-ask-title { font-size: 1.375rem; } .g-ask-input { height: 3.25rem; font-size: 0.9375rem; } .g-ask-send { top: 0.4375rem; } }
+
+/* === K: db-access === */
+/* Запросы на подключение базы: светлый «premium SaaS», один зелёный акцент на странице. */
+.dba-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace; font-variant-ligatures: none; }
+.dba-page .table-wrap { border-radius: 1.25rem; border-color: #e5eae3; box-shadow: 0 1px 2px rgba(32, 40, 32, 0.04), 0 10px 28px -14px rgba(32, 40, 32, 0.10); }
+.dba-page .table-wrap .table tbody td { padding-top: 1rem; padding-bottom: 1rem; }
+.dba-page .card-footer { border-bottom-left-radius: 1.25rem; border-bottom-right-radius: 1.25rem; }
+
+/* Значок числа у пункта меню: «запросы ждут решения» / «новые ответы». */
+.side-badge { margin-left: auto; display: inline-grid; place-items: center; min-width: 1.25rem; height: 1.25rem; padding: 0 0.375rem; border-radius: 999px; background: #347f24; color: #ffffff; font-size: 0.6875rem; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+@media (min-width: 1024px) {
+    html[data-sidebar='collapsed'] .side-link .side-badge { position: absolute; top: 0.125rem; right: 0.25rem; min-width: 1.125rem; height: 1.125rem; padding: 0 0.25rem; font-size: 0.625rem; box-shadow: 0 0 0 2px #ffffff; }
+    html[data-sidebar='collapsed'] .side-link-active .side-badge { box-shadow: 0 0 0 2px #eaf4e6; }
+}
+
+/* Статус запроса: точка в цвет бейджа. */
+.dba-status-dot { flex: none; width: 0.375rem; height: 0.375rem; border-radius: 999px; background: currentColor; }
+
+/* Фильтры по статусам. */
+.dba-tabs { display: flex; gap: 0.25rem; width: fit-content; max-width: 100%; padding: 0.25rem; overflow-x: auto; border: 1px solid #e5eae3; border-radius: 999px; background: #ffffff; box-shadow: 0 1px 2px rgba(32, 40, 32, 0.04); scrollbar-width: none; }
+.dba-tabs::-webkit-scrollbar { display: none; }
+.dba-tab { display: inline-flex; flex: none; align-items: center; gap: 0.5rem; min-height: 2.25rem; padding: 0.375rem 0.75rem 0.375rem 1rem; border-radius: 999px; white-space: nowrap; font-size: 0.875rem; font-weight: 600; color: #5c665c; transition: background-color 0.15s ease, color 0.15s ease; }
+.dba-tab:hover { background: #f1f4f0; color: #202820; }
+.dba-tab:focus-visible { outline: 3px solid #a3cf98; outline-offset: 1px; }
+.dba-tab-active, .dba-tab-active:hover { background: #eaf4e6; color: #285f20; }
+.dba-tab-count { display: inline-grid; place-items: center; min-width: 1.5rem; height: 1.5rem; padding: 0 0.4rem; border-radius: 999px; background: #f1f4f0; font-size: 0.75rem; font-weight: 700; font-variant-numeric: tabular-nums; color: #5c665c; }
+.dba-tab-active .dba-tab-count { background: #ffffff; color: #285f20; }
+.dba-tab-count-hot { background: #fef3c7; color: #92400e; }
+.dba-tab-active .dba-tab-count-hot { background: #fef3c7; color: #92400e; }
+
+/* Блок «Текущее подключение». */
+.dba-current { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; padding: 1.25rem 1.5rem; border: 1px solid #e5eae3; border-radius: 1.25rem; background: linear-gradient(135deg, #f3f8f1 0%, #ffffff 65%); box-shadow: 0 1px 2px rgba(32, 40, 32, 0.04), 0 10px 28px -14px rgba(32, 40, 32, 0.10); }
+
+/* Строки списков: новый ответ автору выделен. */
+.dba-new { display: inline-flex; align-items: center; padding: 0.1875rem 0.5rem; border-radius: 999px; background: #347f24; color: #ffffff; font-size: 0.6875rem; font-weight: 700; line-height: 1.2; }
+.dba-row-new { background: #f3f8f1; }
+.dba-row-new > td:first-child { box-shadow: inset 3px 0 0 #347f24; }
+@media (max-width: 639px) {
+    .dba-row-new { box-shadow: inset 3px 0 0 #347f24; }
+    .dba-row-new > td:first-child { box-shadow: none; }
+}
+
+/* Подробности запроса: ряд «подпись — значение». */
+.dba-dl-row { display: grid; gap: 0.25rem; padding: 0.875rem 1.25rem; }
+.dba-dl-row > dt { font-size: 0.875rem; font-weight: 600; color: #5c665c; }
+.dba-dl-row > dd { min-width: 0; font-size: 0.875rem; line-height: 1.6; color: #202820; }
+@media (min-width: 640px) { .dba-dl-row { grid-template-columns: 10rem minmax(0, 1fr); gap: 1rem; padding: 0.875rem 1.5rem; } }
+
+/* Следующий шаг после согласования. */
+.dba-next { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.25rem; padding: 1.25rem 1.5rem; border: 1px solid #cde5c6; border-radius: 1.25rem; background: linear-gradient(135deg, #eaf4e6 0%, #f7fbf5 70%); }
+.dba-next-icon { display: grid; flex: none; place-items: center; width: 2.75rem; height: 2.75rem; border-radius: 999px; background: #347f24; color: #ffffff; }
+
+/* История: вертикальная линия с точками. */
+.dba-timeline { position: relative; }
+.dba-timeline > li { position: relative; padding: 0 0 1.25rem 1.625rem; }
+.dba-timeline > li:last-child { padding-bottom: 0; }
+.dba-timeline > li::before { content: ''; position: absolute; left: 0.3125rem; top: 1rem; bottom: -0.125rem; width: 2px; background: #e5eae3; }
+.dba-timeline > li:last-child::before { display: none; }
+.dba-timeline-dot { position: absolute; left: 0; top: 0.3125rem; width: 0.75rem; height: 0.75rem; border-radius: 999px; border: 2px solid #9aa59a; background: #ffffff; }
+.dba-timeline-dot-ok { border-color: #347f24; background: #347f24; }
+.dba-timeline-dot-bad { border-color: #e11d48; background: #e11d48; }
+.dba-timeline-dot-wait { border-color: #d97706; background: #ffffff; }
+.dba-quote { margin: 0.5rem 0 0; padding: 0.625rem 0.875rem; border-left: 3px solid #cde5c6; border-radius: 0 0.625rem 0.625rem 0; background: #f7f8f7; font-size: 0.875rem; line-height: 1.55; color: #3c453c; white-space: pre-line; overflow-wrap: anywhere; }
+
+/* Форма запроса: пояснение про пароль и шаги справа. */
+.dba-note { display: flex; gap: 0.75rem; padding: 0.875rem 1rem; border-radius: 0.875rem; background: #f3f8f1; }
+.dba-steps { display: grid; gap: 1.25rem; }
+.dba-steps > li { display: flex; gap: 0.875rem; }
+.dba-step-num { display: grid; flex: none; place-items: center; width: 1.75rem; height: 1.75rem; border-radius: 999px; background: #eaf4e6; font-size: 0.8125rem; font-weight: 700; color: #285f20; }
+
+/* Панель решения: результат проверки, предупреждения, подтверждения. */
+.dba-result { padding: 0.875rem 1rem; border: 1px solid; border-radius: 0.875rem; font-size: 0.875rem; line-height: 1.55; }
+.dba-result-ok { border-color: #cde5c6; background: #f3f8f1; color: #1f4a19; }
+.dba-result-fail { border-color: #fecdd3; background: #fff1f2; color: #9f1239; }
+.dba-warnings { margin-top: 0.75rem; padding: 0.625rem 0.875rem 0.625rem 1.875rem; list-style: disc; border: 1px solid #fde68a; border-radius: 0.625rem; background: #fffbeb; font-size: 0.8125rem; line-height: 1.55; color: #78350f; }
+.dba-warnings > li + li { margin-top: 0.25rem; }
+.dba-chip { padding: 0.125rem 0.5rem; border: 1px solid #cde5c6; border-radius: 0.5rem; background: #ffffff; font-size: 0.75rem; color: #285f20; }
+.dba-confirm { padding: 0.875rem 1rem; border: 1px solid #e5eae3; border-radius: 0.875rem; background: #fbfcfb; }
+.dba-confirm-warn { border-color: #fde68a; background: #fffbeb; }
+.dba-btn-reject:hover { border-color: #fecdd3; background: #fff1f2; color: #be123c; }
+
+/* Готовый SQL для учётки только на чтение. */
+.dba-hint { border: 1px solid #e5eae3; border-radius: 0.875rem; background: #fbfcfb; }
+.dba-hint-summary { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.875rem 1rem; border-radius: 0.875rem; cursor: pointer; list-style: none; }
+.dba-hint-summary::-webkit-details-marker { display: none; }
+.dba-hint-summary:focus-visible { outline: 3px solid #a3cf98; outline-offset: 2px; }
+.dba-seg { display: inline-flex; flex-wrap: wrap; gap: 0.125rem; padding: 0.1875rem; border-radius: 0.625rem; background: #f1f4f0; }
+.dba-seg-btn { min-height: 2rem; padding: 0.25rem 0.75rem; border-radius: 0.5rem; font-size: 0.8125rem; font-weight: 600; color: #5c665c; transition: background-color 0.15s ease, color 0.15s ease; }
+.dba-seg-btn:hover { color: #202820; }
+.dba-seg-btn:focus-visible { outline: 3px solid #a3cf98; outline-offset: 1px; }
+.dba-seg-btn[aria-pressed='true'] { background: #ffffff; color: #285f20; box-shadow: 0 1px 2px rgba(32, 40, 32, 0.10); }
+.dba-code { margin: 0; padding: 0.875rem 1rem; overflow-x: auto; border: 1px solid #e5eae3; border-radius: 0.625rem; background: #ffffff; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace; font-size: 0.8125rem; line-height: 1.7; color: #202820; white-space: pre; tab-size: 4; }
+@media (prefers-reduced-motion: reduce) { .dba-tab, .dba-seg-btn { transition: none; } }
+
+/* Скрытые подписи в строках таблицы не должны растягивать страницу, а длинные имена баз переносятся. */
+.dba-table-wrap .table-scroll { position: relative; }
+.page-header .page-title, .page-header .page-subtitle { overflow-wrap: anywhere; }
+/* На планшете ячейки таблицы уже, чтобы кнопка действия не уходила за край. */
+@media (min-width: 640px) and (max-width: 1279px) {
+    .dba-table-wrap .table thead th, .dba-table-wrap .table tbody td { padding-left: 0.75rem; padding-right: 0.75rem; }
+}
+
+/* «Нет прав на базу»: помощь администратору. Отступ появляется, только когда в блоке есть содержимое. */
+.dba-grant:has(.dba-grant-card, .dba-result) { margin-top: 1rem; }
+.dba-grant-inset:has(.dba-grant-card, .dba-result) { margin: 0 1.25rem 1.25rem; }
+@media (min-width: 640px) { .dba-grant-inset:has(.dba-grant-card, .dba-result) { margin: 0 1.5rem 1.5rem; } }
+.dba-grant-card { padding: 1rem 1.125rem; border: 1px solid #fde68a; border-radius: 0.875rem; background: #fffbeb; }
+.dba-grant-icon { display: grid; flex: none; place-items: center; width: 2.25rem; height: 2.25rem; border-radius: 0.75rem; background: #fef3c7; color: #92400e; }
+.dba-grant-card .dba-code { max-height: 14rem; overflow: auto; }
+.dba-code:focus-visible { outline: 3px solid #a3cf98; outline-offset: 2px; }
+
+/* ==== Матрица прав ролей (/admin/roles) ==================================== */
+.perm-matrix { border-collapse: separate; border-spacing: 0; }
+.perm-matrix thead th { padding-top: 1.125rem; padding-bottom: 1rem; background: #ffffff; border-bottom: 1px solid #e5eae3; }
+.perm-matrix .perm-feature { min-width: 18rem; padding-left: 1.5rem; }
+.perm-matrix .perm-role { min-width: 9.5rem; text-align: center; vertical-align: bottom; }
+.perm-matrix .perm-role-count { display: block; margin-top: 0.375rem; font-size: 0.6875rem; font-weight: 500; letter-spacing: 0.02em; text-transform: none; color: #737d73; }
+.perm-matrix tbody td { padding-top: 0.875rem; padding-bottom: 0.875rem; background: #ffffff; }
+.perm-matrix tbody td:first-child { padding-left: 1.5rem; padding-right: 1.5rem; }
+.perm-matrix tbody tr:hover { background: transparent; }
+.perm-matrix tbody tr:hover td { background: #f3f8f1; }
+.perm-matrix tbody tr:last-child td { border-bottom: 0; }
+.perm-matrix .perm-group { padding: 0.75rem 1.5rem; border-top: 1px solid #e5eae3; border-bottom: 1px solid #e5eae3; background: #f3f8f1; font-size: 0.6875rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: #2d6c20; }
+.perm-matrix tbody tr:first-child .perm-group { border-top: 0; }
+.perm-matrix .perm-label { font-size: 0.875rem; font-weight: 600; color: #121812; }
+.perm-matrix .perm-description { margin-top: 0.125rem; max-width: 30rem; font-size: 0.75rem; line-height: 1.25rem; color: #5c665c; }
+.perm-matrix .perm-cell { text-align: center; }
+.perm-check { appearance: none; -webkit-appearance: none; display: inline-grid; place-content: center; width: 1.375rem; height: 1.375rem; margin: 0; border: 1.5px solid #cfd6cd; border-radius: 0.4375rem; background: #ffffff; cursor: pointer; transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease; }
+.perm-check::after { content: ''; width: 0.375rem; height: 0.6875rem; margin-top: -0.125rem; border: solid #ffffff; border-width: 0 2px 2px 0; transform: rotate(45deg) scale(0); transition: transform 0.12s ease; }
+.perm-check:hover { border-color: #76ae67; }
+.perm-check:checked { border-color: #347f24; background: #347f24; }
+.perm-check:checked::after { transform: rotate(45deg) scale(1); }
+.perm-check:focus-visible { outline: 3px solid #a3cf98; outline-offset: 2px; }
+.perm-check:disabled { cursor: not-allowed; border-color: #aacfa0; background: #aacfa0; }
+.perm-check:disabled:not(:checked) { border-color: #e5eae3; background: #f7f8f7; }
+@media (max-width: 1023px) {
+    .perm-matrix tbody td:first-child, .perm-matrix thead th:first-child { position: sticky; left: 0; z-index: 1; box-shadow: 1px 0 0 #e5eae3; }
+    .perm-matrix .perm-group { position: static; }
+}
+@media (prefers-reduced-motion: reduce) { .perm-check, .perm-check::after { transition: none; } }
+
+.perm-matrix .perm-link { display: inline-block; text-decoration: none; }
+.perm-matrix .perm-link:hover { color: #2d6c20; text-decoration: underline; text-underline-offset: 3px; }
+.perm-matrix .perm-categories { display: inline-flex; align-items: center; margin-top: 0.375rem; padding: 0.125rem 0.625rem; border-radius: 999px; background: #f1f4f0; font-size: 0.6875rem; font-weight: 600; color: #5c665c; text-decoration: none; transition: background-color 0.15s ease, color 0.15s ease; }
+.perm-matrix .perm-categories:hover { background: #eaf4e6; color: #285f20; }
+.perm-matrix .perm-categories.is-limited { background: #fef3c7; color: #92400e; }
+.perm-matrix .perm-categories:focus-visible, .perm-matrix .perm-link:focus-visible { outline: 3px solid #a3cf98; outline-offset: 2px; }

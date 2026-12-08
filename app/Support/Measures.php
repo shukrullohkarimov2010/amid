@@ -1,0 +1,522 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Support;
+
+/**
+ * Что в строке данных является величиной и что из этого можно складывать.
+ *
+ * Определение одно на всё приложение намеренно. Такие правила уже дважды
+ * жили в двух копиях — шаблон чисел в извлечении и в проверке происхождения,
+ * — и копии разошлись при первой же правке: одна перестала принимать артикул
+ * за число, вторая продолжала, и верные ответы блокировались по-прежнему.
+ */
+final class Measures
+{
+    /**
+     * Поля, опознающие строку. Складывать их бессмысленно, а артикул из
+     * одних цифр дал бы правдоподобную сумму, которая ничего не значит.
+     */
+    public const IDENTIFIERS = [
+        'id', 'sku', 'code', 'article', 'name', 'date',
+        'department', 'warehouse', 'category', 'unit', 'status',
+    ];
+
+    /**
+     * Величины, которые не накапливаются.
+     *
+     * Сумма цен по ассортименту растёт от одного лишь добавления товара в
+     * справочник — это не деньги и вообще не величина. Сумма флагов и
+     * процентов бессмысленна ровно так же. Показывать такое рядом с
+     * настоящей выручкой нельзя: читается как деньги.
+     */
+    public const NOT_ADDITIVE = [
+        'price', 'unit_cost', 'avg_price', 'margin_percent', 'share_percent', 'share_of_whole_percent', 'max_order',
+        'is_active', 'active', 'rank', 'position', 'warehouse_count',
+        'average_unit_cost', 'min_unit_cost', 'max_unit_cost', 'average_price', 'min_price', 'max_price',
+    ];
+
+    /**
+     * Денежные поля.
+     *
+     * Список тот же, по которому график разводит деньги и штуки на разные
+     * оси, — и он обязан быть один: подпись «181 683 901,31» без знака рубля
+     * читается как количество, а «₽» у количества — как деньги. Вторая копия
+     * этого списка разошлась бы с первой при добавлении первого же
+     * показателя.
+     */
+    public const MONEY = [
+        'price', 'unit_cost', 'avg_price', 'revenue', 'cost', 'profit', 'margin', 'amount',
+        'stock_value', 'dead_stock_value', 'sold_revenue', 'average_check',
+        'average_check_with', 'average_check_without', 'uplift', 'check_from', 'check_to',
+        'min_price', 'max_price', 'max_order',
+        'writeoff_amount', 'average_unit_cost', 'min_unit_cost', 'max_unit_cost',
+        // Закупки, поступления, возвраты, расчёты с поставщиками, перемещения, пересчёты: без них сумма на графике шла без валюты, как количество.
+        'purchase_amount', 'receipt_amount', 'supplier_return_amount', 'customer_return_amount', 'transfer_amount',
+        'accrued_amount', 'repaid_amount', 'debt_change', 'amount_book', 'amount_fact', 'amount_difference', 'shortage_amount', 'surplus_amount',
+    ];
+
+    /**
+     * Русские подписи полей — один список на всё приложение.
+     *
+     * Копий было три: этот словарь в сборщике виджетов, `RU` в ai-widgets.js
+     * и `RU_LABELS` в ai-chart.js. Они разошлись ровно так, как расходятся
+     * копии: на живом ответе ABC/XYZ в легенде стояло «Выручка», а рядом —
+     * «rank», «periods_with_sales», «periods_total», «variation_percent»,
+     * и первая колонка таблицы называлась «item». Латиница посреди русской
+     * панели читается как сбой, а не как название показателя.
+     *
+     * Поэтому подписывает поля сервер, а клиент только показывает готовое.
+     * Полнота списка стережётся тестом: каждое поле витрины обязано иметь
+     * здесь подпись, иначе новый показатель молча уедет на экран латиницей.
+     *
+     * @var array<string, string>
+     */
+    public const TITLES = [
+        // --- Столбцы витрины ---------------------------------------------
+        'date' => 'Дата',
+        // Шаг ряда по времени приходит колонкой с таким именем; без подписи заголовок столбца выходил латиницей («month»).
+        'month' => 'Месяц',
+        'week' => 'Неделя',
+        'day' => 'День',
+        'quarter' => 'Квартал',
+        'sku' => 'Артикул',
+        'product_name' => 'Наименование товара',
+        'name' => 'Наименование',
+        'category' => 'Категория',
+        // В схеме витрины поле называется «Склад» — так его зовёт 1С.
+        // На экране стоит «Магазин»: сеть розничная, и заголовок панели
+        // рядом говорит «По магазинам».
+        'warehouse' => 'Магазин',
+        'department' => 'Отдел',
+        'document_id' => 'Документ',
+        'unit' => 'Единица',
+        'article' => 'Артикул поставщика',
+        'is_active' => 'Активен',
+        'status' => 'Статус',
+        'updated_at' => 'Обновлено',
+        // --- Справочник магазинов ----------------------------------------
+        'area_m2' => 'Площадь, м²',
+        'total_area_m2' => 'Общая площадь, м²',
+        'average_area_m2' => 'Средняя площадь, м²',
+        'revenue_per_m2' => 'Выручка на м²',
+        'cities_count' => 'Городов',
+        'stores' => 'Магазинов',
+        'categories_count' => 'Категорий',
+        'stockout_risk_stores' => 'Магазинов с нехваткой',
+        'is_distribution_center' => 'Распределительный центр',
+        'period' => 'Дата',
+        'created_at' => 'Создан',
+
+        // --- Показатели продаж и запасов ---------------------------------
+        'quantity' => 'Количество',
+        'revenue' => 'Выручка',
+        'cost' => 'Себестоимость',
+        'profit' => 'Прибыль',
+        'margin' => 'Маржа',
+        'margin_percent' => 'Рентабельность',
+        'price' => 'Цена',
+        'unit_cost' => 'Себестоимость ед.',
+        'avg_price' => 'Средняя цена',
+        'average_price' => 'Средняя цена',
+        // Списания, история себестоимости и цен, движения по складам.
+        'operation' => 'Вид списания',
+        'reason' => 'Основание',
+        'writeoff_amount' => 'Сумма списания',
+        'documents_count' => 'Документов',
+        'average_unit_cost' => 'Средняя себестоимость ед.',
+        'min_unit_cost' => 'Самая низкая себестоимость ед.',
+        'max_unit_cost' => 'Самая высокая себестоимость ед.',
+        'changed_at' => 'Дата изменения',
+        'price_type' => 'Вид цены',
+        'price_records' => 'Записей о цене',
+        'document_type' => 'Вид документа',
+        'received' => 'Поступило',
+        'issued' => 'Выбыло',
+        'lines' => 'Строк движения',
+        'net_movement' => 'Чистое движение',
+        'markup_percent' => 'Наценка',
+        // Поля разбора изменения цен. Без подписей их имена попадали
+        // в шапку таблицы ответа как есть: «| price_before | price_now |».
+        'price_before' => 'Цена было',
+        'price_now' => 'Цена стало',
+        'difference_from_leader' => 'Отставание от лидера',
+        'revenue_per_customer' => 'Выручка на клиента',
+        'price_change' => 'Изменение цены',
+        'price_change_percent' => 'Изменение цены, %',
+        'quantity_now' => 'Продано',
+        // Края разброса цен: считаются по всей выборке, поэтому обрыв
+        // перечня их не искажает.
+        'min_price' => 'Самая низкая цена',
+        'max_price' => 'Самая высокая цена',
+        'orders_count' => 'Чеков',
+        'max_order' => 'Самый крупный заказ',
+        'active_months' => 'Месяцев с заказами',
+        'average_check' => 'Средний чек',
+        'check_total' => 'Сумма чека',
+        'sku_count' => 'Артикулов',
+        'warehouse_count' => 'Складов',
+        // Сколько различных дней сложено в строку. Стоит рядом с итогом
+        // в разрезе по дням недели: строки там собраны из разного числа
+        // дней, и без этой подписи неравные выборки сравнивались молча.
+        'days_count' => 'Дней в периоде',
+        'total_stock' => 'Остаток',
+        'available_stock' => 'Доступно',
+        'reserved_stock' => 'Резерв',
+        'in_transit' => 'В пути',
+        'stock' => 'Остаток',
+        'total_available' => 'Доступно',
+        'total_quantity' => 'Количество',
+        'total_found' => 'Найдено',
+        'returned' => 'Показано',
+        'products' => 'Товаров',
+        'total_skus' => 'Позиций',
+        // Имена полей приходят из 1С как есть, и непереведённое поле
+        // выводится латиницей посреди русского ответа — так в заголовках
+        // карточек и оказались «reserved» и «available».
+        'reserved' => 'Резерв',
+        'available' => 'Доступно',
+        'in_stock' => 'В наличии',
+        'out_of_stock' => 'Закончилось',
+        'value' => 'Значение',
+
+        // --- Заказы -------------------------------------------------------
+        'order_id' => 'Заказ',
+        'customer_name' => 'Покупатель',
+        'customers_count' => 'Покупателей',
+        'total_amount' => 'Сумма',
+        'items_count' => 'Позиций в заказе',
+        'average_order' => 'Средний заказ',
+
+        // --- Разбор свойств ------------------------------------------------
+        // На живом ответе они стояли на графике латиницей —
+        // «values_count», «recognized_skus», «coverage_percent».
+        'values_count' => 'Значений признака',
+        'recognized_skus' => 'Распознано товаров',
+        'coverage_percent' => 'Покрытие',
+        'sku_coverage_percent' => 'Покрытие по товарам',
+        'min_coverage_percent' => 'Минимальное покрытие',
+        'explains_percent' => 'Объясняет разброс',
+        'explains_percent_uncorrected' => 'Объясняет разброс (без поправки)',
+
+        // --- Аналитика запасов ---------------------------------------------
+        // Без перевода они уходили в заголовок как есть: «По товарам ·
+        // stock_quantity, Резерв, Доступно, sold_quantity,
+        // average_daily_sales» — латиница посреди русской панели, причём
+        // именно в той строке, которую читают первой.
+        'stock_quantity' => 'Остаток',
+        'sold_quantity' => 'Продано',
+        'sold_revenue' => 'Продано на сумму',
+        'average_daily_sales' => 'Продажи в день',
+        'days_of_supply' => 'Хватит дней',
+        'days_of_stock' => 'Хватит дней',
+        'turnover_ratio' => 'Оборачиваемость',
+        'dead_stock' => 'Неликвид',
+        'dead_stock_value' => 'Замороженные деньги',
+        'stockout_risk' => 'Риск нехватки',
+        'positions' => 'Позиций',
+        'total_reserved' => 'Резерв',
+        'stock_value' => 'Стоимость запаса',
+        'in_stock_positions' => 'В наличии',
+        'out_of_stock_positions' => 'Закончилось',
+        // Нехватка по магазинам: пары «товар × магазин», где товар в магазине продаётся.
+        'sold_out_positions' => 'Закончилось',
+        'stockout_risk_positions' => 'Скоро закончится',
+        'shortage_positions' => 'Не хватает всего',
+        'zero_stock_articles' => 'Артикулов без остатка по сети',
+        // Залежавшееся по складам: позиция — пара «артикул × склад».
+        'dead_stock_positions' => 'Залежавшихся позиций',
+        'dead_stock_quantity' => 'Остаток, ед.',
+
+        // --- ABC/XYZ --------------------------------------------------------
+        // Весь этот блок и был тем, что пользователь увидел латиницей.
+        'item' => 'Позиция',
+        'rank' => 'Место',
+        'share_percent' => 'Доля',
+        'share_of_whole_percent' => 'Доля в общем итоге, %',
+        'cumulative_share_percent' => 'Доля нарастающим итогом',
+        'abc_group' => 'Группа ABC',
+        'xyz_group' => 'Группа XYZ',
+        'group' => 'Группа',
+        'periods_with_sales' => 'Периодов с продажами',
+        'periods_total' => 'Периодов всего',
+        'variation_percent' => 'Разброс продаж',
+
+        // --- Недобор и замер рекомендаций ------------------------------------
+        'fact' => 'Факт',
+        'expected' => 'Ожидание',
+        'shortfall' => 'Недобор',
+        'above_expectation' => 'Выше ожидания',
+        'weak_months' => 'Слабых месяцев',
+        'stock_to_sales' => 'Запас к продажам',
+        // Поля разборов свойств и клиентской базы: без подписи уходили на экран латиницей.
+        'skus' => 'Товаров',
+        // Анализ среднего чека, динамика и разбор свойств.
+        'baskets' => 'Чеков',
+        'check_from' => 'Чек от',
+        'check_to' => 'Чек до',
+        'revenue_share_percent' => 'Доля выручки, %',
+        'baskets_with' => 'Чеков с категорией',
+        'basket_share_percent' => 'Доля чеков, %',
+        'average_check_with' => 'Средний чек с категорией',
+        'average_check_without' => 'Средний чек без категории',
+        'uplift' => 'Прибавка к чеку',
+        'change_absolute' => 'Изменение',
+        'average_per_sku' => 'В среднем на товар',
+        'year' => 'Год',
+        'count' => 'Позиций',
+        'returned_share_percent' => 'Вернулись, % клиентов',
+        'churned_share_percent' => 'Ушли, % клиентов',
+        'dead_stock_share_percent' => 'Неликвид по сети, % запаса',
+        'dead_stock_store_share_percent' => 'Залежалось в магазинах, % запаса магазинов',
+        'dead_stock_store_value' => 'Залежалось в магазинах, ₽',
+        'dead_stock_store_pairs' => 'Пар «товар — магазин» без продаж',
+        'total' => 'Итого',
+        'orders' => 'Заказов',
+        'amount' => 'Сумма',
+        // Закупки, поступления, возвраты, расчёты с поставщиками, перемещения и пересчёты.
+        'supplier' => 'Поставщик',
+        'suppliers_count' => 'Поставщиков',
+        'purchase_amount' => 'Сумма закупки',
+        'receipt_amount' => 'Сумма поступления',
+        'supplier_return_amount' => 'Сумма возврата поставщикам',
+        'customer_return_amount' => 'Сумма возврата от покупателей',
+        'movement' => 'Вид движения',
+        'accrued_amount' => 'Начислено поставщикам',
+        'repaid_amount' => 'Погашено поставщикам',
+        'debt_change' => 'Изменение долга',
+        'from_warehouse' => 'Склад-отправитель',
+        'to_warehouse' => 'Склад-получатель',
+        'transfer_amount' => 'Сумма перемещения',
+        'quantity_book' => 'Количество по учёту',
+        'quantity_fact' => 'Количество по факту',
+        'amount_book' => 'Сумма по учёту',
+        'amount_fact' => 'Сумма по факту',
+        'amount_difference' => 'Разница факт минус учёт',
+        'quantity_difference' => 'Разница по количеству',
+        'shortage_amount' => 'Недостача',
+        'surplus_amount' => 'Излишек',
+        'z_score' => 'Отклонение, σ',
+        'deviation_absolute' => 'Отклонение',
+        'deviation_percent' => 'Отклонение, %',
+        'silent_days' => 'Дней без покупок',
+        'average_gap_days' => 'Обычный интервал, дн.',
+        'months_with_sales' => 'Месяцев с продажами',
+        'network_price' => 'Цена по сети',
+        'cause' => 'Причина',
+        'action' => 'Действие',
+        'evidence' => 'Обоснование',
+        'verdict' => 'Итог',
+        'window_days' => 'Дней в окне',
+        'days_since' => 'Дней после совета',
+        'change' => 'Изменение недобора',
+        // Процент изменения приходит и от динамики/разбора изменения (выручка, остаток), и от эффекта совета (недобор):
+        // общая подпись верна для обоих, «Изменение недобора, %» подписывало прирост выручки.
+        'change_percent' => 'Изменение, %',
+        'shortfall_at_recommendation' => 'Недобор при совете',
+
+        // --- Анализ состава чека (с чем покупают вместе) --------------------
+        // Без подписей эти поля инструмента уходили в легенду графика
+        // и заголовки карточек как есть: «baskets_together»,
+        // «baskets_with_partner», «support_percent» латиницей.
+        'partner' => 'Товар-сосед',
+        'item_a' => 'Товар А',
+        'item_b' => 'Товар Б',
+        'baskets_together' => 'Совместных чеков',
+        'baskets_with_partner' => 'Чеков с соседом',
+        'baskets_with_a' => 'Чеков с товаром А',
+        'baskets_with_b' => 'Чеков с товаром Б',
+        'baskets_expected' => 'Ожидалось чеков',
+        'support_percent' => 'Поддержка, %',
+        'confidence_percent' => 'Достоверность, %',
+        'confidence_a_to_b_percent' => 'Достоверность А→Б, %',
+        // Lift по-русски — «лифт» (так он значится и в глоссарии агента): подпись в легенде
+        // графика не должна быть единственным латинским словом среди русских.
+        'lift' => 'Лифт',
+        // Разбор изменения: ряды графика «было — стало» и вклад позиции.
+        // Прогон 03.10.2026: в легенде стояли «current», «baseline» и «contribution_percent».
+        'current' => 'Текущий период',
+        'baseline' => 'Предыдущий период',
+        'contribution_percent' => 'Вклад в изменение, %',
+        // Время обработки заказов: часы между созданием и обновлением.
+        'average_hours' => 'Среднее время, ч',
+        'median_hours' => 'Медианное время, ч',
+        'p90_hours' => 'Время у 90 % заказов, ч',
+    ];
+
+    /**
+     * Подпись поля. Незнакомое имя остаётся как есть.
+     *
+     * Возврат сырого имени намеренно не заменён заглушкой: «—» вместо
+     * названия показателя скрывает и то, что подписи нет, и то, какое
+     * поле её недосчиталось.
+     */
+    public static function title(string $field): string
+    {
+        return self::$declared[$field] ?? self::TITLES[$field] ?? $field;
+    }
+
+    /**
+     * Подписи, которые инструмент объявил сам для своих полей.
+     *
+     * Поля загруженного файла заранее неизвестны: столбец «Розничная цена, руб»
+     * превращается в имя `roznichnaya_cena_rub`, а показатель получает имя
+     * `avg_roznichnaya_cena_rub_0`. В общем словаре таких имён быть не может,
+     * и на панели заголовок выходил латиницей. Подпись знает инструмент —
+     * он её и объявляет в поле field_labels результата.
+     *
+     * @var array<string, string>
+     */
+    private static array $declared = [];
+
+    /**
+     * Выполнить сборку, пока действуют подписи из результатов инструментов.
+     *
+     * Подписи живут только на время сборки и возвращаются к прежним после неё,
+     * в том числе при исключении: подпись одного ответа не должна попасть в
+     * другой, где то же имя поля означает что-то иное.
+     *
+     * @template T
+     *
+     * @param  array<int, object>  $toolCalls  вызовы с результатом в поле result
+     * @param  callable(): T  $build
+     * @return T
+     */
+    public static function withDeclared(array $toolCalls, callable $build): mixed
+    {
+        $before = self::$declared;
+        $moneyBefore = self::$declaredMoney;
+
+        $moneyByUnit = [];
+        $notMoneyByUnit = [];
+
+        foreach ($toolCalls as $call) {
+            $data = is_array($call->result ?? null) && is_array($call->result['data'] ?? null) ? $call->result['data'] : [];
+
+            $unitSaysMoney = self::unitSaysMoney($data);
+
+            if ($unitSaysMoney !== null) {
+                $keys = array_merge(self::GENERIC_VALUE_FIELDS, is_string($data['measure_label'] ?? null) ? [$data['measure_label']] : []);
+
+                foreach ($keys as $key) {
+                    if ($unitSaysMoney) {
+                        $moneyByUnit[$key] = true;
+                    } else {
+                        $notMoneyByUnit[$key] = true;
+                    }
+                }
+            }
+
+            foreach (is_array($data['field_labels'] ?? null) ? $data['field_labels'] : [] as $field => $label) {
+                if (is_string($field) && is_string($label) && $label !== '') {
+                    self::$declared[$field] = $label;
+                }
+            }
+
+            // Какие поля — деньги, знает инструмент: у файла это столбцы,
+            // в шапке которых названа валюта.
+            foreach (is_array($data['money_fields'] ?? null) ? $data['money_fields'] : [] as $field) {
+                if (is_string($field)) {
+                    self::$declaredMoney[$field] = true;
+                }
+            }
+        }
+
+        // Общие имена колонок денежными делает только единица результата, и лишь
+        // когда ни один другой результат того же ответа не называет их штуками
+        // или процентами: при споре безопаснее показать число без знака валюты.
+        foreach (array_keys(array_diff_key($moneyByUnit, $notMoneyByUnit)) as $key) {
+            self::$declaredMoney[$key] = true;
+        }
+
+        try {
+            return $build();
+        } finally {
+            self::$declared = $before;
+            self::$declaredMoney = $moneyBefore;
+        }
+    }
+
+    /**
+     * Колонки с общими именами, в которых динамика, разбор изменения и ABC
+     * отдают значение показателя: имя колонки не говорит, деньги это или штуки,
+     * это говорит единица всего результата. Без неё выручка по месяцам
+     * подписывалась как количество — без знака валюты.
+     */
+    private const GENERIC_VALUE_FIELDS = ['value', 'change_absolute', 'moving_average', 'current', 'baseline'];
+
+    /**
+     * Говорит ли единица результата инструмента, что его показатель — деньги.
+     *
+     * null — результат единицы не называет (или это не результат показателя):
+     * тогда ничего не объявляется. Валюта в описании показателей подменяется
+     * подключённой: без выбранной валюты она пуста, а у штук, процентов и дней
+     * единица непустая, поэтому пустая тоже означает деньги.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private static function unitSaysMoney(array $data): ?bool
+    {
+        if (! is_string($data['measure_label'] ?? null) || ! is_string($data['unit'] ?? null)) {
+            return null;
+        }
+
+        $unit = $data['unit'];
+
+        return $unit === '' || $unit === 'money' || isset(Currency::SYMBOLS[strtoupper($unit)]);
+    }
+
+    /**
+     * Поля, которые инструмент объявил денежными (на время сборки).
+     *
+     * @var array<string, true>
+     */
+    private static array $declaredMoney = [];
+
+    /** Объявил ли подпись поля сам инструмент. */
+    public static function isDeclared(string $field): bool
+    {
+        return isset(self::$declared[$field]);
+    }
+
+    /**
+     * Похоже ли имя на служебный идентификатор: латиница и подчёркивания.
+     *
+     * Нужно для сторожа: такое имя на экране означает, что подписи нет.
+     */
+    public static function looksLikeIdentifier(string $text): bool
+    {
+        return preg_match('/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/', $text) === 1;
+    }
+
+    /** Измеряется ли поле в деньгах. */
+    public static function isMoney(string $field): bool
+    {
+        return in_array($field, self::MONEY, true) || isset(self::$declaredMoney[$field]);
+    }
+
+    /** Является ли поле величиной, которую имеет смысл показывать. */
+    public static function isMeasure(string $field, mixed $value): bool
+    {
+        return ! in_array($field, self::IDENTIFIERS, true) && is_numeric($value);
+    }
+
+    /** Можно ли складывать это поле по строкам. */
+    public static function isAdditive(string $field): bool
+    {
+        if (in_array($field, self::NOT_ADDITIVE, true)) {
+            return false;
+        }
+
+        // Границы, средние, медианы, доли и отношения не складываются, как бы они
+        // ни назывались. Список выше знал только названные вручную: «Чек от» и
+        // «Чек до» оставались «аддитивными», и плитка «Итого за период» показывала
+        // сумму нижних границ четырёх групп чеков (9 095,80) — число, которого нет
+        // ни в одной строке данных и которое читается как величина.
+        return preg_match(
+            '/(?:^|_)(?:from|to|average|avg|median|mean|min|max|ratio|share|percent|rate|growth|delta|deviation|variation|score|index|rank|position|days|price|check)(?:$|_)|_per_|^check_|per_m2/u',
+            $field,
+        ) !== 1;
+    }
+}

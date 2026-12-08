@@ -1,0 +1,17 @@
+<x-guest-layout>
+    <div class="mb-8">
+        <p class="eyebrow">Начало работы</p>
+        <h1 class="page-title">Создайте аккаунт</h1>
+        <p class="mt-3 text-sm leading-6 text-graphite-600">Выберите рабочую роль — интерфейс и доступ к данным будут настроены автоматически.</p>
+    </div>
+    <form method="POST" action="{{ route('register') }}" class="space-y-5">
+        @csrf
+        <div><label class="field-label" for="name">Ваше имя</label><input id="name" class="field-control" type="text" name="name" value="{{ old('name') }}" required autofocus autocomplete="name" placeholder="Как к вам обращаться"><x-input-error :messages="$errors->get('name')" class="mt-2 text-sm text-rose-700" /></div>
+        <div><label class="field-label" for="email">Рабочий email</label><input id="email" class="field-control" type="email" name="email" value="{{ old('email') }}" required autocomplete="username" placeholder="name@company.com"><x-input-error :messages="$errors->get('email')" class="mt-2 text-sm text-rose-700" /></div>
+        <fieldset><legend class="field-label">Роль в рабочем пространстве</legend><div class="grid gap-2 sm:grid-cols-2">@foreach (\App\Enums\WorkspaceRole::publicRegistrationRoles() as $role)<label class="relative flex cursor-pointer gap-3 rounded-xl border border-graphite-200 bg-white p-3 transition hover:border-brand-300 has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50"><input class="mt-0.5 border-graphite-300 text-brand-700 focus:ring-brand-500" type="radio" name="role" value="{{ $role->value }}" @checked(old('role', \App\Enums\WorkspaceRole::Client->value) === $role->value)><span><span class="block text-sm font-semibold text-graphite-800">{{ $role->label() }}</span><span class="mt-0.5 block text-xs leading-5 text-graphite-600">@switch($role) @case(\App\Enums\WorkspaceRole::CategoryManager) Каталог и остатки из 1С @break @case(\App\Enums\WorkspaceRole::Client) Запросы и данные из 1С @break @case(\App\Enums\WorkspaceRole::Marketer) Маркетинг и продажи из 1С @break @case(\App\Enums\WorkspaceRole::FinancialAnalyst) Финансы и аналитика из 1С @break @endswitch</span></span></label>@endforeach</div><p class="mt-2 text-xs leading-5 text-graphite-600">Роль «Администратор» назначается только действующим администратором.</p><x-input-error :messages="$errors->get('role')" class="mt-2 text-sm text-rose-700" /></fieldset>
+        <div><label class="field-label" for="password">Пароль</label><input id="password" class="field-control" type="password" name="password" required autocomplete="new-password" placeholder="Минимум 8 символов"><x-input-error :messages="$errors->get('password')" class="mt-2 text-sm text-rose-700" /></div>
+        <div><label class="field-label" for="password_confirmation">Повторите пароль</label><input id="password_confirmation" class="field-control" type="password" name="password_confirmation" required autocomplete="new-password" placeholder="Повторите пароль"><x-input-error :messages="$errors->get('password_confirmation')" class="mt-2 text-sm text-rose-700" /></div>
+        <button class="button-primary w-full" type="submit">Создать аккаунт <span aria-hidden="true">→</span></button>
+    </form>
+    <p class="mt-8 text-center text-sm text-graphite-600">Уже есть аккаунт? <a class="font-semibold text-brand-700 hover:text-brand-800" href="{{ route('login') }}">Войти</a></p>
+</x-guest-layout>
