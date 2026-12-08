@@ -82,7 +82,9 @@ final class ChatJobController extends Controller
                 ], 422);
             }
 
-            $answer = $verifiedLine->appendTo($response->content, $response->metadata['tool_calls'] ?? []);
+            $answer = $response->source === AgentService::SOURCE_RECEIPT_COUNT
+                ? $response->content
+                : $verifiedLine->appendTo($response->content, $response->metadata['tool_calls'] ?? []);
 
             $job->update([
                 'response' => $answer,

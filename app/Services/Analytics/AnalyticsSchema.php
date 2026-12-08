@@ -230,7 +230,7 @@ final class AnalyticsSchema
                 'check_total' => [
                     'type' => 'number',
                     'label' => 'Сумма чека (выручка по всем позициям документа продажи)',
-                    'document_total_sql' => 'document_id IN (SELECT document_id FROM :database.sales WHERE :period GROUP BY document_id HAVING sum(revenue) :op :value)',
+                    'document_total_sql' => 'document_id IN (SELECT document_id FROM :database.sales WHERE :scope GROUP BY document_id HAVING sum(revenue) :op :value)',
                 ],
             ],
             'enumerable' => ['category', 'warehouse'],

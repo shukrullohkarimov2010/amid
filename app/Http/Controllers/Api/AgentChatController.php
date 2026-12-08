@@ -134,7 +134,9 @@ final class AgentChatController extends Controller
 
             $payload = $response->toArray();
             // Строка добавляется после проверок: её составило приложение из самих запросов, а не модель.
-            $payload['content'] = $this->verifiedLine->appendTo($response->content, $response->metadata['tool_calls'] ?? []);
+            if ($response->source !== AgentService::SOURCE_RECEIPT_COUNT) {
+                $payload['content'] = $this->verifiedLine->appendTo($response->content, $response->metadata['tool_calls'] ?? []);
+            }
 
             return response()->json($payload);
 
@@ -353,7 +355,7 @@ final class AgentChatController extends Controller
 
                         // «Проверено: …» идёт перед done отдельным токеном. В $fullContent не входит: проверка ниже
                         // сверяет только то, что написала модель.
-                        if (config('chat.verified_line', true) && ($metadata['source'] ?? null) !== 'clarification') {
+                        if (config('chat.verified_line', true) && ! in_array($metadata['source'] ?? null, ['clarification', AgentService::SOURCE_RECEIPT_COUNT], true)) {
                             $verifiedLine = $this->verifiedLine->for($metadata['tool_calls'] ?? []);
 
                             if ($verifiedLine !== '') {

@@ -8,12 +8,14 @@ use App\DTO\Analytics\PivotSpec;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\PeriodResolver;
 use App\Services\Analytics\QueryCompiler;
+use App\Services\Authorization\CategoryScope;
 use App\Services\Tools\ChangeExplanationTool;
 use App\Services\Tools\PivotQueryTool;
 use App\Services\Tools\TrendAnalysisTool;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use PDO;
 use Tests\TestCase;
 
 /**
@@ -122,6 +124,53 @@ final class ThresholdFactsInPivotTest extends TestCase
             "(document_id IN (SELECT document_id FROM analytics.sales WHERE date >= '2026-10-01' AND date <= '2026-10-31' GROUP BY document_id HAVING sum(revenue) > 1000))",
             $sql,
         );
+    }
+
+    public function test_the_check_count_compares_receipt_totals_in_the_selected_store_day_and_category_scope(): void
+    {
+        config(['services.clickhouse.database' => 'analytics']);
+
+        $database = new PDO('sqlite::memory:');
+        $database->exec("ATTACH DATABASE ':memory:' AS analytics");
+        $database->exec('CREATE TABLE analytics.sales (date TEXT, warehouse TEXT, category TEXT, document_id TEXT, revenue REAL)');
+        $insert = $database->prepare('INSERT INTO analytics.sales VALUES (?, ?, ?, ?, ?)');
+
+        foreach ([
+            ['2026-12-03', 'Амид-4', 'Напитки', 'above', 650],
+            ['2026-12-03', 'Амид-4', 'Напитки', 'above', 600],
+            ['2026-12-03', 'Амид-4', 'Напитки', 'at-limit', 500],
+            ['2026-12-03', 'Амид-4', 'Напитки', 'at-limit', 700],
+            ['2026-12-03', 'Амид-4', 'Напитки', 'other-store', 600],
+            ['2026-12-03', 'Амид-18', 'Напитки', 'other-store', 900],
+            ['2026-12-03', 'Амид-4', 'Напитки', 'other-day', 800],
+            ['2026-12-04', 'Амид-4', 'Напитки', 'other-day', 800],
+            ['2026-12-03', 'Амид-4', 'Напитки', 'other-category', 500],
+            ['2026-12-03', 'Амид-4', 'Сладости', 'other-category', 900],
+        ] as $sale) {
+            $insert->execute($sale);
+        }
+
+        $arguments = [
+            'measures' => ['orders_count'], 'period_start' => '2026-12-03', 'period_end' => '2026-12-03',
+            'filters' => [
+                ['column' => 'warehouse', 'operator' => 'eq', 'value' => 'Амид-4'],
+                ['column' => 'check_total', 'operator' => 'gt', 'value' => 1200],
+            ],
+        ];
+
+        $sql = CategoryScope::run(['Напитки'], function () use ($arguments): string {
+            $sql = $this->compile($arguments);
+            CategoryScope::assertScoped($sql);
+
+            return $sql;
+        });
+
+        $count = $database->query(str_replace('uniqExact(document_id)', 'count(DISTINCT document_id)', $sql))->fetchColumn();
+        $this->assertSame(1, $count);
+
+        $unrestrictedSql = $this->compile($arguments);
+        $unrestrictedCount = $database->query(str_replace('uniqExact(document_id)', 'count(DISTINCT document_id)', $unrestrictedSql))->fetchColumn();
+        $this->assertSame(2, $unrestrictedCount);
     }
 
     public function test_the_weekend_filter_is_saturday_and_sunday(): void

@@ -47,7 +47,7 @@ final class AdminChatSessionRepairsTest extends TestCase
                 'Сыр Полутвердый Шири Душанбе Сомониён', 'Книга Исмоили Сомони. Бароти Абдурахмон',
             ],
             categories: ['Яйцо куриное шт', 'Книги'],
-            warehouses: ['Магазин Амид-18', 'Магазин Амид-21'],
+            warehouses: ['Магазин Амид-18', 'Магазин Амид-21', 'Магазин Амид- 4 (Шелкокомбинат)'],
         );
 
         $this->planner = new QueryPlanner(
@@ -204,6 +204,58 @@ final class AdminChatSessionRepairsTest extends TestCase
         $this->assertSame([
             ['column' => 'check_total', 'operator' => 'gte', 'value' => 500.0],
             ['column' => 'check_total', 'operator' => 'lte', 'value' => 1000.0],
+        ], $plans[0]->arguments['filters']);
+    }
+
+    public function test_a_check_count_above_a_sum_keeps_the_exact_day_and_store(): void
+    {
+        $plans = $this->plans('сколько чеков было больше суммы 1200 на число 3.12.2026 в магазине амид 4');
+
+        $this->assertCount(1, $plans);
+        $this->assertSame('run_pivot_query', $plans[0]->tool);
+        $this->assertSame(['orders_count'], $plans[0]->arguments['measures']);
+        $this->assertSame('2026-12-03', $plans[0]->arguments['period_start']);
+        $this->assertSame('2026-12-03', $plans[0]->arguments['period_end']);
+        $this->assertSame([
+            ['column' => 'check_total', 'operator' => 'gt', 'value' => 1200.0],
+            ['column' => 'warehouse', 'operator' => 'eq', 'value' => 'Магазин Амид- 4 (Шелкокомбинат)'],
+        ], $plans[0]->arguments['filters']);
+    }
+
+    public function test_a_check_count_with_an_inclusive_bound_and_decimal_amount(): void
+    {
+        $plans = $this->plans('сколько чеков было не меньше суммы 1 200,50 за вчера');
+
+        $this->assertCount(1, $plans);
+        $this->assertSame([
+            ['column' => 'check_total', 'operator' => 'gte', 'value' => 1200.5],
+        ], $plans[0]->arguments['filters']);
+    }
+
+    public function test_a_check_amount_in_the_range_of_year_numbers_is_not_a_period(): void
+    {
+        $plans = $this->plans('сколько чеков от 1 500,50 до 2025 в ноябре 2026 в магазине амид 21');
+
+        $this->assertCount(1, $plans);
+        $this->assertSame('2026-11-01', $plans[0]->arguments['period_start']);
+        $this->assertSame('2026-11-30', $plans[0]->arguments['period_end']);
+        $this->assertSame([
+            ['column' => 'check_total', 'operator' => 'gte', 'value' => 1500.5],
+            ['column' => 'check_total', 'operator' => 'lte', 'value' => 2025.0],
+            ['column' => 'warehouse', 'operator' => 'eq', 'value' => 'Магазин Амид-21'],
+        ], $plans[0]->arguments['filters']);
+    }
+
+    public function test_a_check_count_below_an_amount_in_somoni(): void
+    {
+        $plans = $this->plans('число чеков меньше суммы 2025 сомони за 15.11.2026 в магазине амид 18');
+
+        $this->assertCount(1, $plans);
+        $this->assertSame('2026-11-15', $plans[0]->arguments['period_start']);
+        $this->assertSame('2026-11-15', $plans[0]->arguments['period_end']);
+        $this->assertSame([
+            ['column' => 'check_total', 'operator' => 'lt', 'value' => 2025.0],
+            ['column' => 'warehouse', 'operator' => 'eq', 'value' => 'Магазин Амид-18'],
         ], $plans[0]->arguments['filters']);
     }
 

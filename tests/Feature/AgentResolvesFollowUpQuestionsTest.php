@@ -35,6 +35,8 @@ final class AgentResolvesFollowUpQuestionsTest extends TestCase
     /** @var array<int, array<string, mixed>> аргументы, с которыми звали инструмент */
     public array $calls = [];
 
+    public int $matchingReceipts = 0;
+
     public function recordCall(array $arguments): void
     {
         $this->calls[] = $arguments;
@@ -92,6 +94,16 @@ final class AgentResolvesFollowUpQuestionsTest extends TestCase
             {
                 $this->test->recordCall($arguments);
 
+                if (in_array('check_total', array_column($arguments['filters'] ?? [], 'column'), true)) {
+                    return $this->success([
+                        'table' => 'sales',
+                        'dimensions' => [],
+                        'measures' => array_fill_keys($arguments['measures'], []),
+                        'totals' => ['orders_count' => (float) $this->test->matchingReceipts],
+                        'rows' => [['orders_count' => $this->test->matchingReceipts]],
+                    ]);
+                }
+
                 return [
                     'success' => true,
                     'data' => [
@@ -116,6 +128,31 @@ final class AgentResolvesFollowUpQuestionsTest extends TestCase
         $user->assignRole('admin');
 
         return $user;
+    }
+
+    public function test_a_filtered_receipt_count_is_returned_directly_as_a_number(): void
+    {
+        $this->matchingReceipts = 27;
+        $agent = $this->agent();
+        $user = $this->admin();
+
+        $response = $agent->processQuery('сколько чеков было больше суммы 1750 за 15.11.2026', $user);
+
+        $this->assertSame('27', $response->content);
+        $this->assertSame(AgentService::SOURCE_RECEIPT_COUNT, $response->source);
+        $this->assertCount(1, $this->calls);
+        $this->assertSame(['orders_count'], $this->calls[0]['measures']);
+    }
+
+    public function test_a_filtered_receipt_count_of_zero_is_streamed_as_zero(): void
+    {
+        $agent = $this->agent();
+        $events = iterator_to_array($agent->streamQuery('сколько чеков было меньше суммы 800 за 3.12.2026', $this->admin()), false);
+
+        $tokens = array_values(array_filter($events, static fn (string $event): bool => str_starts_with($event, "event: token\n")));
+
+        $this->assertSame(["event: token\ndata: {\"token\":\"0\"}\n\n"], $tokens);
+        $this->assertCount(1, $this->calls);
     }
 
     /**

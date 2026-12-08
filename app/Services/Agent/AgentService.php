@@ -21,6 +21,7 @@ use App\Enums\FinishReason;
 use App\Exceptions\DataSourceUnavailableException;
 use App\Models\OneCSetting;
 use App\Models\User;
+use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\ClosestProducts;
 use App\Services\Analytics\MartOrigin;
 use App\Services\Authorization\AccessControlService;
@@ -63,6 +64,8 @@ use Illuminate\Support\Facades\Log;
  */
 class AgentService
 {
+    public const SOURCE_RECEIPT_COUNT = 'receipt_count';
+
     /** @var array<string, ToolInterface> */
     private array $tools = [];
 
@@ -730,6 +733,30 @@ class AgentService
         );
     }
 
+    /** @param  list<ToolCall>  $toolCalls */
+    private function receiptCountAnswer(array $toolCalls): ?string
+    {
+        if (count($toolCalls) !== 1) {
+            return null;
+        }
+
+        $call = $toolCalls[0];
+        $data = $call->result['data'] ?? [];
+        $count = $data['totals']['orders_count'] ?? null;
+
+        if ($call->name !== 'run_pivot_query'
+            || ($data['table'] ?? null) !== AnalyticsSchema::TABLE_SALES
+            || array_keys($data['measures'] ?? []) !== ['orders_count']
+            || ($data['dimensions'] ?? null) !== []
+            || ! in_array('check_total', array_column($call->arguments['filters'] ?? [], 'column'), true)
+            || ! empty($data['period_warning'])
+            || (! is_int($count) && ! is_float($count))) {
+            return null;
+        }
+
+        return (string) (int) $count;
+    }
+
     /**
      * Оставить в результате ту строку, о которой спрашивали.
      *
@@ -1116,6 +1143,18 @@ class AgentService
                 query: $query,
                 startTime: $startTime,
                 metadata: ['tool_calls' => [], 'total_tool_calls' => 0, 'is_data_query' => $isDataQuery],
+            );
+        }
+
+        $receiptCount = $failedPlanned === [] ? $this->receiptCountAnswer($toolCallHistory) : null;
+        if ($receiptCount !== null) {
+            return $this->buildResponse(
+                content: $receiptCount,
+                source: self::SOURCE_RECEIPT_COUNT,
+                user: $user,
+                query: $query,
+                startTime: $startTime,
+                metadata: ['tool_calls' => $toolCallHistory, 'total_tool_calls' => 1, 'is_data_query' => true],
             );
         }
 
@@ -1721,6 +1760,24 @@ data: '.json_encode([
             ], JSON_UNESCAPED_UNICODE).'
 
 ';
+
+            return;
+        }
+
+        $receiptCount = $failedPlanned === [] ? $this->receiptCountAnswer($toolCallHistory) : null;
+        if ($receiptCount !== null) {
+            yield $this->stageEvent('answer', 'Ответ готов', 'done');
+            yield "event: token\ndata: ".json_encode(['token' => $receiptCount])."\n\n";
+            yield "event: done\ndata: ".json_encode([
+                'execution_time_ms' => (int) ((microtime(true) - $startTime) * 1000),
+                'total_tool_calls' => 1,
+                'source' => self::SOURCE_RECEIPT_COUNT,
+                'is_data_query' => true,
+                'tool_calls' => $this->asExecuted($toolCallHistory),
+                'chart' => null,
+                'widgets' => [],
+                'suggestions' => [],
+            ], JSON_UNESCAPED_UNICODE)."\n\n";
 
             return;
         }

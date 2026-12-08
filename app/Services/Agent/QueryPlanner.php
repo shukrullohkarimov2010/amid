@@ -666,7 +666,7 @@ final class QueryPlanner
      */
     private function namedPeriodArguments(string $q): ?array
     {
-        $text = $this->withoutStoreNames($q);
+        $text = $this->withoutStoreNames($this->withoutCheckAmount($q));
         $spans = $this->periods->explicitSpansIn($text);
         $spans = $spans !== [] ? $spans : $this->periods->monthsNamedIn($text);
 
@@ -1084,8 +1084,9 @@ final class QueryPlanner
      */
     private function periodSourceFor(string $clause, string $query): string
     {
-        $namesOwnPeriod = $this->periods->monthsNamedIn($this->withoutStoreNames($clause)) !== []
-            || $this->periods->explicitSpansIn($clause) !== [];
+        $periodText = $this->withoutCheckAmount($clause);
+        $namesOwnPeriod = $this->periods->monthsNamedIn($this->withoutStoreNames($periodText)) !== []
+            || $this->periods->explicitSpansIn($periodText) !== [];
 
         return $namesOwnPeriod ? $clause : $query;
     }
@@ -4161,7 +4162,7 @@ final class QueryPlanner
                 focus: 'Отвечай остатками по категориям из ответа инструмента и итогом по складу. Отсутствие продаж '
                     .'у склада отсутствием данных не является: у распределительного центра продаж нет по устройству, '
                     .'а остатки есть. Единицы измерения смешаны (штуки и килограммы) — количество называй «ед.». '
-                    .'Стоимость остатка (stock_value) — деньги: называй её в рублях и никогда не в единицах. '
+                    .'Стоимость остатка (stock_value) указывай в валюте источника. '
                     .'Раньше она читалась как «8 973 727 876,52 ед.».',
             );
         }
@@ -4224,7 +4225,7 @@ final class QueryPlanner
                 stage: 'Смотрю остатки распределительных центров',
                 rationale: 'остатки РЦ лежат в таблице остатков; продаж у распределительного центра нет по устройству',
                 focus: 'Назови остаток каждого РЦ из строк результата и их сумму. Отсутствие продаж у РЦ отсутствием данных не является. '
-                    .'Единицы измерения смешаны (штуки и килограммы) — количество называй «ед.», стоимость запаса — рублями.',
+                    .'Единицы измерения смешаны (штуки и килограммы) — количество называй «ед.», стоимость запаса указывай в валюте источника.',
             );
         }
 
@@ -4682,7 +4683,7 @@ final class QueryPlanner
         );
 
         if ($measure === 'quantity') {
-            $text .= ' Выручка лежит рядом отдельным показателем: называй её рублями и не путай с количеством (единицы — «ед.»).';
+            $text .= ' Выручку указывай в валюте источника, количество — в единицах («ед.»).';
 
             if (! $explicit) {
                 $text .= ' Мера в вопросе не названа, поэтому взято количество проданных единиц: закончи ответ фразой «Если нужна выручка — скажите.»';
@@ -5905,7 +5906,7 @@ final class QueryPlanner
                 focus: 'Отдел «'.$found['department'].'» объединяет категории из ответа инструмента. Назови итог по отделу '
                     .'(позиций — sku_count по категориям, остаток, стоимость) и перечень категорий. Единицы измерения '
                     .'смешаны (штуки и килограммы) — количество называй «ед.». Стоимость остатка (stock_value) — деньги: '
-                    .'называй её в рублях, не в единицах. Ничего не складывай сам.',
+                    .'указывай её в валюте источника. Ничего не складывай сам.',
             );
         }
 
@@ -6851,7 +6852,8 @@ final class QueryPlanner
 
         if ($audience->companionMeasures === []
             || ! is_array($measures)
-            || ($arguments['table'] ?? AnalyticsSchema::TABLE_SALES) !== AnalyticsSchema::TABLE_SALES) {
+            || ($arguments['table'] ?? AnalyticsSchema::TABLE_SALES) !== AnalyticsSchema::TABLE_SALES
+            || ($measures === ['orders_count'] && in_array('check_total', array_column($arguments['filters'] ?? [], 'column'), true))) {
             return $arguments;
         }
 
@@ -8597,7 +8599,7 @@ final class QueryPlanner
                 stage: 'Сравниваю первый и последний из названных месяцев по разрезу',
                 rationale: 'рост по разрезу за несколько месяцев считается разностью последнего месяца с первым по каждому элементу',
                 focus: 'Рейтинг роста — от первого из названных месяцев к последнему ('.$baseline['label'].' → '.$current['label'].'); '
-                    .'промежуточные месяцы в нём не участвуют, скажи об этом. Рост — в рублях, процент изменения лежит в каждой строке.'
+                    .'промежуточные месяцы в нём не участвуют, скажи об этом. Рост указывай в валюте источника, процент изменения лежит в каждой строке.'
                     .($equalised ? ' Периоды взяты одинаковой длины, потому что один из месяцев загружен не целиком; скажи об этом.' : ''),
                 periodIsDeliberate: true,
             );
@@ -9296,7 +9298,7 @@ final class QueryPlanner
             in_array('quantity', $measures, true) && in_array('revenue', $measures, true)
                 && $this->hasAny($q, ['сколько штук', 'сколько единиц', 'штук ', 'единиц '])
                 ? 'Спрошено количество. Назови число из показателя «Количество» (итог по всем строкам — '
-                    .'в итогах инструмента). Выручка — деньги: если называешь её, то в рублях и отдельно, '
+                    .'в итогах инструмента). Выручку указывай отдельно в валюте источника, '
                     .'никогда не в штуках и не в «ед.».'
                 : null,
         ]);
@@ -9332,6 +9334,14 @@ final class QueryPlanner
         );
     }
 
+    private const THRESHOLD_OPERATOR = 'не\s+менее|не\s+меньше|не\s+ниже|не\s+дешевле|не\s+более|не\s+больше|не\s+выше|не\s+дороже|больше|более|свыше|выше|превышал\p{L}*|превышает|превысил\p{L}*|дороже|меньше|менее|ниже|дешевле|от|до';
+
+    private const THRESHOLD_NUMBER = '\d+(?:[\s\x{00A0}]\d{3})*(?:[.,]\d+)?';
+
+    private const THRESHOLD_UNIT = 'млрд|миллиард\p{L}*|млн|миллион\p{L}*|тыс\p{L}*|%|процент\p{L}*|руб\p{L}*|₽|заказ\p{L}*|единиц\p{L}*|шт\p{L}*';
+
+    private const CHECK_CURRENCY_UNIT = 'сомони|сомонӣ|tjs';
+
     /**
      * Границы значения из вопроса: «больше 8 миллионов», «выше 25%», «меньше 10 единиц», «не менее 100 заказов».
      *
@@ -9339,7 +9349,7 @@ final class QueryPlanner
      *
      * @return list<array{op: string, value: float, kind: string}> op — gt, gte, lt, lte; kind — money, percent, orders, units
      */
-    private function thresholdsIn(string $q): array
+    private function thresholdsIn(string $q, bool $checkAmount = false): array
     {
         $q = mb_strtolower($q);
         $operators = [
@@ -9348,22 +9358,23 @@ final class QueryPlanner
             'больше' => 'gt', 'более' => 'gt', 'свыше' => 'gt', 'выше' => 'gt', 'превышает' => 'gt', 'дороже' => 'gt',
             'меньше' => 'lt', 'менее' => 'lt', 'ниже' => 'lt', 'дешевле' => 'lt', 'до' => 'lt',
         ];
-        $pattern = '/(?<![\p{L}])(не\s+менее|не\s+меньше|не\s+ниже|не\s+дешевле|не\s+более|не\s+больше|не\s+выше|не\s+дороже|больше|более|свыше|выше|превышал\p{L}*|превышает|превысил\p{L}*|дороже|меньше|менее|ниже|дешевле|от|до)'
-            .'\s+(\d+(?:[\s\x{00A0}]\d{3})*(?:[.,]\d+)?)\s*(млрд|миллиард\p{L}*|млн|миллион\p{L}*|тыс\p{L}*|%|процент\p{L}*|руб\p{L}*|₽|заказ\p{L}*|единиц\p{L}*|шт\p{L}*)?(?![\p{L}\d])/u';
+        $pattern = '/(?<![\p{L}])('.self::THRESHOLD_OPERATOR.')'.($checkAmount ? '(?:\s+сумм[уы])?' : '')
+            .'\s+('.self::THRESHOLD_NUMBER.')\s*('.self::THRESHOLD_UNIT.($checkAmount ? '|'.self::CHECK_CURRENCY_UNIT : '').')?(?![\p{L}\d])/u';
 
         if (preg_match_all($pattern, $q, $matches, PREG_SET_ORDER) < 1) {
             return [];
         }
 
+        $checkRange = $checkAmount && ($matches[0][1] ?? null) === 'от' && ($matches[1][1] ?? null) === 'до';
         $found = [];
 
         foreach ($matches as $match) {
             $word = (string) preg_replace('/\s+/u', ' ', $match[1]);
             $word = preg_match('/^превыш/u', $word) === 1 ? 'превышает' : $word;
-            $op = $operators[$word] ?? null;
+            $op = $checkRange && $word === 'до' ? 'lte' : ($operators[$word] ?? null);
             $unit = mb_strtolower($match[3] ?? '');
 
-            if ($op === null || (in_array($word, ['от', 'до'], true) && $unit === '')) {
+            if ($op === null || (! $checkRange && in_array($word, ['от', 'до'], true) && $unit === '')) {
                 continue;
             }
 
@@ -9385,7 +9396,7 @@ final class QueryPlanner
             }
 
             // Год, а не граница: «больше 2025» без единицы не порог.
-            if ($unit === '' && $value >= 1990 && $value <= 2100 && floor($value) === $value) {
+            if (! $checkAmount && $unit === '' && $value >= 1990 && $value <= 2100 && floor($value) === $value) {
                 continue;
             }
 
@@ -9523,7 +9534,7 @@ final class QueryPlanner
 
         $focus = [
             'Списания — отдельная таблица, документы «Списание товаров», не продажи. Сумму называй «сумма списаний», '
-                .'в рублях; количество — «ед.» (штуки и килограммы смешаны). Данные загружены за последние три месяца.',
+                .'в валюте источника; количество — «ед.» (штуки и килограммы смешаны). Данные загружены за последние три месяца.',
             $kinds === []
                 ? 'Виды списания заведены в 1С; называй их как в строках результата. Крупнейший вид — недостача по инвентаризации: '
                     .'это не то же самое, что брак или просрочка, и в «брак» её включать нельзя.'
@@ -10162,7 +10173,7 @@ final class QueryPlanner
             $asksShare && $dimension !== null
                 ? 'Спрошена доля: готовая доля каждой строки в итоге периода — share_percent (итог — в totals). Назови её как есть, сам не дели.'
                 : null,
-            sprintf('Источник — таблица «%s» (документы и регистры 1С, загружены за последние три месяца). Называй сумму в рублях так, как она подписана в данных, и период.', $definition['label']),
+            sprintf('Источник — таблица «%s» (документы и регистры 1С, загружены за последние три месяца). Назови сумму в валюте источника и укажи период.', $definition['label']),
             match ($table) {
                 AnalyticsSchema::TABLE_PURCHASES => 'Закупки — регистр розничной базы. Если среди поставщиков в результате «Амид РЦ», скажи, что это внутренний распределительный центр компании, а не внешний поставщик. '
                     .($comparison ? '' : 'Не смешивай закупки с поступлениями по накладным: это разные учёты 1С, суммы в них различаются.'),
@@ -10203,26 +10214,13 @@ final class QueryPlanner
     {
         $lowered = mb_strtolower($q);
 
-        if (preg_match('/(?<![\p{L}])чек\p{L}*/u', $lowered) !== 1 || $this->hasAny($lowered, ['средн', 'остат'])) {
+        $amountPhrase = $this->checkAmountPhrase($lowered);
+
+        if ($amountPhrase === null) {
             return null;
         }
 
-        $aboutTheCheck = '/(?:(?<![\p{L}])чек\p{L}*|(?<![\p{L}])сумм\p{L}*)\s+(?:\p{L}+\s+){0,3}?'
-            .'(?:не\s+(?:менее|более|меньше|больше|ниже|выше)|больше|более|свыше|выше|превыш\p{L}*|меньше|менее|ниже|дороже|дешевле|от|до)\s+\d/u';
-
-        if (preg_match($aboutTheCheck, $lowered) !== 1) {
-            return null;
-        }
-
-        // «От 500 до 1000» без единицы общий разбор границ не берёт (это могут быть даты); у суммы чека это диапазон.
-        if (preg_match('/(?<![\p{L}])от\s+(\d+(?:[.,]\d+)?)\s+до\s+(\d+(?:[.,]\d+)?)/u', $lowered, $range) === 1) {
-            $conditions = [
-                ['op' => 'gte', 'value' => (float) str_replace(',', '.', $range[1]), 'kind' => 'money'],
-                ['op' => 'lte', 'value' => (float) str_replace(',', '.', $range[2]), 'kind' => 'money'],
-            ];
-        } else {
-            $conditions = $this->thresholdsIn($lowered);
-        }
+        $conditions = $this->thresholdsIn($amountPhrase[0], checkAmount: true);
 
         if ($conditions === []) {
             return null;
@@ -10239,10 +10237,11 @@ final class QueryPlanner
             $conditions,
         );
 
+        $periodText = substr_replace($lowered, ' ', $amountPhrase[1], strlen($amountPhrase[0]));
         $arguments = [
             'measures' => [$measure],
             'filters' => $filters,
-            'period' => $this->period($lowered) ?? 'last_30_days',
+            'period' => $this->period($periodText) ?? 'last_30_days',
         ];
 
         if ($dimension !== null) {
@@ -10252,7 +10251,7 @@ final class QueryPlanner
             $arguments['limit'] = 20;
         }
 
-        $this->applyNamedMonths($arguments, $lowered);
+        $this->applyNamedMonths($arguments, $periodText);
         $words = $this->describeThreshold($conditions);
 
         return new QueryPlan(
@@ -10261,12 +10260,40 @@ final class QueryPlanner
             stage: 'Отбираю чеки по сумме',
             rationale: "порог по сумме чека: {$words}",
             focus: sprintf(
-                'Сумма чека — выручка по ВСЕМ позициям одного документа продажи. Условие «сумма чека %s» применено запросом: '
-                    .'чек отбирается по своей общей сумме, а не по одной позиции. Назови число из результата и период. '
-                    .'Единицу суммы называй так, как она подписана в данных, не подменяя валюту.',
+                'Условие «сумма чека %s» уже применено к сумме всех доступных позиций каждого чека. '
+                    .'Назови итог по отобранным чекам и период. Нулевое количество означает, что подходящих чеков нет. '
+                    .'Порог указывай в валюте из результата инструмента. Количество чеков — целое число.',
                 $words,
             ),
         );
+    }
+
+    /** @return array{string, int}|null */
+    private function checkAmountPhrase(string $question): ?array
+    {
+        if (preg_match('/(?<![\p{L}])чек\p{L}*/u', $question) !== 1 || $this->hasAny($question, ['средн', 'остат'])) {
+            return null;
+        }
+
+        $amount = self::THRESHOLD_NUMBER.'(?:\s*(?:'.self::THRESHOLD_UNIT.'|'.self::CHECK_CURRENCY_UNIT.'))?'
+            .'(?![\p{L}\d]|[.,]\d|\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?!\p{L}))';
+        $comparison = '(?:'.self::THRESHOLD_OPERATOR.')(?:\s+сумм[уы])?\s+'.$amount;
+        $range = 'от\s+'.$amount.'\s+до\s+'.$amount;
+        $aboutTheCheck = '/(?<![\p{L}])(?:чек\p{L}*|сумм\p{L}*)\s+(?:\p{L}+\s+){0,3}?'
+            .'('.$range.'|'.$comparison.'(?:\s+и\s+'.$comparison.')?)/u';
+
+        return preg_match($aboutTheCheck, $question, $match, PREG_OFFSET_CAPTURE) === 1 ? $match[1] : null;
+    }
+
+    private function withoutCheckAmount(string $question): string
+    {
+        $match = $this->checkAmountPhrase($question);
+
+        if ($match === null || $this->thresholdsIn($match[0], checkAmount: true) === []) {
+            return $question;
+        }
+
+        return substr_replace($question, ' ', $match[1], strlen($match[0]));
     }
 
     /**
@@ -11756,6 +11783,9 @@ final class QueryPlanner
     private function withExplicitPeriod(QueryPlan $plan, string $query): QueryPlan
     {
         $normalized = mb_strtolower(trim($query));
+        if (in_array('check_total', array_column((array) ($plan->arguments['filters'] ?? []), 'column'), true)) {
+            $normalized = $this->withoutCheckAmount($normalized);
+        }
 
         // Период, названный в вопросе явно — год, квартал, месяц с годом,
         // день или диапазон, — сильнее любого именованного окна и любого

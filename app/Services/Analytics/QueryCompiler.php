@@ -217,7 +217,7 @@ final class QueryCompiler
         }
 
         foreach ($filters as $filter) {
-            $conditions[] = $this->filterCondition($table, $filter, $period);
+            $conditions[] = $this->filterCondition($table, $filter, $period, $filters);
         }
 
         // Ограничение пользователя по закреплённым категориям ставится здесь, в единственном месте
@@ -276,26 +276,29 @@ final class QueryCompiler
 
     /**
      * @param  array{start: string, end: string, label: string, days: int}|null  $period
+     * @param  list<AnalyticsFilter>  $filters
      */
-    private function filterCondition(string $table, AnalyticsFilter $filter, ?array $period = null): string
+    private function filterCondition(string $table, AnalyticsFilter $filter, ?array $period, array $filters): string
     {
         $derived = $this->schema->derivedFilter($table, $filter->column);
 
         if ($derived !== null && isset($derived['document_total_sql'])) {
-            // Сумма документа сравнивается с числом: подзапрос берёт тот же период, что и основной запрос, а не всю историю.
             $operators = ['gt' => '>', 'gte' => '>=', 'lt' => '<', 'lte' => '<=', 'eq' => '='];
 
             if (! isset($operators[$filter->operator]) || ! is_numeric($filter->values[0] ?? null)) {
                 throw InvalidAnalyticsQueryException::invalidFilter(sprintf('отбор «%s» сравнивается с числом: gt, gte, lt, lte, eq', $filter->column));
             }
 
+            // Сумма чека включает все доступные позиции за выбранный период в выбранных магазинах.
+            $warehouseFilters = array_values(array_filter($filters, static fn (AnalyticsFilter $item): bool => $item->column === 'warehouse'));
+
             return '('.str_replace(
-                [':database', ':period', ':op', ':value'],
+                [':database', ':op', ':value', ':scope'],
                 [
                     (string) config('services.clickhouse.database', 'analytics'),
-                    $period === null ? '1' : $this->periodCondition($table, $period),
                     $operators[$filter->operator],
                     $this->number((float) $filter->values[0]),
+                    $this->compileWhere($table, $period, $warehouseFilters),
                 ],
                 $derived['document_total_sql'],
             ).')';
