@@ -7,6 +7,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\ChatJob;
 use App\Services\Agent\AgentService;
+use App\Services\Agent\VerifiedLine;
 use App\Services\Authorization\AccessibleScopes;
 use App\Services\Security\DataLeakPreventionLayer;
 use App\Services\Verification\DataVerificationLayer;
@@ -24,6 +25,7 @@ final class ChatJobController extends Controller
         DataVerificationLayer $verifier,
         DataLeakPreventionLayer $leakPrevention,
         AccessibleScopes $scopes,
+        VerifiedLine $verifiedLine,
     ): JsonResponse {
         $request->validate([
             'query' => ['required', 'string', 'min:1', 'max:4000'],
@@ -80,8 +82,10 @@ final class ChatJobController extends Controller
                 ], 422);
             }
 
+            $answer = $verifiedLine->appendTo($response->content, $response->metadata['tool_calls'] ?? []);
+
             $job->update([
-                'response' => $response->content,
+                'response' => $answer,
                 'metadata' => $response->metadata,
                 'status' => 'completed',
                 'execution_time_ms' => $response->executionTimeMs,
@@ -91,7 +95,7 @@ final class ChatJobController extends Controller
             return response()->json([
                 'job_id' => $job->id,
                 'status' => 'completed',
-                'response' => $response->content,
+                'response' => $answer,
             ], 202);
         } catch (\Throwable $e) {
             Log::error('Chat processing failed', [

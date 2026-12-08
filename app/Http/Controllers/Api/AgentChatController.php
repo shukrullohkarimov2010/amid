@@ -14,6 +14,7 @@ use App\Models\QueryLog;
 use App\Models\User;
 use App\Services\Agent\AgentResponse;
 use App\Services\Agent\AgentService;
+use App\Services\Agent\VerifiedLine;
 use App\Services\Authorization\AccessibleScopes;
 use App\Services\Chat\ConversationService;
 use App\Services\Chat\WidgetCommands;
@@ -42,6 +43,7 @@ final class AgentChatController extends Controller
         private readonly DataLeakPreventionLayer $leakPrevention,
         private readonly ConversationService $conversations,
         private readonly LlmRouter $llm,
+        private readonly VerifiedLine $verifiedLine,
         private readonly WidgetCommands $widgetCommands = new WidgetCommands,
     ) {}
 
@@ -130,7 +132,11 @@ final class AgentChatController extends Controller
             // Логирование запроса
             $this->logQuery($request, $response);
 
-            return response()->json($response->toArray());
+            $payload = $response->toArray();
+            // Строка добавляется после проверок: её составило приложение из самих запросов, а не модель.
+            $payload['content'] = $this->verifiedLine->appendTo($response->content, $response->metadata['tool_calls'] ?? []);
+
+            return response()->json($payload);
 
         } catch (LlmConnectionException $e) {
             Log::error('LLM connection failed', ['user_id' => $user?->id, 'error' => $e->getMessage()]);
@@ -293,6 +299,7 @@ final class AgentChatController extends Controller
             $fullContent = '';
             $metadata = [];
             $webEvidence = null;
+            $verifiedLine = '';
 
             // Закрытая вкладка не должна прерывать сценарий на полуслове: PHP обрывает
             // скрипт при записи в закрытое соединение, и задание оставалось бы «processing»
@@ -343,6 +350,16 @@ final class AgentChatController extends Controller
                         // Текст из интернета нужен только проверке ниже; клиенту он не отдаётся.
                         $webEvidence = $metadata['web_evidence'] ?? null;
                         unset($metadata['web_evidence']);
+
+                        // «Проверено: …» идёт перед done отдельным токеном. В $fullContent не входит: проверка ниже
+                        // сверяет только то, что написала модель.
+                        if (config('chat.verified_line', true) && ($metadata['source'] ?? null) !== 'clarification') {
+                            $verifiedLine = $this->verifiedLine->for($metadata['tool_calls'] ?? []);
+
+                            if ($verifiedLine !== '') {
+                                echo "event: token\ndata: ".json_encode(['token' => "\n\n".$verifiedLine], JSON_UNESCAPED_UNICODE)."\n\n";
+                            }
+                        }
 
                         // Подпись под ответом называет модель, которая отвечала, а не слово «llm».
                         if (is_array($payload)) {
@@ -451,6 +468,10 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
                     ], JSON_UNESCAPED_UNICODE)."\n\n";
 
                     return;
+                }
+
+                if ($verifiedLine !== '') {
+                    $fullContent = rtrim($fullContent)."\n\n".$verifiedLine;
                 }
 
                 $chatJob->update([

@@ -364,7 +364,9 @@ class ClickHouseService
                 'query' => mb_substr($safeQuery, 0, 500),
             ]);
 
-            throw DataSourceUnavailableException::clickHouse();
+            throw str_contains($e->getMessage(), 'cURL error 28') && ! str_contains($e->getMessage(), 'Connection timed out') && ! str_contains($e->getMessage(), 'Failed to connect')
+                ? DataSourceUnavailableException::clickHouseTimeout()
+                : DataSourceUnavailableException::clickHouse();
         }
 
         if (! $response->successful()) {
@@ -374,7 +376,9 @@ class ClickHouseService
                 'query' => mb_substr($safeQuery, 0, 500),
             ]);
 
-            throw DataSourceUnavailableException::clickHouse();
+            throw str_contains($response->body(), 'TIMEOUT_EXCEEDED')
+                ? DataSourceUnavailableException::clickHouseTimeout()
+                : DataSourceUnavailableException::clickHouse();
         }
 
         return $this->parseJsonEachRow($response->body());

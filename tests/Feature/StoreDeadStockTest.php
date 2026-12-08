@@ -7,6 +7,8 @@ namespace Tests\Feature;
 use App\Exceptions\DataSourceUnavailableException;
 use App\Models\UploadedDataset;
 use App\Models\User;
+use App\Models\UserCategory;
+use App\Services\Authorization\CategoryScope;
 use App\Services\Data\ClickHouseService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
@@ -209,6 +211,76 @@ final class StoreDeadStockTest extends TestCase
         $this->actingAs($this->user())->postJson(route('chat.store-dead-stock'), $this->body())
             ->assertStatus(503)
             ->assertJsonPath('message', 'Источник данных временно недоступен. Повторите попытку позже.');
+    }
+
+    /**
+     * Витрина с товарами двух категорий: запрос без условия по категории получил бы обе. Проверка запроса — та же,
+     * что у настоящего соединения: у каждого обращения к таблице, включая подзапрос правила условного остатка.
+     */
+    private function martOfTwoCategories(): void
+    {
+        $mart = $this->createMock(ClickHouseService::class);
+        $mart->method('readQuery')->willReturnCallback(function (string $sql): array {
+            CategoryScope::assertScoped($sql);
+            $this->queries[] = $sql;
+
+            if (str_contains($sql, 'virtual_pairs')) {
+                return [];
+            }
+
+            return array_values(array_filter(
+                [
+                    ['sku' => 'A', 'product_name' => 'Кукла', 'category' => 'Игрушки', 'available' => '2', 'stock_value' => '200'],
+                    ['sku' => 'B', 'product_name' => 'Атлас', 'category' => 'Книга', 'available' => '3', 'stock_value' => '900'],
+                ],
+                static fn (array $row): bool => ! str_contains($sql, CategoryScope::marker()) || str_contains($sql, "'{$row['category']}'"),
+            ));
+        });
+        $this->app->instance(ClickHouseService::class, $mart);
+    }
+
+    public function test_a_category_manager_sees_only_the_pinned_categories(): void
+    {
+        $this->martOfTwoCategories();
+        $manager = $this->user('category-manager');
+        UserCategory::factory()->create(['user_id' => $manager->id, 'category' => 'Игрушки']);
+
+        $response = $this->actingAs($manager)->postJson(route('chat.store-dead-stock'), $this->body())->assertOk();
+
+        $response->assertJsonCount(1, 'items')
+            ->assertJsonPath('items.0.product', 'Кукла')
+            ->assertJsonPath('totals.positions', 1)
+            ->assertJsonPath('totals.value', 200);
+
+        // Перечень и запрос об исключённом условном остатке: в каждом три обращения к таблицам и три условия.
+        $this->assertCount(2, $this->queries);
+
+        foreach ($this->queries as $sql) {
+            $this->assertSame(3, substr_count($sql, "category IN ('Игрушки')"));
+            $this->assertSame(3, substr_count($sql, CategoryScope::marker()));
+        }
+    }
+
+    public function test_a_category_manager_without_categories_is_refused_and_nothing_is_read(): void
+    {
+        $this->martOfTwoCategories();
+
+        $response = $this->actingAs($this->user('category-manager'))->postJson(route('chat.store-dead-stock'), $this->body())
+            ->assertForbidden();
+
+        $this->assertStringContainsString('За вами не закреплено ни одной категории', (string) $response->json('message'));
+        $this->assertSame([], $this->queries);
+    }
+
+    public function test_an_administrator_is_not_limited_by_categories(): void
+    {
+        $this->martOfTwoCategories();
+
+        $this->actingAs($this->user())->postJson(route('chat.store-dead-stock'), $this->body())->assertOk()->assertJsonCount(2, 'items');
+
+        foreach ($this->queries as $sql) {
+            $this->assertStringNotContainsString(CategoryScope::marker(), $sql);
+        }
     }
 
     public function test_an_uploaded_file_is_not_answered_from_the_mart(): void

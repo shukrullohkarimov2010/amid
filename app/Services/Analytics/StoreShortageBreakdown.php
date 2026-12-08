@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Analytics;
 
+use App\Services\Authorization\CategoryScope;
 use App\Services\Data\ClickHouseService;
 use App\Services\Tools\InventoryAnalyticsTool;
 
@@ -55,9 +56,9 @@ final class StoreShortageBreakdown
             'SELECT st.sku AS sku, st.stock_product_name AS product_name, st.stock_category AS category, '
                 .'st.stock_available AS available, sl.sold_quantity AS sold_quantity, sl.sold_revenue AS revenue '
                 .'FROM (SELECT sku, any(product_name) AS stock_product_name, any(category) AS stock_category, '
-                .'sum(quantity) - sum(reserved) AS stock_available FROM %1$s WHERE warehouse = %3$s GROUP BY sku) AS st '
+                .'sum(quantity) - sum(reserved) AS stock_available FROM %1$s WHERE warehouse = %3$s%9$s GROUP BY sku) AS st '
                 .'LEFT JOIN (SELECT sku, sum(quantity) AS sold_quantity, sum(revenue) AS sold_revenue FROM %2$s '
-                .'WHERE warehouse = %3$s AND date >= %4$s AND date <= %5$s GROUP BY sku) AS sl USING (sku) '
+                .'WHERE warehouse = %3$s AND date >= %4$s AND date <= %5$s%9$s GROUP BY sku) AS sl USING (sku) '
                 .'WHERE ifNull(sl.sold_quantity, 0) > 0 AND (st.stock_available <= 0 '
                 .'OR st.stock_available / (sl.sold_quantity / %6$d) < %7$s) LIMIT %8$d',
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_STOCK),
@@ -68,6 +69,9 @@ final class StoreShortageBreakdown
             $days,
             SqlEscaper::number($threshold),
             self::FETCH_LIMIT,
+            // Под ограничением по категориям (CategoryScope::run в контроллере) условие стоит у обеих таблиц:
+            // и остаток, и продажи читаются только по разрешённым категориям.
+            CategoryScope::andCondition('category'),
         ));
 
         $items = array_map(static function (array $row) use ($days): array {

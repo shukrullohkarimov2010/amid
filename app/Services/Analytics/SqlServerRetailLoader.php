@@ -89,8 +89,21 @@ final class SqlServerRetailLoader
     public function __construct(
         private readonly StreamsExchangeRows $source,
         private readonly ClickHouseService $clickHouse,
+        private readonly ?MartSync $sync = null,
     ) {
         $this->log = static function (string $message): void {};
+    }
+
+    /**
+     * Пульс выгрузки: процесс жив.
+     *
+     * Выгрузка боевой базы идёт десятки минут, а процесс без пульса дольше MartSync::STALE_SECONDS считается погибшим:
+     * чат объявил бы загрузку остановившейся, а следующая сняла бы замок и пошла писать в те же таблицы. Пульс ставится
+     * на каждой пачке строк и между шагами сборки. Вне выгрузки, начатой MartSync::begin(), вызов ничего не делает.
+     */
+    private function pulse(): void
+    {
+        ($this->sync ?? app(MartSync::class))->heartbeat();
     }
 
     /**
@@ -622,9 +635,11 @@ final class SqlServerRetailLoader
         for ($attempt = 1; ; $attempt++) {
             try {
                 $count = 0;
+                $this->pulse();
 
                 foreach ($this->source->stream($settings, $sql, 50000) as $batch) {
                     $count += $this->clickHouse->insertTsv($table, $columns, array_map($this->clean(...), $batch));
+                    $this->pulse();
                 }
 
                 return $count;
@@ -710,6 +725,8 @@ final class SqlServerRetailLoader
             SELECT code, name, '', '', area, NULL, 0, now(), ref FROM {$db}.src_stores
         ");
 
+        $this->pulse();
+
         $this->clickHouse->command("
             INSERT INTO {$db}.nomenclature_new (sku, name, category, unit, price, article, is_active, updated_at, ref_key, is_folder)
             SELECT n.sku, n.name, ifNull(c.name, ''), if(n.is_weighed = 1, 'кг', 'шт'), ifNull(p.price, 0),
@@ -718,6 +735,8 @@ final class SqlServerRetailLoader
             LEFT JOIN {$db}.src_categories AS c ON c.ref = n.{$categoryRef}
             LEFT JOIN ({$this->lastPriceSubquery()}) AS p ON p.nom_ref = n.ref
         ");
+
+        $this->pulse();
 
         // Возврат идёт со знаком «минус»: строки чека возврата хранят положительные количество и сумму.
         // Себестоимость берётся последней записью на дату продажи или раньше (ASOF JOIN);
@@ -744,6 +763,8 @@ final class SqlServerRetailLoader
             LEFT JOIN {$db}.src_stores AS st ON st.ref = s.store_ref
             LEFT JOIN {$db}.src_categories AS cat ON cat.ref = n.{$categoryRef}
         ");
+
+        $this->pulse();
 
         $built = $this->clickHouse->query(
             'SELECT count() AS rows, sum(revenue) AS revenue, uniqExact(document_id) AS documents, '
@@ -842,6 +863,8 @@ final class SqlServerRetailLoader
             GROUP BY n.sku, n.name, ifNull(c.name, ''), ifNull(nullIf(st.name, ''), w.name)
         ");
 
+        $this->pulse();
+
         $built = $this->clickHouse->query(
             'SELECT count() AS rows, sum(quantity) AS total_quantity, sum(reserved) AS total_reserved, uniqExact(sku) AS skus, '
             ."uniqExact(warehouse) AS warehouses, countIf(sku = '') AS without_sku, countIf(warehouse = '') AS without_warehouse, "
@@ -938,6 +961,7 @@ final class SqlServerRetailLoader
         foreach ($tables as $table) {
             $this->clickHouse->command("EXCHANGE TABLES {$db}.{$table}_new AND {$db}.{$table}");
             $this->clickHouse->command("DROP TABLE IF EXISTS {$db}.{$table}_new");
+            $this->pulse();
         }
 
         $this->say('  витрина подменена');
@@ -1007,6 +1031,7 @@ final class SqlServerRetailLoader
 
     private function say(string $message): void
     {
+        $this->pulse();
         ($this->log)($message);
     }
 }

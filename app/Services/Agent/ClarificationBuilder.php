@@ -240,6 +240,92 @@ final class ClarificationBuilder
     }
 
     /**
+     * Назван номер магазина, которого нет: тот же вопрос с похожими магазинами и по всей сети.
+     *
+     * @param  array{phrase: string, number: string, similar: list<string>}  $unknown
+     * @return array{question: string, options: list<string>}|null null — ни один вариант не разбирается
+     */
+    public function forUnknownStoreNumber(array $unknown, string $query): ?array
+    {
+        $phrase = preg_quote($unknown['phrase'], '/');
+        $candidates = [];
+
+        foreach ($unknown['similar'] as $store) {
+            $label = preg_replace(['/\s*\(.*$/u', '/^(?:магазин|склад)\s+/iu', '/-\s+/u'], ['', '', '-'], $store);
+            $candidates[] = (string) preg_replace('/'.$phrase.'/iu', (string) $label, $query, 1);
+        }
+
+        $candidates[] = (string) preg_replace('/(?:(?<![\p{L}])(?:в|во|по|у|на)\s+)?'.$phrase.'/iu', 'по всей сети', $query, 1);
+
+        $options = $this->workable($candidates, $query);
+
+        return $options === [] ? null : ['question' => 'Какой магазин вы имеете в виду?', 'options' => $options];
+    }
+
+    /**
+     * Названа категория, которой нет: тот же вопрос с похожими категориями.
+     *
+     * @return array{question: string, options: list<string>}|null null — похожих категорий нет
+     */
+    public function forUnknownCategory(string $name, string $query): ?array
+    {
+        try {
+            $similar = self::similarCategories($name, $this->assortment->categories());
+        } catch (\Throwable) {
+            return null;
+        }
+
+        $options = $this->workable(array_map(
+            static fn (string $category): string => (string) preg_replace('/[«"]?'.preg_quote($name, '/').'[»"]?/iu', "«{$category}»", $query, 1),
+            $similar,
+        ), $query);
+
+        return $options === [] ? null : ['question' => 'Какую категорию показать?', 'options' => $options];
+    }
+
+    /**
+     * Категории, в названии которых есть основа слова из названного: «напитки» → «Чайный напиток».
+     *
+     * Сначала те, где слово стоит как названо («Минеральная вода» раньше «Водяных фильтров»), затем те, что
+     * начинаются с основы, затем более короткие названия.
+     *
+     * @param  list<string>  $categories
+     * @return list<string> не больше восьми
+     */
+    public static function similarCategories(string $name, array $categories): array
+    {
+        $stems = [];
+
+        foreach (preg_split('/[^\p{L}\d]+/u', mb_strtolower($name), -1, PREG_SPLIT_NO_EMPTY) ?: [] as $word) {
+            $length = mb_strlen($word);
+
+            if ($length >= 3) {
+                $stems[] = $length >= 6 ? mb_substr($word, 0, $length - 2) : ($length >= 4 ? mb_substr($word, 0, $length - 1) : $word);
+            }
+        }
+
+        $ranked = [];
+        $written = preg_split('/[^\p{L}\d]+/u', mb_strtolower($name), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+
+        foreach ($categories as $category) {
+            $lower = mb_strtolower($category);
+
+            foreach ($stems as $stem) {
+                if (preg_match('/(?<![\p{L}])'.preg_quote($stem, '/').'/u', $lower) === 1) {
+                    $asWritten = array_intersect($written, preg_split('/[^\p{L}\d]+/u', $lower, -1, PREG_SPLIT_NO_EMPTY) ?: []) !== [];
+                    $ranked[$category] = [$asWritten ? 0 : 1, str_starts_with($lower, $stem) ? 0 : 1, mb_strlen($category), $category];
+
+                    break;
+                }
+            }
+        }
+
+        uasort($ranked, static fn (array $a, array $b): int => $a <=> $b);
+
+        return array_slice(array_map(strval(...), array_keys($ranked)), 0, 8);
+    }
+
+    /**
      * Слово предмета так, как его написал человек: основа поиска («молок») словом не является.
      */
     private function wordAsWritten(string $term, string $query): string

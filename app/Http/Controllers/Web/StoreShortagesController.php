@@ -8,6 +8,7 @@ use App\Exceptions\DataSourceUnavailableException;
 use App\Http\Controllers\Controller;
 use App\Services\Analytics\DataFreshnessProbe;
 use App\Services\Analytics\StoreShortageBreakdown;
+use App\Services\Authorization\CategoryScope;
 use App\Services\Tools\InventoryAnalyticsTool;
 use App\Services\Uploads\ActiveSourceResolver;
 use Illuminate\Http\JsonResponse;
@@ -22,6 +23,12 @@ use Illuminate\Http\Request;
  */
 final class StoreShortagesController extends Controller
 {
+    /**
+     * Ответ пользователю без закреплённых категорий; та же формулировка, что у отказа чата (AgentService).
+     */
+    private const NO_CATEGORIES_MESSAGE = 'За вами не закреплено ни одной категории, поэтому данные магазина вам не доступны. '
+        .'Это не значит, что продаж нет. Попросите администратора закрепить за вами категории.';
+
     public function __invoke(
         Request $request,
         StoreShortageBreakdown $breakdown,
@@ -49,6 +56,14 @@ final class StoreShortagesController extends Controller
             return response()->json(['message' => 'Нет доступа к остаткам и складам.'], 403);
         }
 
+        // Менеджер категорий видит остатки и продажи магазина только по закреплённым за ним категориям. Без
+        // закреплённых категорий окно не открывается: пустой перечень читался бы как «в магазине всего хватает».
+        $categories = $inventory->allowedCategories($user);
+
+        if ($categories === []) {
+            return response()->json(['message' => self::NO_CATEGORIES_MESSAGE], 403);
+        }
+
         // Загруженный файл — другой источник: остатков по магазинам в нём нет, и подставлять витрину нельзя.
         if ($user !== null && $activeSource->hasActiveDataset($user)) {
             return response()->json([
@@ -57,7 +72,10 @@ final class StoreShortagesController extends Controller
         }
 
         try {
-            $result = $breakdown->for($validated['store'], $validated['start'], $validated['end']);
+            $result = CategoryScope::run(
+                $categories,
+                fn (): array => $breakdown->for($validated['store'], $validated['start'], $validated['end']),
+            );
         } catch (DataSourceUnavailableException) {
             return response()->json([
                 'message' => 'Источник данных временно недоступен. Повторите попытку позже.',

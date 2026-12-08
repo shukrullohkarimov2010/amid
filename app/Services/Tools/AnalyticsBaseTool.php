@@ -70,7 +70,7 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
      */
     protected function guarded(callable $callback): array
     {
-        $this->filterNotes = ['resolutions' => [], 'not_found' => []];
+        $this->filterNotes = ['resolutions' => [], 'not_found' => [], 'without_rows' => []];
 
         try {
             return $this->withFilterNotes($callback());
@@ -93,6 +93,14 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
                 'tool' => $this->definition()->name,
                 'error' => $e->getMessage(),
             ]);
+
+            // Тяжёлый запрос и лежащий сервер — разные отказы: первый лечится сужением периода или отбора.
+            if ($e->timedOut) {
+                return $this->error(
+                    'Запрос выполнялся дольше отведённого времени, поэтому проверить не удалось. Это не значит, что данных нет.',
+                    'data_source_timeout',
+                );
+            }
 
             return $this->error(
                 'Витрина данных временно недоступна. Ответить по этому вопросу нельзя — повторите попытку позже.',
@@ -122,9 +130,9 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
     /**
      * Как поняты названия отбора и какие из них не найдены — в рамках одного вызова guarded().
      *
-     * @var array{resolutions: list<array{column: string, requested: string, resolved: string}>, not_found: list<array<string, mixed>>}
+     * @var array{resolutions: list<array{column: string, requested: string, resolved: string}>, not_found: list<array<string, mixed>>, without_rows: list<array<string, mixed>>}
      */
-    private array $filterNotes = ['resolutions' => [], 'not_found' => []];
+    private array $filterNotes = ['resolutions' => [], 'not_found' => [], 'without_rows' => []];
 
     /**
      * Дописать к ответу инструмента пометки о названиях отбора: как поняты и что не найдено.
@@ -145,8 +153,8 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
      */
     private function recordFilterCheck(string $table, array $check, ?callable $extra): void
     {
-        foreach (['resolutions', 'not_found'] as $key) {
-            foreach ($check[$key] as $item) {
+        foreach (['resolutions', 'not_found', 'without_rows'] as $key) {
+            foreach ($check[$key] ?? [] as $item) {
                 if (! in_array($item, $this->filterNotes[$key], true)) {
                     $this->filterNotes[$key][] = $item;
                 }
@@ -240,12 +248,15 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
                 'shift_days' => (int) ($period['shift_days'] ?? 0),
             ];
 
-            $meta['period_warning'] = $this->periodWarning(
-                $period,
-                $freshness['sales_last_date'],
-                $freshness['sales_first_date'] ?? null,
-                $dataset,
-            );
+            // Проверка границ не прошла — это не то же самое, что пустая витрина: «нет данных о продажах» здесь ложь.
+            $meta['period_warning'] = $dataset === 'sales' && ($freshness['available'] ?? true) === false
+                ? 'Проверить, по какую дату загружены данные, не удалось: витрина не ответила на проверку. Это не означает, что продаж не было.'
+                : $this->periodWarning(
+                    $period,
+                    $freshness['sales_last_date'],
+                    $freshness['sales_first_date'] ?? null,
+                    $dataset,
+                );
         }
 
         // Устаревший срез заказов доносится приложением, а не просьбой к модели: оговорка
@@ -479,7 +490,15 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
 
         $firstStart = substr($buckets[0], 0, 10);
 
-        if (substr($period['start'], 0, 10) > $firstStart) {
+        // Начало шага могло быть не покрыто по двум причинам: окно началось позже либо выгрузка начинается позже.
+        // Без второй «за 12 месяцев» по неделям брал первую неделю из одного дня за полную и объявлял «рост 581%».
+        $firstAvailable = $this->freshness->probe()['sales_first_date'] ?? null;
+        $started = max(
+            substr($period['start'], 0, 10),
+            $firstAvailable === null ? '' : substr($firstAvailable, 0, 10),
+        );
+
+        if ($started > $firstStart) {
             $partial[] = 0;
         }
 

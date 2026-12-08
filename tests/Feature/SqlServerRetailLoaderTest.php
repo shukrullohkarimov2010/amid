@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 use App\Contracts\StreamsExchangeRows;
 use App\Models\OneCSetting;
+use App\Services\Analytics\MartSync;
 use App\Services\Analytics\SqlServerRetailLoader;
 use App\Services\Data\ClickHouseService;
 use App\Services\Data\OneCMysqlProbe;
 use App\Services\Data\ReadOnlyQueryGuard;
+use Illuminate\Support\Carbon;
 
 /**
  * Выгрузка розничной базы на MS SQL Server в витрину.
@@ -134,10 +136,14 @@ function retailClickHouse(?int $builtRows = null, ?float $builtRevenue = null, i
             $this->commands[] = 'ensureTables';
         }
 
+        /** Что сделать при каждой команде (проверка пульса долгих шагов). */
+        public ?Closure $onCommand = null;
+
         public function command(string $sql): array
         {
             $sql = trim((string) preg_replace('/\s+/', ' ', $sql));
             $this->commands[] = $sql;
+            $this->onCommand?->__invoke($sql);
 
             // Очистка куска перед повтором: в подставной витрине стирается вся таблица, а не часть.
             if (preg_match('/^(?:TRUNCATE TABLE|ALTER TABLE) \S+\.(src_\w+)/', $sql, $m) === 1) {
@@ -578,6 +584,59 @@ it('gives up with the source error when the connection keeps dropping, and leave
 
     $swaps = array_filter($clickHouse->commands, fn (string $c): bool => str_starts_with($c, 'EXCHANGE TABLES'));
     expect($swaps)->toBeEmpty();
+});
+
+it('keeps beating while it works, so a long load is not declared dead', function (): void {
+    $sync = app(MartSync::class);
+    $alive = [];
+
+    // Каждая пачка источника и каждый долгий шаг витрины «идут» восемь минут: меньше срока, после которого загрузка
+    // считается остановившейся (десять), но два таких подряд без пульса — уже больше.
+    $eightMinutesPass = function () use ($sync, &$alive): void {
+        $alive[] = $sync->isRunning();
+        Carbon::setTestNow(now()->addMinutes(8));
+    };
+
+    $source = new class(retailSource(), $eightMinutesPass) implements StreamsExchangeRows
+    {
+        public function __construct(private readonly object $inner, private readonly Closure $tick) {}
+
+        public function select(OneCSetting $settings, string $sql): array
+        {
+            return $this->inner->select($settings, $sql);
+        }
+
+        public function stream(OneCSetting $settings, string $sql, int $batch = 50000): Generator
+        {
+            foreach ($this->inner->stream($settings, $sql, $batch) as $rows) {
+                ($this->tick)();
+
+                yield $rows;
+            }
+        }
+    };
+
+    $clickHouse = retailClickHouse();
+    $clickHouse->onCommand = function (string $sql) use ($eightMinutesPass): void {
+        if (str_starts_with($sql, 'INSERT INTO') || str_starts_with($sql, 'EXCHANGE TABLES')) {
+            $eightMinutesPass();
+        }
+    };
+
+    Carbon::setTestNow('2026-12-03 01:00:00');
+
+    try {
+        expect($sync->begin('test'))->toBeTrue();
+
+        retailLoader($source, $clickHouse)->load(retailSettings(), 14, new DateTimeImmutable('2026-12-03'));
+
+        expect(count($alive))->toBeGreaterThan(10)
+            ->and($alive)->not->toContain(false)
+            ->and($sync->isRunning())->toBeTrue()
+            ->and($sync->isStalled())->toBeFalse();
+    } finally {
+        Carbon::setTestNow();
+    }
 });
 
 it('rejects a window outside of 1 to 400 days and an unknown part to load', function (int $days, array $entities): void {

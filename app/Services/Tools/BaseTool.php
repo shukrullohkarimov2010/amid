@@ -59,12 +59,13 @@ abstract class BaseTool implements ToolInterface
             return false;
         }
 
-        // Право «Номенклатура» или «Остатки и склады», ограниченное для роли категориями: инструменты этих прав
-        // ограничение пока не применяют, поэтому закрыты целиком, а не показывают чужие категории.
+        // Право «Номенклатура» или «Остатки и склады» у пользователя, чьи данные ограничены категориями (закреплёнными
+        // за ним или выбранными для роли): инструмент, не доказавший, что применяет это ограничение, закрыт целиком,
+        // а не показывает чужие категории.
         if (
             in_array($this->permission, ['module.nomenclature', 'module.warehouse'], true)
             && ! $this->enforcesCategoryScope()
-            && RoleCategoryAccess::limits($user, $this->permission)
+            && (RoleCategoryAccess::limits($user, $this->permission) || CategoryScope::restricts($user))
         ) {
             return false;
         }
@@ -75,12 +76,79 @@ abstract class BaseTool implements ToolInterface
     /**
      * Учитывает ли инструмент ограничение пользователя по закреплённым категориям.
      *
-     * По умолчанию нет. Переопределяется на true только у инструмента, чьи запросы целиком проходят через
-     * QueryCompiler (условие по категории ставится там) и у которого это подтверждено тестом.
+     * По умолчанию нет. Переопределяется на true только у инструмента, чьи запросы к витрине целиком идут под
+     * CategoryScope::run (условие по категории ставится в каждом обращении к таблице, а то, что его обошло бы,
+     * останавливает проверка в ClickHouseService) и у которого это подтверждено тестом.
      */
     public function enforcesCategoryScope(): bool
     {
         return false;
+    }
+
+    /**
+     * Категории, которыми ограничено чтение данных этим инструментом; null — ограничения нет.
+     *
+     * Закреплённые за пользователем категории и выбор для права «Аналитика продаж» (CategoryScope::forUser) дополнены
+     * выбором для права самого инструмента — «Номенклатура» или «Остатки и склады»: пользователь видит категорию,
+     * только если её разрешают все ограничения. Пустой список — ничего не разрешено, и это не то же самое, что null.
+     *
+     * @return list<string>|null
+     */
+    public function allowedCategories(?User $user): ?array
+    {
+        $scope = CategoryScope::forUser($user);
+
+        if (! in_array($this->permission, ['module.nomenclature', 'module.warehouse'], true)) {
+            return $scope;
+        }
+
+        $byPermission = RoleCategoryAccess::forUser($user, $this->permission);
+
+        if ($byPermission === null) {
+            return $scope;
+        }
+
+        return $scope === null ? $byPermission : array_values(array_intersect($scope, $byPermission));
+    }
+
+    /**
+     * Отказ пользователю без закреплённых категорий: данные есть, но ему не открыты.
+     *
+     * Тот же код и тот же текст, что у PivotQueryTool: AgentService по коду no_categories отвечает пользователю
+     * отдельным текстом, а не «повторите позже». Нулевой результат здесь был бы ложью — «продаж нет».
+     *
+     * @return array<string, mixed>
+     */
+    protected function noCategoriesRefusal(): array
+    {
+        return $this->error(
+            'За пользователем не закреплено ни одной категории, поэтому данные ему не доступны. Это не отсутствие продаж: '
+            .'нужно, чтобы администратор закрепил за ним категории.',
+            'no_categories',
+        );
+    }
+
+    /**
+     * Приписать к успешному ответу границы данных: ответ обязан сказать, что видит только закреплённые категории.
+     *
+     * @param  array<string, mixed>  $result
+     * @param  list<string>  $scope
+     * @return array<string, mixed>
+     */
+    protected function withCategoryScopeNotice(array $result, array $scope): array
+    {
+        if (($result['success'] ?? false) !== true || ! is_array($result['data'] ?? null)) {
+            return $result;
+        }
+
+        $guidance = 'Данные ограничены категориями, закреплёнными за пользователем: «'.implode('», «', $scope).'». '
+            .'Скажи об этом в ответе. Если подходящих позиций в этих категориях нет, так и скажи; не называй это нулевым остатком '
+            .'вообще — по остальным категориям данные пользователю не доступны.';
+
+        $result['data']['category_scope'] = $scope;
+        $result['data']['answer_guidance'] = trim(((string) ($result['data']['answer_guidance'] ?? '')).' '.$guidance);
+
+        return $result;
     }
 
     /**

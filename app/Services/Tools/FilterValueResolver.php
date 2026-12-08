@@ -80,7 +80,7 @@ final class FilterValueResolver
      */
     public function check(string $table, array $arguments): array
     {
-        $result = ['arguments' => $arguments, 'resolutions' => [], 'not_found' => [], 'blocked' => false, 'expanded' => []];
+        $result = ['arguments' => $arguments, 'resolutions' => [], 'not_found' => [], 'blocked' => false, 'expanded' => [], 'without_rows' => []];
 
         if (! $this->schema->hasTable($table) || ! is_array($arguments['filters'] ?? null)) {
             return $result;
@@ -117,6 +117,7 @@ final class FilterValueResolver
 
             array_push($result['resolutions'], ...$outcome['resolutions']);
             array_push($result['not_found'], ...$outcome['not_found']);
+            array_push($result['without_rows'], ...$outcome['without_rows']);
 
             if ($outcome['expanded']) {
                 $result['expanded'][] = $filter['column'];
@@ -180,6 +181,7 @@ final class FilterValueResolver
         $result['resolutions'] = $check['resolutions'];
         $result['not_found'] = $check['not_found'];
         $result['blocked'] = $check['blocked'];
+        $result['without_rows'] = $check['without_rows'];
 
         foreach ($names as $position => $argument) {
             $value = $check['arguments']['filters'][$position]['value'] ?? null;
@@ -263,11 +265,19 @@ final class FilterValueResolver
      */
     public function withNotes(array $response, array $check): array
     {
-        if (! is_array($response['data'] ?? null) || ($check['resolutions'] === [] && $check['not_found'] === [])) {
+        $withoutRows = $check['without_rows'] ?? [];
+
+        if (! is_array($response['data'] ?? null) || ($check['resolutions'] === [] && $check['not_found'] === [] && $withoutRows === [])) {
             return $response;
         }
 
         $guidance = [];
+
+        if ($withoutRows !== []) {
+            $response['data']['in_directory_without_rows'] = $withoutRows;
+            $guidance[] = $this->withoutRowsGuidance($withoutRows);
+            $response['data']['conclusion'] = trim($this->withoutRowsFacts($withoutRows).'. '.((string) ($response['data']['conclusion'] ?? '')));
+        }
 
         if ($check['resolutions'] !== []) {
             $response['data']['filter_resolutions'] = $check['resolutions'];
@@ -296,6 +306,50 @@ final class FilterValueResolver
         $response['data']['answer_guidance'] = trim(((string) ($response['data']['answer_guidance'] ?? '')).' '.implode(' ', $guidance));
 
         return $response;
+    }
+
+    /**
+     * Указание для магазина, который есть в справочнике, а строк в таблице у него нет.
+     *
+     * @param  list<array{column: string, requested: string, resolved: string, last_row_date?: string|null, table_starts?: string|null}>  $withoutRows
+     */
+    private function withoutRowsGuidance(array $withoutRows): string
+    {
+        return $this->withoutRowsFacts($withoutRows).'. Расчёт выполнен с этим отбором. Если строк за период нет, не пиши, что такого магазина нет в базе '
+            .'или что он не найден, и не называй это нулём по ошибке названия: скажи, что магазин есть, но за проверенный период '
+            .'(назови его) данных по нему нет, и назови дату последней строки, если она дана.'
+            .(CategoryScope::active() !== null ? ' Данные ограничены закреплёнными категориями: говори «в доступных вам данных».' : '');
+    }
+
+    /**
+     * @param  list<array{column: string, requested: string, resolved: string, last_row_date?: string|null, table_starts?: string|null}>  $withoutRows
+     */
+    private function withoutRowsFacts(array $withoutRows): string
+    {
+        $facts = [];
+
+        foreach ($withoutRows as $item) {
+            $fact = sprintf('магазин «%s» есть в справочнике магазинов', $item['resolved']);
+            $last = $item['last_row_date'] ?? null;
+            $starts = $item['table_starts'] ?? null;
+
+            if (is_string($last)) {
+                $fact .= sprintf(', последняя строка по нему в этих данных — %s', self::russianDate($last));
+            } elseif (is_string($starts)) {
+                $fact .= sprintf(', но строк по нему в этих данных нет ни одной (данные загружены с %s)', self::russianDate($starts));
+            }
+
+            $facts[] = $fact;
+        }
+
+        return 'Проверено: '.implode('; ', $facts);
+    }
+
+    private static function russianDate(string $isoDate): string
+    {
+        $parts = explode('-', $isoDate);
+
+        return count($parts) === 3 ? $parts[2].'.'.$parts[1].'.'.$parts[0] : $isoDate;
     }
 
     /**
@@ -354,6 +408,7 @@ final class FilterValueResolver
         $notFound = [];
         $expanded = false;
         $refreshed = false;
+        $withoutRows = [];
 
         foreach ($requested as $value) {
             $matches = $index[self::normalize($value)] ?? null;
@@ -407,10 +462,108 @@ final class FilterValueResolver
                 continue;
             }
 
+            // «Магазин Амид- 9» есть в справочнике магазинов, но последние чеки у него в январе, а витрина продаж начинается
+            // с сентября: в продажах его нет. «Такого магазина нет в данных» здесь ложь — магазин есть, нет строк за период.
+            // Значение остаётся в отборе, запрос выполняется и честно возвращает пустоту, а ответ говорит, что проверено.
+            $store = $column === 'warehouse' ? $this->storeInDirectory($value) : null;
+
+            if ($store !== null) {
+                $values[] = $store;
+                $withoutRows[] = ['column' => $column, 'requested' => $value, 'resolved' => $store] + $this->lastRowOf($table, $store);
+
+                continue;
+            }
+
             $notFound[] = $this->describeMissing($column, $value, $known);
         }
 
-        return ['values' => array_values(array_unique($values)), 'resolutions' => $resolutions, 'not_found' => $notFound, 'expanded' => $expanded];
+        return [
+            'values' => array_values(array_unique($values)),
+            'resolutions' => $resolutions,
+            'not_found' => $notFound,
+            'expanded' => $expanded,
+            'without_rows' => $withoutRows,
+        ];
+    }
+
+    /**
+     * Название магазина из справочника магазинов в его написании; null — в справочнике такого нет или он не ответил.
+     */
+    private function storeInDirectory(string $requested): ?string
+    {
+        $normalized = self::normalize($requested);
+
+        foreach ($this->storeDirectory() as $name) {
+            if (self::normalize($name) === $normalized) {
+                return $name;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Названия справочника магазинов (analytics.stores): там и магазины, у которых в витрине нет ни одной строки.
+     *
+     * @return list<string>
+     */
+    private function storeDirectory(): array
+    {
+        try {
+            /** @var list<string> $names */
+            $names = Cache::remember('analytics:store-directory', self::CACHE_TTL_SECONDS, function (): array {
+                $rows = $this->clickHouse->readQuery(sprintf(
+                    'SELECT DISTINCT name FROM %s.stores WHERE name != %s ORDER BY name LIMIT %d',
+                    (string) config('services.clickhouse.database', 'analytics'),
+                    SqlEscaper::literal(''),
+                    self::MAX_KNOWN_VALUES,
+                ));
+
+                return array_values(array_filter(array_map(static fn (array $row): string => (string) ($row['name'] ?? ''), $rows), static fn (string $name): bool => $name !== ''));
+            });
+        } catch (DataSourceUnavailableException) {
+            return [];
+        }
+
+        if ($names === []) {
+            Cache::forget('analytics:store-directory');
+        }
+
+        return $names;
+    }
+
+    /**
+     * Когда у магазина последняя строка в таблице и с какой даты таблица вообще заполнена — за всё время, не за период вопроса.
+     *
+     * @return array{last_row_date?: string|null, table_starts?: string|null}
+     */
+    private function lastRowOf(string $table, string $store): array
+    {
+        $dateColumn = $this->schema->dateColumn($table);
+
+        if ($dateColumn === null) {
+            return [];
+        }
+
+        try {
+            $rows = $this->clickHouse->readQuery(sprintf(
+                'SELECT countIf(warehouse = %1$s) AS store_rows, maxIf(%2$s, warehouse = %1$s) AS store_last_date, min(%2$s) AS table_first_date FROM %3$s WHERE 1 = 1%4$s',
+                SqlEscaper::literal($store),
+                $dateColumn,
+                $this->schema->qualifiedName($table),
+                $this->schema->hasColumn($table, 'category') ? CategoryScope::andCondition('category') : '',
+            ));
+        } catch (DataSourceUnavailableException) {
+            return [];
+        }
+
+        $row = $rows[0] ?? [];
+        $date = static fn (mixed $value): ?string => is_string($value) && $value !== '' && ! str_starts_with($value, '1970') ? substr($value, 0, 10) : null;
+
+        return [
+            'last_row_date' => (int) ($row['store_rows'] ?? 0) > 0 ? $date($row['store_last_date'] ?? null) : null,
+            'table_starts' => $date($row['table_first_date'] ?? null),
+        ];
     }
 
     /**

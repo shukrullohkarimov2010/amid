@@ -33,6 +33,8 @@ class OutageIsNotMisunderstandingTest extends TestCase
         $tool = new InventoryTool;
         $user = User::factory()->create();
         $user->givePermissionTo(Permission::findOrCreate('module.warehouse'));
+        // Без этого права пользователь ограничен закреплёнными категориями, а здесь их нет: пришёл бы отказ по доступу.
+        $user->givePermissionTo(Permission::findOrCreate('view_all_categories'));
 
         $result = $tool->execute(['action' => 'all_products', 'sort_by' => 'price_desc', 'limit' => 1], $user);
 

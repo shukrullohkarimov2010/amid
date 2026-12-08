@@ -7,6 +7,10 @@ namespace App\Services\Tools;
 use App\Contracts\RequiresGroundedText;
 use App\DTO\ToolCallDefinition;
 use App\Models\User;
+use App\Services\Analytics\AnalyticsSchema;
+use App\Services\Analytics\SqlEscaper;
+use App\Services\Authorization\CategoryScope;
+use App\Services\Data\ClickHouseService;
 use App\Services\Data\OneCService;
 use App\Support\Measures;
 use App\Support\WordStart;
@@ -23,6 +27,11 @@ use Illuminate\Support\Facades\Log;
 final class NomenclatureTool extends BaseTool implements RequiresGroundedText
 {
     protected string $permission = 'module.nomenclature';
+
+    /**
+     * Сколько позиций запрашивается у 1С под ограничением по категориям — с запасом на отсев.
+     */
+    private const SOURCE_CEILING = 150;
 
     /**
      * Искомый товар, категория и магазин обязаны происходить из разговора:
@@ -102,7 +111,41 @@ final class NomenclatureTool extends BaseTool implements RequiresGroundedText
         );
     }
 
+    /**
+     * Справочник читается у 1С, а у ответа 1С категории товара нет, поэтому пользователю с ограничением по категориям
+     * отдаются только позиции, артикул которых найден в справочнике витрины среди его категорий (keepItemsOfAllowedCategories).
+     * Подтверждено тестом StockCategoryScopeTest.
+     */
+    public function enforcesCategoryScope(): bool
+    {
+        return true;
+    }
+
     public function execute(array $arguments, ?User $user = null): array
+    {
+        $scope = $this->allowedCategories($user);
+
+        // Ни одной категории: поиск не выполняется. «Товар не найден» здесь было бы ложью — справочник не открыт.
+        if ($scope === []) {
+            return $this->noCategoriesRefusal();
+        }
+
+        if ($scope === null) {
+            return $this->search($arguments, $user, null);
+        }
+
+        return $this->withCategoryScopeNotice(
+            CategoryScope::run($scope, fn (): array => $this->search($arguments, $user, $scope)),
+            $scope,
+        );
+    }
+
+    /**
+     * @param  array<string, mixed>  $arguments
+     * @param  list<string>|null  $scope  категории, которыми ограничен пользователь; null — без ограничения
+     * @return array<string, mixed>
+     */
+    private function search(array $arguments, ?User $user, ?array $scope): array
     {
         $query = $arguments['query'] ?? '';
         $category = $arguments['category'] ?? null;
@@ -135,16 +178,11 @@ final class NomenclatureTool extends BaseTool implements RequiresGroundedText
             minStock: $minStock,
             maxStock: $maxStock,
             warehouse: $warehouse,
-            limit: min($limit * 3, 150),
+            // Под ограничением по категориям запас берётся максимальный: часть выдачи отсеется по категориям.
+            limit: $scope === null ? min($limit * 3, 150) : self::SOURCE_CEILING,
             extra: $extra,
         );
 
-        $items = array_slice(
-            $this->keepWordStartMatches($resultsWrap['items'] ?? [], $query),
-            0,
-            $limit,
-        );
-        $source = $resultsWrap['source'] ?? 'unavailable';
         $unavailable = $resultsWrap['unavailable'] ?? false;
 
         // 1C is unavailable — return an explicit error so the verification layer
@@ -152,6 +190,27 @@ final class NomenclatureTool extends BaseTool implements RequiresGroundedText
         if ($unavailable) {
             return $this->error('Источник данных 1С временно недоступен. Повторите попытку позже.');
         }
+
+        $sourceItems = $resultsWrap['items'] ?? [];
+        $cappedBySource = false;
+
+        if ($scope !== null) {
+            $cappedBySource = count($sourceItems) >= self::SOURCE_CEILING;
+            $sourceItems = $this->keepItemsOfAllowedCategories($sourceItems);
+
+            if ($sourceItems === null) {
+                return $this->error(
+                    'Не удалось проверить категории товаров в витрине, поэтому справочник сейчас недоступен. Повторите попытку позже.',
+                    'data_source_unavailable',
+                );
+            }
+        }
+
+        $items = array_slice(
+            $this->keepWordStartMatches($sourceItems, $query),
+            0,
+            $limit,
+        );
 
         // Empty results from a live 1C source is a VALID "no data" answer,
         // not an untrusted/stale source. Do NOT mark it as stale.
@@ -163,7 +222,7 @@ final class NomenclatureTool extends BaseTool implements RequiresGroundedText
                     'search_query' => $query,
                     'data_source' => 'one-c',
                     'stale' => false,
-                ],
+                ] + $this->cappedNotice($cappedBySource),
                 message: __('No products found matching ":query". Try a different search term.', ['query' => $query]),
             );
         }
@@ -180,7 +239,7 @@ final class NomenclatureTool extends BaseTool implements RequiresGroundedText
                 'totals' => $this->totalsFor($items),
                 'data_source' => 'one-c',
                 'stale' => false,
-            ],
+            ] + $this->cappedNotice($cappedBySource),
             message: __('Found :count product(s) matching ":query"', [
                 'count' => count($items),
                 'query' => $query,
@@ -337,6 +396,80 @@ final class NomenclatureTool extends BaseTool implements RequiresGroundedText
         }
 
         return $numeric;
+    }
+
+    /**
+     * Предупреждение о том, что выдача 1С дошла до потолка и позиции ограниченных категорий могли в неё не попасть.
+     *
+     * @return array<string, mixed>
+     */
+    private function cappedNotice(bool $cappedBySource): array
+    {
+        if (! $cappedBySource) {
+            return [];
+        }
+
+        return [
+            'incomplete_for_category_scope' => true,
+            'answer_guidance' => 'Поиск дошёл до предела выдачи справочника ('.self::SOURCE_CEILING.' позиций): в закреплённых '
+                .'категориях могут быть и другие подходящие товары. Скажи об этом и предложи уточнить запрос.',
+        ];
+    }
+
+    /**
+     * Оставить позиции, чей артикул есть в справочнике витрины среди разрешённых категорий.
+     *
+     * У ответа 1С категории товара нет, поэтому принадлежность проверяется по витрине. Позиция без артикула, как и
+     * не найденная в витрине, не показывается: по ней нельзя доказать, что категория разрешена. Запрос идёт под
+     * CategoryScope::run вызывающего: условие по категории стоит в нём явно, а проверка ClickHouseService убедится,
+     * что оно есть у каждого обращения к таблице.
+     *
+     * @param  array<int, array<string, mixed>>  $items
+     * @return array<int, array<string, mixed>>|null null — витрина не ответила; позиции не отдаются
+     */
+    private function keepItemsOfAllowedCategories(array $items): ?array
+    {
+        $skus = [];
+
+        foreach ($items as $item) {
+            $sku = (string) ($item['sku'] ?? $item['id'] ?? $item['article'] ?? '');
+
+            if ($sku !== '') {
+                $skus[$sku] = true;
+            }
+        }
+
+        if ($skus === []) {
+            return [];
+        }
+
+        $sql = sprintf(
+            'SELECT DISTINCT sku FROM %s WHERE sku IN (%s)%s',
+            app(AnalyticsSchema::class)->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
+            implode(', ', array_map(SqlEscaper::literal(...), array_map('strval', array_keys($skus)))),
+            CategoryScope::andCondition('category'),
+        );
+
+        try {
+            $rows = app(ClickHouseService::class)->readQuery($sql);
+        } catch (\Throwable $e) {
+            Log::warning('NomenclatureTool: категории товаров в витрине проверить не удалось', [
+                'error' => $e->getMessage(),
+            ]);
+
+            return null;
+        }
+
+        $allowed = [];
+
+        foreach ($rows as $row) {
+            $allowed[(string) ($row['sku'] ?? '')] = true;
+        }
+
+        return array_values(array_filter(
+            $items,
+            static fn (array $item): bool => isset($allowed[(string) ($item['sku'] ?? $item['id'] ?? $item['article'] ?? '')]),
+        ));
     }
 
     private function searchFromDataSource(

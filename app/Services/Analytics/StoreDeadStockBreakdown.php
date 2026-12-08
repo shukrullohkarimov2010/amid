@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Analytics;
 
+use App\Services\Authorization\CategoryScope;
 use App\Services\Data\ClickHouseService;
 
 /**
@@ -44,8 +45,8 @@ final class StoreDeadStockBreakdown
                 .'st.stock_available AS available, st.stock_value AS stock_value '
                 .'FROM (SELECT sku, any(product_name) AS stock_product_name, any(category) AS stock_category, '
                 .'sum(quantity) - sum(reserved) AS stock_available, sum(quantity * unit_cost) AS stock_value '
-                .'FROM %1$s WHERE warehouse = %3$s AND %7$s GROUP BY sku) AS st '
-                .'WHERE st.stock_available > 0 AND st.sku NOT IN (SELECT sku FROM %2$s WHERE date >= %4$s AND date <= %5$s '
+                .'FROM %1$s WHERE warehouse = %3$s AND %7$s%8$s GROUP BY sku) AS st '
+                .'WHERE st.stock_available > 0 AND st.sku NOT IN (SELECT sku FROM %2$s WHERE date >= %4$s AND date <= %5$s%8$s '
                 .'GROUP BY sku HAVING sum(quantity) <> 0) '
                 .'ORDER BY st.stock_value DESC, st.stock_available DESC, st.sku LIMIT %6$d',
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_STOCK),
@@ -54,7 +55,9 @@ final class StoreDeadStockBreakdown
             SqlEscaper::literal(SqlEscaper::date($start)),
             SqlEscaper::literal(SqlEscaper::date($end)),
             self::FETCH_LIMIT,
-            $this->virtualStock->realRowCondition(),
+            $this->withScopedSalesSubselect($this->virtualStock->realRowCondition()),
+            // Под ограничением по категориям (CategoryScope::run в контроллере) условие стоит у обеих таблиц.
+            CategoryScope::andCondition('category'),
         ));
 
         $items = array_map(static function (array $row): array {
@@ -101,11 +104,32 @@ final class StoreDeadStockBreakdown
             return $this->virtualStock->disclosure([]);
         }
 
-        $row = $this->clickHouse->readQuery($this->virtualStock->excludedSql(
-            'warehouse = '.SqlEscaper::literal($store),
-            'date >= '.SqlEscaper::literal(SqlEscaper::date($start)).' AND date <= '.SqlEscaper::literal(SqlEscaper::date($end)),
-        ))[0] ?? [];
+        $row = $this->clickHouse->readQuery($this->withScopedSalesSubselect($this->virtualStock->excludedSql(
+            'warehouse = '.SqlEscaper::literal($store).CategoryScope::andCondition('category'),
+            'date >= '.SqlEscaper::literal(SqlEscaper::date($start)).' AND date <= '.SqlEscaper::literal(SqlEscaper::date($end))
+                .CategoryScope::andCondition('category'),
+        )))[0] ?? [];
 
         return $this->virtualStock->disclosure($row);
+    }
+
+    /**
+     * Дописать условие по категориям к первому подзапросу «SELECT DISTINCT warehouse FROM продажи» в тексте правила.
+     *
+     * Правило условного остатка узнаёт магазин подзапросом к продажам, и под ограничением по категориям этот подзапрос
+     * обязан нести его условие. Подзапрос в тексте правила один, и стоит он раньше любого значения из вопроса
+     * пользователя, поэтому подменяется первое вхождение. Без ограничения текст возвращается как есть.
+     */
+    private function withScopedSalesSubselect(string $sql): string
+    {
+        $scope = CategoryScope::condition('category');
+        $needle = 'SELECT DISTINCT warehouse FROM '.$this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
+        $position = strpos($sql, $needle);
+
+        if ($scope === '' || $position === false) {
+            return $sql;
+        }
+
+        return substr_replace($sql, $needle.' WHERE '.$scope, $position, strlen($needle));
     }
 }

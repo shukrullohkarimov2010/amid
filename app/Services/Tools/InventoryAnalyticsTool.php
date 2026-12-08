@@ -11,6 +11,7 @@ use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\Metrics;
 use App\Services\Analytics\SqlEscaper;
 use App\Services\Analytics\VirtualStockRule;
+use App\Services\Authorization\CategoryScope;
 use App\Support\WordStart;
 
 /**
@@ -102,7 +103,44 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
         );
     }
 
+    /**
+     * Каждое обращение к таблицам остатков и продаж идёт под ограничением по категориям: условие ставят общий отбор
+     * (scopeConditions) и подзапросы, узнающие магазин по продажам, а то, что обошло бы их, останавливает проверка
+     * в ClickHouseService. Подтверждено тестом StockCategoryScopeTest.
+     *
+     * Признак «магазин» (склад, у которого есть продажи) под ограничением определяется по продажам закреплённых
+     * категорий: склад, где этих категорий не продавали вовсе, для пользователя не магазин.
+     */
+    public function enforcesCategoryScope(): bool
+    {
+        return true;
+    }
+
     public function execute(array $arguments, ?User $user = null): array
+    {
+        $scope = $this->allowedCategories($user);
+
+        // Ни одной категории: запрос не выполняется. «Остатков не найдено» здесь было бы ложью — данные есть, но не открыты.
+        if ($scope === []) {
+            return $this->noCategoriesRefusal();
+        }
+
+        if ($scope === null) {
+            return $this->executeScoped($arguments);
+        }
+
+        // Ограничение действует на весь вызов, откуда бы он ни пришёл: из чата, из окна магазина, из пересчёта виджета.
+        return $this->withCategoryScopeNotice(
+            CategoryScope::run($scope, fn (): array => $this->executeScoped($arguments)),
+            $scope,
+        );
+    }
+
+    /**
+     * @param  array<string, mixed>  $arguments
+     * @return array<string, mixed>
+     */
+    private function executeScoped(array $arguments): array
     {
         return $this->guarded(function () use ($arguments): array {
             $action = (string) ($arguments['action'] ?? 'overview');
@@ -252,7 +290,7 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
             "date <= '".SqlEscaper::date($period['end'])."'",
         ], $query);
 
-        return $rule->disclosure($this->fetch($rule->excludedSql($stockWhere, $salesWhere))[0] ?? []);
+        return $rule->disclosure($this->fetch($this->withScopedSalesSubselect($rule->excludedSql($stockWhere, $salesWhere)))[0] ?? []);
     }
 
     /**
@@ -346,7 +384,7 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
         // те, где ошибка проявилась в первый раз.
         // Залежавшееся не включает условный остаток 1С: строки слоя в подзапрос остатков не попадают (VirtualStockRule).
         if ($action === 'dead_stock') {
-            $stockWhere .= ' AND '.$this->virtualStock()->realRowCondition();
+            $stockWhere .= ' AND '.$this->realRowCondition();
         }
 
         $sql = sprintf(
@@ -403,7 +441,7 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
         $query = $this->stringOrNull($arguments['query'] ?? null);
 
         $stockWhere = $this->scopeConditions($this->warehouseScope($arguments), $category, [], $query)
-            .' AND '.$this->virtualStock()->realRowCondition();
+            .' AND '.$this->realRowCondition();
         $inPeriod = $this->scopeConditions($this->warehouseScope($arguments), $category, [
             "date >= '".SqlEscaper::date($period['start'])."'",
             "date <= '".SqlEscaper::date($period['end'])."'",
@@ -430,7 +468,7 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
         );
 
         // Склад, который вообще что-то продавал, — магазин; у распределительных центров продаж нет.
-        $storesOnly = sprintf('st.stock_available > 0 AND st.warehouse IN (SELECT DISTINCT warehouse FROM %s)', $sales);
+        $storesOnly = sprintf('st.stock_available > 0 AND st.warehouse IN (%s)', $this->warehousesWithSales());
         $state = 'multiIf(ifNull(sl.period_quantity, 0) > 0, \'selling\', ifNull(eh.earlier_quantity, 0) > 0, \'stopped\', \'never\')';
 
         $totals = [];
@@ -484,7 +522,8 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
             ];
         };
 
-        $history = $this->fetch(sprintf('SELECT min(date) AS first_day FROM %s', $sales));
+        // Начало истории продаж — сведение о самой витрине, общее для всех и не называющее категорий.
+        $history = CategoryScope::withoutScope(fn (): array => $this->fetch(sprintf('SELECT min(date) AS first_day FROM %s', $sales)));
 
         return [
             'pairs_with_stock' => $pairsWithStock,
@@ -628,6 +667,14 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
 
         if ($category !== null) {
             $conditions[] = 'category = '.SqlEscaper::literal($category);
+        }
+
+        // Закреплённые за пользователем категории: условие стоит в каждом отборе остатков и продаж, и «category = …»
+        // от модели его только сужает, но не заменяет.
+        $scope = CategoryScope::condition('category');
+
+        if ($scope !== '') {
+            $conditions[] = $scope;
         }
 
         // Отбор по названию товара.
@@ -800,7 +847,7 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
         $query = $this->stringOrNull($arguments['query'] ?? null);
 
         $stockWhere = $this->scopeConditions($this->warehouseScope($arguments), $category, [], $query)
-            .' AND '.$this->virtualStock()->realRowCondition();
+            .' AND '.$this->realRowCondition();
         $salesWhere = $this->scopeConditions($this->warehouseScope($arguments), $category, [
             "date >= '".SqlEscaper::date($period['start'])."'",
             "date <= '".SqlEscaper::date($period['end'])."'",
@@ -1124,7 +1171,7 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
             $salesWhere,
             $days,
             SqlEscaper::number(self::STOCKOUT_DAYS_THRESHOLD),
-            $this->virtualStock()->realRowCondition(),
+            $this->realRowCondition(),
         );
 
         $row = $this->fetch($sql)[0] ?? [];
@@ -1195,14 +1242,12 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
      */
     private function stockSplit(string $stockWhere, string $salesWhere, int $days): array
     {
-        $sales = $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
-
         $split = ['stores' => ['units' => 0.0, 'value' => 0.0], 'distribution_centers' => ['units' => 0.0, 'value' => 0.0]];
 
         foreach ($this->fetch(sprintf(
-            'SELECT warehouse IN (SELECT DISTINCT warehouse FROM %s) AS is_store, sum(quantity) AS units, '
+            'SELECT warehouse IN (%s) AS is_store, sum(quantity) AS units, '
                 .'sum(quantity * price) AS value FROM %s WHERE %s GROUP BY is_store',
-            $sales,
+            $this->warehousesWithSales(),
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_STOCK),
             $stockWhere,
         )) as $row) {
@@ -1432,17 +1477,56 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
             $conditions[] = 'warehouse IN ('.implode(', ', array_map(SqlEscaper::literal(...), $list)).')';
         }
 
-        $sales = $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
-
         $kind = $this->stringOrNull($arguments['warehouse_kind'] ?? null);
 
         if ($kind === 'stores') {
-            $conditions[] = 'warehouse IN (SELECT DISTINCT warehouse FROM '.$sales.')';
+            $conditions[] = 'warehouse IN ('.$this->warehousesWithSales().')';
         } elseif ($kind === 'distribution_centers') {
-            $conditions[] = 'warehouse NOT IN (SELECT DISTINCT warehouse FROM '.$sales.')';
+            $conditions[] = 'warehouse NOT IN ('.$this->warehousesWithSales().')';
         }
 
         return $conditions === [] ? null : implode(' AND ', $conditions);
+    }
+
+    /**
+     * Подзапрос «склады, у которых есть продажи» — признак магазина.
+     *
+     * Под ограничением по категориям обращение к продажам несёт то же условие, что и остальные.
+     */
+    private function warehousesWithSales(): string
+    {
+        $scope = CategoryScope::condition('category');
+
+        return 'SELECT DISTINCT warehouse FROM '.$this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES)
+            .($scope === '' ? '' : ' WHERE '.$scope);
+    }
+
+    /**
+     * Условие «строка остатка настоящая» (VirtualStockRule) с ограничением по категориям.
+     *
+     * Правило узнаёт магазин подзапросом к продажам, и под ограничением этот подзапрос обязан нести его условие.
+     * Подзапрос в готовом тексте правила один, и стоит он раньше любого значения из вопроса пользователя, поэтому
+     * подменяется первое вхождение.
+     */
+    private function realRowCondition(): string
+    {
+        return $this->withScopedSalesSubselect($this->virtualStock()->realRowCondition());
+    }
+
+    /**
+     * Дописать условие по категориям к первому подзапросу «SELECT DISTINCT warehouse FROM продажи» в тексте правила.
+     */
+    private function withScopedSalesSubselect(string $sql): string
+    {
+        $scope = CategoryScope::condition('category');
+        $needle = 'SELECT DISTINCT warehouse FROM '.$this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
+        $position = strpos($sql, $needle);
+
+        if ($scope === '' || $position === false) {
+            return $sql;
+        }
+
+        return substr_replace($sql, $needle.' WHERE '.$scope, $position, strlen($needle));
     }
 
     /**

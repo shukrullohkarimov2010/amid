@@ -103,6 +103,18 @@ class AgentService
      */
     private const TOOL_ERROR_INVALID_QUERY = 'invalid_query';
 
+    /** Инструмент упал с исключением: ничего не проверено, и «не понял вопрос» было бы неправдой. */
+    private const TOOL_ERROR_FAILED = 'tool_failed';
+
+    /** Запрос не уложился в отведённое время: источник жив, данные есть, ответа нет. */
+    private const TOOL_ERROR_TIMEOUT = 'data_source_timeout';
+
+    private const CHECK_FAILED = 'Проверить не удалось: при обращении к данным произошёл сбой. Это не значит, что данных нет, '
+        .'и дело не в формулировке. Повторите вопрос через минуту.';
+
+    private const CHECK_TIMED_OUT = 'Проверить не удалось: запрос к данным не уложился в отведённое время. Это не значит, что данных нет. '
+        .'Сузьте период, магазин или категорию и повторите.';
+
     /**
      * Код отказа по правам роли.
      *
@@ -340,6 +352,9 @@ class AgentService
      */
     private const ENTITY_NOT_FOUND_HINT = "\n\nВот что есть в данных — отделы (товарные категории): %s.";
 
+    /** Сколько категорий ещё читается целиком; больше — показываются только похожие на названное. */
+    private const CATEGORIES_LISTED_WHOLE = 30;
+
     private const NUDGE_NO_MORE_TOOLS = 'Вызовов инструментов достаточно. Ответь на вопрос пользователя '
         .'по-русски, опираясь только на уже полученные результаты, и больше инструменты не вызывай. '
         .'Отвечай на сам вопрос, а не пересказывай выдачу инструмента.';
@@ -495,6 +510,11 @@ class AgentService
 
     private readonly KnowsTheAssortment $assortment;
 
+    private readonly TypoCorrector $typos;
+
+    /** @var list<array{from: string, to: string}> как поняты слова с опечатками в текущем вопросе */
+    private array $typoCorrections = [];
+
     public function __construct(
         private readonly LLMDriver $llm,
         private readonly AccessControlService $accessControl,
@@ -521,6 +541,7 @@ class AgentService
         // Справочник витрины нужен, чтобы отказ «такого отдела нет» шёл
         // вместе с перечнем тех, что есть.
         $this->assortment = app(KnowsTheAssortment::class);
+        $this->typos = new TypoCorrector($this->assortment);
         $this->citations = new SourceCitationChecker;
         $this->names = new NameDistortionChecker;
     }
@@ -852,10 +873,31 @@ class AgentService
      */
     public function processQuery(string $query, ?User $user = null, array $options = []): AgentResponse
     {
+        $this->typoCorrections = [];
+        $response = $this->answerQuery($query, $user, $options);
+        $note = TypoCorrector::note($this->typoCorrections);
+
+        return $note === '' ? $response : new AgentResponse(
+            content: $note.'
+
+'.$response->content,
+            source: $response->source,
+            userId: $response->userId,
+            query: $response->query,
+            executionTimeMs: $response->executionTimeMs,
+            metadata: $response->metadata,
+        );
+    }
+
+    /**
+     * @param  array<string, mixed>  $options
+     */
+    private function answerQuery(string $query, ?User $user, array $options): AgentResponse
+    {
         $startTime = microtime(true);
         $this->namesWithNumbers = [];
         $this->periodOverride = $this->periodOverrideFrom($options);
-        $sanitizedQuery = $this->withoutOwnPeriod($this->sanitizeInput($query));
+        $sanitizedQuery = $this->withoutOwnPeriod($this->understoodWords($this->sanitizeInput($query)));
 
         $policyReply = $this->policyReplyFor($sanitizedQuery);
 
@@ -864,6 +906,8 @@ class AgentService
                 'user_id' => $user?->id,
                 'query' => mb_substr($sanitizedQuery, 0, 200),
             ]);
+            // Отказ по правилам отвечает не на слова вопроса: пояснять, как они поняты, незачем.
+            $this->typoCorrections = [];
 
             return $this->buildResponse(
                 content: $policyReply,
@@ -1066,7 +1110,7 @@ class AgentService
         // найдены» — а это уже ложь о данных: они есть, просто сервер лежит.
         if ($this->failedOnlyOnOutage($toolCallHistory, $failedPlanned)) {
             return $this->buildResponse(
-                content: self::SOURCE_UNAVAILABLE,
+                content: $this->noAnswerText($toolCallHistory, $failedPlanned),
                 source: 'clarification',
                 user: $user,
                 query: $query,
@@ -1328,10 +1372,45 @@ class AgentService
      */
     public function streamQuery(string $query, ?User $user = null, array $options = []): Generator
     {
+        $this->typoCorrections = [];
+        $noted = false;
+
+        foreach ($this->streamAnswer($query, $user, $options) as $event) {
+            // Строка «понял … как …» стоит перед первым куском ответа и перед каждой его заменой целиком.
+            if (preg_match('/^event: (token|replace)?
+data: (.*?)?
+?
+$/s', $event, $parts) === 1
+                && ($parts[1] === 'replace' || ! $noted)
+                && ($note = TypoCorrector::note($this->typoCorrections)) !== '') {
+                $payload = json_decode($parts[2], true);
+
+                if (is_array($payload) && is_string($payload[$parts[1]] ?? null)) {
+                    $payload[$parts[1]] = $note.'
+
+'.$payload[$parts[1]];
+                    $event = 'event: '.$parts[1].'
+data: '.json_encode($payload, JSON_UNESCAPED_UNICODE).'
+
+';
+                    $noted = true;
+                }
+            }
+
+            yield $event;
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $options
+     * @return Generator<int, string>
+     */
+    private function streamAnswer(string $query, ?User $user, array $options): Generator
+    {
         $startTime = microtime(true);
         $this->namesWithNumbers = [];
         $this->periodOverride = $this->periodOverrideFrom($options);
-        $sanitizedQuery = $this->withoutOwnPeriod($this->sanitizeInput($query));
+        $sanitizedQuery = $this->withoutOwnPeriod($this->understoodWords($this->sanitizeInput($query)));
 
         $policyReply = $this->policyReplyFor($sanitizedQuery);
 
@@ -1340,6 +1419,8 @@ class AgentService
                 'user_id' => $user?->id,
                 'query' => mb_substr($sanitizedQuery, 0, 200),
             ]);
+            // Отказ по правилам отвечает не на слова вопроса: пояснять, как они поняты, незачем.
+            $this->typoCorrections = [];
 
             yield "event: start\ndata: ".json_encode(['query' => $query])."\n\n";
             // Те же этапы, что и у обычного ответа: клиент рисует по ним
@@ -1624,7 +1705,7 @@ data: '.json_encode([
         if ($this->failedOnlyOnOutage($toolCallHistory, $failedPlanned)) {
             yield $this->stageEvent('answer', 'Готовлю ответ', 'done');
             yield 'event: token
-data: '.json_encode(['token' => self::SOURCE_UNAVAILABLE], JSON_UNESCAPED_UNICODE).'
+data: '.json_encode(['token' => $this->noAnswerText($toolCallHistory, $failedPlanned)], JSON_UNESCAPED_UNICODE).'
 
 ';
             yield 'event: done
@@ -2102,7 +2183,7 @@ data: '.json_encode([
             // Предупреждение о загрузке витрины относится к моменту ответа, а не к разговору: модель,
             // увидев его в истории, начала бы повторять «осталось 6 минут» в ответах, когда загрузка давно закончена.
             if ($role === 'assistant') {
-                $content = (string) preg_replace('/\A⚠[^\n]*\n{1,2}/u', '', $content);
+                $content = VerifiedLine::strip((string) preg_replace('/\A⚠[^\n]*\n{1,2}/u', '', $content));
             }
 
             $isSummary = $role === 'assistant' && ($message['summary'] ?? false) === true;
@@ -2110,7 +2191,8 @@ data: '.json_encode([
             $context[] = [
                 'role' => $role,
                 'content' => mb_substr(
-                    $role === 'user' ? $this->sanitizeInput($content) : $content,
+                    // Прежний вопрос с опечаткой продолжает разговор тем же смыслом, в каком был понят.
+                    $role === 'user' ? $this->typos->correct($this->sanitizeInput($content))['text'] : $content,
                     0,
                     $isSummary ? self::MAX_CONTEXT_SUMMARY_LENGTH : self::MAX_CONTEXT_MESSAGE_LENGTH
                 ),
@@ -3118,7 +3200,7 @@ data: '.json_encode([
                 'error' => $e->getMessage(),
             ]);
 
-            return ['error' => __('Ошибка при обращении к источнику данных.')];
+            return ['success' => false, 'code' => self::TOOL_ERROR_FAILED, 'error' => __('Ошибка при обращении к источнику данных.')];
         }
     }
 
@@ -5309,11 +5391,31 @@ data: '.json_encode([
             $categories = [];
         }
 
-        return sprintf(
-            self::ENTITY_NOT_FOUND,
-            $name,
-            $categories === [] ? '' : sprintf(self::ENTITY_NOT_FOUND_HINT, implode(', ', $categories)),
-        );
+        return sprintf(self::ENTITY_NOT_FOUND, $name, $this->categoriesHint($name, $categories));
+    }
+
+    /**
+     * Что подсказать под отказом: небольшой справочник целиком, большой — только похожие названия.
+     *
+     * В подключённой базе больше тысячи категорий, и перечень всех занимал в ответе десятки экранов.
+     *
+     * @param  list<string>  $categories
+     */
+    private function categoriesHint(string $name, array $categories): string
+    {
+        if ($categories === []) {
+            return '';
+        }
+
+        if (count($categories) <= self::CATEGORIES_LISTED_WHOLE) {
+            return sprintf(self::ENTITY_NOT_FOUND_HINT, implode(', ', $categories));
+        }
+
+        $similar = ClarificationBuilder::similarCategories($name, $categories);
+
+        return $similar === []
+            ? sprintf("\n\nКатегорий в данных %d, похожей по названию среди них нет.", count($categories))
+            : sprintf("\n\nПохожие категории: «%s».", implode('», «', $similar));
     }
 
     /**
@@ -5473,6 +5575,21 @@ data: '.json_encode([
      */
     private function missingEntityAnswer(string $name, string $query): array
     {
+        $unknownNumber = $this->planner->unknownStoreNumber($query);
+
+        if ($unknownNumber !== null && $unknownNumber['phrase'] === $name) {
+            $text = sprintf('Магазина с номером %s в справочнике нет, поэтому ничего не считал.', $unknownNumber['number']);
+
+            try {
+                $clarification = (new ClarificationBuilder($this->planner, $this->assortment))->forUnknownStoreNumber($unknownNumber, $query);
+            } catch (\Throwable $e) {
+                Log::warning('Не удалось составить уточнение по номеру магазина', ['error' => $e->getMessage()]);
+                $clarification = null;
+            }
+
+            return [$clarification === null ? $text : $text.' '.$clarification['question'], $clarification];
+        }
+
         // Канал продаж, а не товар и не магазин: продажи в данных идут по магазинам сети.
         if (preg_match('/интернет|онлайн|маркетплейс|на сайте|через сайт|приложени/u', mb_strtolower($name)) === 1) {
             return [sprintf('В данных нет такого канала продаж: «%s». Продажи хранятся по магазинам сети (гипермаркеты, супермаркеты, экспресс) — спросите про них или про сеть в целом.', $name), null];
@@ -5487,7 +5604,19 @@ data: '.json_encode([
         $plain = $this->entityNotFound($name);
 
         if (preg_match('/^(?:Гипермаркет|Супермаркет|Экспресс)/u', $name) !== 1) {
-            return [$plain, null];
+            // Названа категория, которой нет, а похожие есть: они же и варианты ответа.
+            if (preg_match('/категори\p{L}*\s+[«"]?'.preg_quote($name, '/').'/iu', $query) !== 1) {
+                return [$plain, null];
+            }
+
+            try {
+                $clarification = (new ClarificationBuilder($this->planner, $this->assortment))->forUnknownCategory($name, $query);
+            } catch (\Throwable $e) {
+                Log::warning('Не удалось составить уточнение по категории', ['error' => $e->getMessage()]);
+                $clarification = null;
+            }
+
+            return $clarification === null ? [$plain, null] : [$plain."\n\n".$clarification['question'], $clarification];
         }
 
         try {
@@ -5924,7 +6053,11 @@ data: '.json_encode([
         $calls = [...$history, ...$failedPlanned];
 
         if (! $this->sourceOutage($calls)) {
-            return self::CANNOT_INTERPRET;
+            return match (true) {
+                $this->hasFailureCode($calls, self::TOOL_ERROR_TIMEOUT) => self::CHECK_TIMED_OUT,
+                $this->hasFailureCode($calls, self::TOOL_ERROR_FAILED) => self::CHECK_FAILED,
+                default => self::CANNOT_INTERPRET,
+            };
         }
 
         // Не отвечает только служба 1С по HTTP (сверка «с самой 1С»), а витрина работает: «источник
@@ -5971,7 +6104,24 @@ data: '.json_encode([
 
     private function failedOnlyOnOutage(array $history, array $failedPlanned): bool
     {
-        return $history === [] && $failedPlanned !== [] && $this->sourceOutage($failedPlanned);
+        return $history === [] && $failedPlanned !== []
+            && ($this->sourceOutage($failedPlanned)
+                || $this->hasFailureCode($failedPlanned, self::TOOL_ERROR_TIMEOUT)
+                || $this->hasFailureCode($failedPlanned, self::TOOL_ERROR_FAILED));
+    }
+
+    /**
+     * @param  array<int, ToolCall>  $toolCalls
+     */
+    private function hasFailureCode(array $toolCalls, string $code): bool
+    {
+        foreach ($toolCalls as $call) {
+            if (is_array($call->result) && ($call->result['success'] ?? true) === false && ($call->result['code'] ?? null) === $code) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -6743,7 +6893,7 @@ data: '.json_encode([
     {
         $trimmed = trim($this->stripSourceFooter($content));
 
-        foreach ([__('У меня нет данных по этому запросу.'), self::SOURCE_UNAVAILABLE] as $refusal) {
+        foreach ([__('У меня нет данных по этому запросу.'), self::SOURCE_UNAVAILABLE, self::CHECK_FAILED, self::CHECK_TIMED_OUT] as $refusal) {
             if ($trimmed === trim($refusal)) {
                 return true;
             }
@@ -6782,6 +6932,14 @@ data: '.json_encode([
      * - Truncates to maximum length
      * - Detects and neutralizes common prompt injection patterns
      */
+    private function understoodWords(string $question): string
+    {
+        $understood = $this->typos->correct($question);
+        $this->typoCorrections = $understood['corrections'];
+
+        return $understood['text'];
+    }
+
     private function sanitizeInput(string $input): string
     {
         // Strip control characters

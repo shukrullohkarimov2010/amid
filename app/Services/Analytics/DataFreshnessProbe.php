@@ -50,11 +50,20 @@ final class DataFreshnessProbe
      */
     public function probe(): array
     {
-        return Cache::remember(
-            self::CACHE_KEY,
-            self::CACHE_TTL_SECONDS,
-            fn (): array => $this->measure(),
-        );
+        $cached = Cache::get(self::CACHE_KEY);
+
+        if (is_array($cached)) {
+            return $cached;
+        }
+
+        $measured = $this->measure();
+
+        // Неудача не запоминается: витрина, не ответившая раз, пять минут оставалась бы «без данных о продажах».
+        if ($measured['available']) {
+            Cache::put(self::CACHE_KEY, $measured, self::CACHE_TTL_SECONDS);
+        }
+
+        return $measured;
     }
 
     /**
@@ -153,21 +162,10 @@ final class DataFreshnessProbe
      */
     public function ordersRange(): array
     {
-        return Cache::remember('analytics:orders-range', self::CACHE_TTL_SECONDS, fn (): array => CategoryScope::withoutScope(function (): array {
-            try {
-                $rows = $this->clickHouse->readQuery(sprintf(
-                    'SELECT toString(toDate(min(created_at))) AS first_date, toString(toDate(max(created_at))) AS last_date FROM %s',
-                    $this->schema->qualifiedName(AnalyticsSchema::TABLE_ORDERS),
-                ));
-            } catch (Throwable) {
-                return ['first' => null, 'last' => null];
-            }
-
-            return [
-                'first' => $this->nullableDate($rows[0]['first_date'] ?? null),
-                'last' => $this->nullableDate($rows[0]['last_date'] ?? null),
-            ];
-        }));
+        return $this->rememberedRange('analytics:orders-range', sprintf(
+            'SELECT toString(toDate(min(created_at))) AS first_date, toString(toDate(max(created_at))) AS last_date FROM %s',
+            $this->schema->qualifiedName(AnalyticsSchema::TABLE_ORDERS),
+        ));
     }
 
     /**
@@ -187,22 +185,40 @@ final class DataFreshnessProbe
             return ['first' => null, 'last' => null];
         }
 
-        return Cache::remember('analytics:table-range:'.$table, self::CACHE_TTL_SECONDS, fn (): array => CategoryScope::withoutScope(function () use ($table, $dateColumn): array {
-            try {
-                $rows = $this->clickHouse->readQuery(sprintf(
-                    'SELECT toString(toDate(min(%1$s))) AS first_date, toString(toDate(max(%1$s))) AS last_date FROM %2$s',
-                    $dateColumn,
-                    $this->schema->qualifiedName($table),
-                ));
-            } catch (Throwable) {
-                return ['first' => null, 'last' => null];
-            }
+        return $this->rememberedRange('analytics:table-range:'.$table, sprintf(
+            'SELECT toString(toDate(min(%1$s))) AS first_date, toString(toDate(max(%1$s))) AS last_date FROM %2$s',
+            $dateColumn,
+            $this->schema->qualifiedName($table),
+        ));
+    }
 
-            return [
-                'first' => $this->nullableDate($rows[0]['first_date'] ?? null),
-                'last' => $this->nullableDate($rows[0]['last_date'] ?? null),
-            ];
-        }));
+    /**
+     * Границы таблицы из кэша или из витрины. Неудачный запрос отдаёт пустые границы и не запоминается.
+     *
+     * @return array{first: string|null, last: string|null}
+     */
+    private function rememberedRange(string $key, string $sql): array
+    {
+        $cached = Cache::get($key);
+
+        if (is_array($cached)) {
+            return $cached;
+        }
+
+        try {
+            $rows = CategoryScope::withoutScope(fn (): array => $this->clickHouse->readQuery($sql));
+        } catch (Throwable) {
+            return ['first' => null, 'last' => null];
+        }
+
+        $range = [
+            'first' => $this->nullableDate($rows[0]['first_date'] ?? null),
+            'last' => $this->nullableDate($rows[0]['last_date'] ?? null),
+        ];
+
+        Cache::put($key, $range, self::CACHE_TTL_SECONDS);
+
+        return $range;
     }
 
     /**

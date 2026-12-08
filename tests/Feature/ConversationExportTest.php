@@ -8,7 +8,11 @@ use App\Models\ChatMessage;
 use App\Models\Conversation;
 use App\Models\ConversationExport;
 use App\Models\User;
+use App\Models\UserCategory;
+use Database\Seeders\RoleAndPermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Testing\TestResponse;
 use Tests\TestCase;
 
 /**
@@ -23,12 +27,45 @@ final class ConversationExportTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->seed(RoleAndPermissionSeeder::class);
+    }
+
+    /**
+     * Пользователь, которому доступна аналитика по всем категориям: диалог с цифрами ему передать можно.
+     *
+     * @param  array<string, mixed>  $attributes
+     */
+    private function reader(array $attributes = []): User
+    {
+        return $this->withRole('marketer', [], $attributes);
+    }
+
+    /**
+     * @param  list<string>  $categories  закреплённые за пользователем категории
+     * @param  array<string, mixed>  $attributes
+     */
+    private function withRole(string $role, array $categories = [], array $attributes = []): User
+    {
+        $user = User::factory()->create($attributes);
+        $user->assignRole($role);
+
+        foreach ($categories as $category) {
+            UserCategory::factory()->create(['user_id' => $user->id, 'category' => $category]);
+        }
+
+        return $user;
+    }
+
     /**
      * @return array{0: User, 1: Conversation}
      */
-    private function conversationWithAnAnswer(): array
+    private function conversationWithAnAnswer(?User $sender = null, string $tool = 'run_pivot_query'): array
     {
-        $sender = User::factory()->create();
+        $sender ??= $this->reader();
         $thread = Conversation::factory()->for($sender)->create(['title' => 'Выручка за август']);
 
         ChatMessage::query()->create([
@@ -46,7 +83,7 @@ final class ConversationExportTest extends TestCase
             'meta' => [
                 'chart' => ['type' => 'bar', 'title' => 'Выручка по категориям'],
                 'widgets' => [['kind' => 'metric', 'label' => 'Выручка', 'value' => '45 381 100,85 ₽']],
-                'tool_calls' => [['name' => 'run_pivot_query']],
+                'tool_calls' => [['name' => $tool]],
             ],
         ]);
 
@@ -56,7 +93,7 @@ final class ConversationExportTest extends TestCase
     public function test_a_conversation_is_handed_over_with_its_charts(): void
     {
         [$sender, $thread] = $this->conversationWithAnAnswer();
-        $recipient = User::factory()->create();
+        $recipient = $this->reader();
 
         $this->actingAs($sender)
             ->postJson("/chat/conversations/{$thread->getKey()}/share", ['recipient_id' => $recipient->getKey()])
@@ -78,7 +115,7 @@ final class ConversationExportTest extends TestCase
     public function test_the_snapshot_does_not_change_when_the_original_thread_does(): void
     {
         [$sender, $thread] = $this->conversationWithAnAnswer();
-        $recipient = User::factory()->create();
+        $recipient = $this->reader();
 
         $this->actingAs($sender)
             ->postJson("/chat/conversations/{$thread->getKey()}/share", ['recipient_id' => $recipient->getKey()])
@@ -104,7 +141,7 @@ final class ConversationExportTest extends TestCase
     public function test_the_recipient_reads_the_handed_over_thread(): void
     {
         [$sender, $thread] = $this->conversationWithAnAnswer();
-        $recipient = User::factory()->create(['name' => 'Пётр']);
+        $recipient = $this->reader(['name' => 'Пётр']);
 
         $this->actingAs($sender)
             ->postJson("/chat/conversations/{$thread->getKey()}/share", ['recipient_id' => $recipient->getKey()])
@@ -150,7 +187,7 @@ final class ConversationExportTest extends TestCase
     public function test_the_handed_over_thread_reuses_the_chat_renderer(): void
     {
         [$sender, $thread] = $this->conversationWithAnAnswer();
-        $recipient = User::factory()->create();
+        $recipient = $this->reader();
 
         $this->actingAs($sender)
             ->postJson("/chat/conversations/{$thread->getKey()}/share", ['recipient_id' => $recipient->getKey()])
@@ -187,7 +224,7 @@ final class ConversationExportTest extends TestCase
     public function test_a_stranger_cannot_read_a_handed_over_thread(): void
     {
         [$sender, $thread] = $this->conversationWithAnAnswer();
-        $recipient = User::factory()->create();
+        $recipient = $this->reader();
         $stranger = User::factory()->create();
 
         $this->actingAs($sender)
@@ -205,7 +242,7 @@ final class ConversationExportTest extends TestCase
     {
         [, $thread] = $this->conversationWithAnAnswer();
         $stranger = User::factory()->create();
-        $recipient = User::factory()->create();
+        $recipient = $this->reader();
 
         // Чужой диалог неотличим от несуществующего: перебор
         // идентификаторов не сообщает даже о том, что он есть.
@@ -220,7 +257,7 @@ final class ConversationExportTest extends TestCase
     {
         $sender = User::factory()->create();
         $thread = Conversation::factory()->for($sender)->create();
-        $recipient = User::factory()->create();
+        $recipient = $this->reader();
 
         $this->actingAs($sender)
             ->postJson("/chat/conversations/{$thread->getKey()}/share", ['recipient_id' => $recipient->getKey()])
@@ -239,7 +276,7 @@ final class ConversationExportTest extends TestCase
     public function test_revoking_closes_the_door_but_keeps_the_record(): void
     {
         [$sender, $thread] = $this->conversationWithAnAnswer();
-        $recipient = User::factory()->create();
+        $recipient = $this->reader();
 
         $this->actingAs($sender)
             ->postJson("/chat/conversations/{$thread->getKey()}/share", ['recipient_id' => $recipient->getKey()])
@@ -270,7 +307,7 @@ final class ConversationExportTest extends TestCase
     public function test_the_export_is_unread_until_the_recipient_opens_it(): void
     {
         [$sender, $thread] = $this->conversationWithAnAnswer();
-        $recipient = User::factory()->create();
+        $recipient = $this->reader();
 
         $response = $this->actingAs($sender)
             ->postJson("/chat/conversations/{$thread->getKey()}/share", ['recipient_id' => $recipient->getKey()])
@@ -307,7 +344,7 @@ final class ConversationExportTest extends TestCase
     public function test_the_sender_opening_it_does_not_mark_it_read(): void
     {
         [$sender, $thread] = $this->conversationWithAnAnswer();
-        $recipient = User::factory()->create();
+        $recipient = $this->reader();
 
         $this->actingAs($sender)
             ->postJson("/chat/conversations/{$thread->getKey()}/share", ['recipient_id' => $recipient->getKey()])
@@ -324,7 +361,7 @@ final class ConversationExportTest extends TestCase
     public function test_the_first_view_is_the_one_remembered(): void
     {
         [$sender, $thread] = $this->conversationWithAnAnswer();
-        $recipient = User::factory()->create();
+        $recipient = $this->reader();
 
         $this->actingAs($sender)
             ->postJson("/chat/conversations/{$thread->getKey()}/share", ['recipient_id' => $recipient->getKey()])
@@ -345,7 +382,7 @@ final class ConversationExportTest extends TestCase
     public function test_only_the_sender_can_revoke(): void
     {
         [$sender, $thread] = $this->conversationWithAnAnswer();
-        $recipient = User::factory()->create();
+        $recipient = $this->reader();
 
         $this->actingAs($sender)
             ->postJson("/chat/conversations/{$thread->getKey()}/share", ['recipient_id' => $recipient->getKey()])
@@ -361,7 +398,7 @@ final class ConversationExportTest extends TestCase
     public function test_the_list_shows_received_and_sent_separately(): void
     {
         [$sender, $thread] = $this->conversationWithAnAnswer();
-        $recipient = User::factory()->create(['name' => 'Получатель Петров']);
+        $recipient = $this->reader(['name' => 'Получатель Петров']);
 
         $this->actingAs($sender)
             ->postJson("/chat/conversations/{$thread->getKey()}/share", ['recipient_id' => $recipient->getKey()])
@@ -377,6 +414,100 @@ final class ConversationExportTest extends TestCase
             ->get(route('shared.index'))
             ->assertOk()
             ->assertSee('Получатель Петров');
+    }
+
+    private function shareTo(User $sender, Conversation $thread, User $recipient): TestResponse
+    {
+        return $this->actingAs($sender)
+            ->postJson("/chat/conversations/{$thread->getKey()}/share", ['recipient_id' => $recipient->getKey()]);
+    }
+
+    public function test_figures_are_not_handed_to_someone_without_the_right_to_see_them(): void
+    {
+        [$sender, $thread] = $this->conversationWithAnAnswer();
+        $client = $this->withRole('client');
+        Log::spy();
+
+        $response = $this->shareTo($sender, $thread, $client)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['recipient_id']);
+
+        $this->assertStringContainsString('Диалог не передан', (string) $response->json('errors.recipient_id.0'));
+        $this->assertStringContainsString('Аналитика продаж', (string) $response->json('errors.recipient_id.0'));
+        $this->assertSame(0, ConversationExport::query()->count());
+
+        // Отказ оставляет след, но без содержимого переписки.
+        Log::shouldHaveReceived('warning')->withArgs(function (string $message, array $context = []) use ($sender, $client): bool {
+            $written = $message.json_encode($context, JSON_UNESCAPED_UNICODE);
+
+            return str_contains($message, 'Передача диалога отклонена')
+                && $context['sender_id'] === $sender->getKey()
+                && $context['recipient_id'] === $client->getKey()
+                && $context['reason'] === 'missing_permission'
+                && ! str_contains($written, '45 381')
+                && ! str_contains($written, 'какая выручка');
+        })->once();
+    }
+
+    public function test_a_warehouse_answer_needs_the_warehouse_right(): void
+    {
+        [$sender, $thread] = $this->conversationWithAnAnswer($this->withRole('admin'), 'get_inventory');
+
+        // У маркетолога есть аналитика продаж, но не остатки и склады.
+        $this->shareTo($sender, $thread, $this->reader())->assertStatus(422)->assertJsonValidationErrors(['recipient_id']);
+        $this->assertSame(0, ConversationExport::query()->count());
+    }
+
+    public function test_figures_over_all_categories_are_not_handed_to_a_category_manager(): void
+    {
+        [$sender, $thread] = $this->conversationWithAnAnswer();
+
+        $response = $this->shareTo($sender, $thread, $this->withRole('category-manager', ['Игрушки']))->assertStatus(422);
+
+        $this->assertStringContainsString('отдельные категории', (string) $response->json('errors.recipient_id.0'));
+        $this->assertSame(0, ConversationExport::query()->count());
+    }
+
+    public function test_a_manager_hands_figures_only_to_someone_who_sees_all_of_the_senders_categories(): void
+    {
+        [$sender, $thread] = $this->conversationWithAnAnswer($this->withRole('category-manager', ['Игрушки', 'Книга']));
+
+        $this->shareTo($sender, $thread, $this->withRole('category-manager', ['Игрушки']))->assertStatus(422);
+        $this->shareTo($sender, $thread, $this->withRole('category-manager'))->assertStatus(422);
+        $this->assertSame(0, ConversationExport::query()->count());
+
+        // Равные права, более широкие и неограниченные — можно.
+        $this->shareTo($sender, $thread, $this->withRole('category-manager', ['Игрушки', 'Книга']))->assertCreated();
+        $this->shareTo($sender, $thread, $this->withRole('category-manager', ['Игрушки', 'Книга', 'Молочка']))->assertCreated();
+        $this->shareTo($sender, $thread, $this->reader())->assertCreated();
+        $this->shareTo($sender, $thread, $this->withRole('admin'))->assertCreated();
+        $this->assertSame(4, ConversationExport::query()->count());
+    }
+
+    public function test_an_administrator_receives_any_conversation(): void
+    {
+        [$sender, $thread] = $this->conversationWithAnAnswer($this->withRole('admin'), 'get_inventory');
+
+        $this->shareTo($sender, $thread, $this->withRole('admin'))->assertCreated();
+    }
+
+    public function test_a_conversation_of_text_alone_may_be_handed_to_anyone(): void
+    {
+        $sender = $this->reader();
+        $thread = Conversation::factory()->for($sender)->create();
+
+        foreach (['user' => 'как оформить возврат', 'assistant' => 'Возврат оформляется на кассе по чеку.'] as $role => $content) {
+            ChatMessage::query()->create([
+                'conversation_id' => $thread->getKey(),
+                'user_id' => $sender->getKey(),
+                'role' => $role,
+                'content' => $content,
+                'meta' => $role === 'assistant' ? ['tool_calls' => [], 'chart' => null, 'widgets' => []] : null,
+            ]);
+        }
+
+        $this->shareTo($sender, $thread, $this->withRole('client'))->assertCreated();
+        $this->shareTo($sender, $thread, $this->withRole('category-manager'))->assertCreated();
     }
 
     public function test_the_recipient_list_never_offers_oneself(): void

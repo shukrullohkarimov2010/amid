@@ -11,8 +11,10 @@ use App\Contracts\RequiresDataSource;
 use App\Contracts\RequiresGroundedText;
 use App\DTO\ToolCallDefinition;
 use App\Models\User;
+use App\Services\Authorization\CategoryScope;
 use App\Services\Data\OneCService;
 use App\Support\Currency;
+use App\Support\WordStart;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -283,7 +285,251 @@ final class InventoryTool extends BaseTool implements RequiresDataSource, Requir
         );
     }
 
+    /**
+     * Остатки читаются из витрины под ограничением по категориям (CategoryScope), а то, что витрина не делит по
+     * категориям, пользователю с ограничением закрыто. Подтверждено тестом StockCategoryScopeTest.
+     */
+    public function enforcesCategoryScope(): bool
+    {
+        return true;
+    }
+
+    /**
+     * Действия, которые отвечают по строкам остатков витрины и потому делятся по категориям.
+     *
+     * @var list<string>
+     */
+    private const STOCK_ACTIONS = [
+        'stock_by_sku', 'stock_by_warehouse', 'stock_by_department', 'all_products',
+        'movement_history', 'all_departments', 'department_of',
+    ];
+
     public function execute(array $arguments, ?User $user = null): array
+    {
+        $scope = $this->allowedCategories($user);
+
+        // Ни одной категории: запрос не выполняется. «Остатков нет» здесь было бы ложью — данные есть, но не открыты.
+        if ($scope === []) {
+            return $this->noCategoriesRefusal();
+        }
+
+        if ($scope === null) {
+            return $this->perform($arguments, $user);
+        }
+
+        // Ограничение действует на весь вызов: строки остатков из витрины приходят уже отобранными по категориям,
+        // а всё прочее либо выводится из них, либо закрыто.
+        return $this->withCategoryScopeNotice(
+            CategoryScope::run($scope, fn (): array => $this->performForCategories($arguments, $user, $scope)),
+            $scope,
+        );
+    }
+
+    /**
+     * Ответ пользователю, чьи данные ограничены категориями.
+     *
+     * Остатки идут только из витрины: откат на 1С (stock/all) отдал бы склад целиком, без разбивки по категориям,
+     * поэтому пустая витрина здесь отказ, а не повод спросить 1С. Всё, что 1С отдаёт без категории (заказы клиентов),
+     * закрыто. Перечень отделов считается по строкам, а не берётся у 1С готовым: в нём были бы и чужие отделы.
+     *
+     * @param  array<string, mixed>  $arguments
+     * @param  list<string>  $scope
+     * @return array<string, mixed>
+     */
+    private function performForCategories(array $arguments, ?User $user, array $scope): array
+    {
+        $action = (string) ($arguments['action'] ?? '');
+
+        if ($action === 'order_status') {
+            return $this->error(
+                'Заказ клиента не делится по категориям товара, поэтому пользователю, чьи данные ограничены закреплёнными категориями, он не доступен.',
+                'category_scope',
+            );
+        }
+
+        if (! in_array($action, self::STOCK_ACTIONS, true)) {
+            return $this->perform($arguments, $user);
+        }
+
+        $rows = app(ProvidesStockRows::class)->rows();
+
+        if ($rows === []) {
+            return $this->error(
+                'В витрине нет остатков по закреплённым за пользователем категориям, либо витрина сейчас недоступна. Остатки из 1С '
+                .'без разбивки по категориям ему не отдаются, поэтому ответить нельзя. Это не значит, что остатков нет.',
+                'category_scope',
+            );
+        }
+
+        return match ($action) {
+            'all_departments' => $this->departmentsOfRows($rows),
+            'department_of' => $this->departmentOfInCategories($arguments['product'] ?? null, $arguments['category'] ?? null, $rows, $scope),
+            'stock_by_sku', 'movement_history' => $this->skuIsInRows((string) ($arguments['sku'] ?? ''), $rows)
+                ? $this->perform($arguments, $user)
+                : $this->skuNotInCategories((string) ($arguments['sku'] ?? ''), $action),
+            default => $this->perform($arguments, $user),
+        };
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $rows
+     */
+    private function skuIsInRows(string $sku, array $rows): bool
+    {
+        // Пустой артикул проходит дальше: действие само ответит, что артикул не указан.
+        return trim($sku) === '' || in_array($sku, array_column($rows, 'sku'), true);
+    }
+
+    /**
+     * Артикула нет среди товаров закреплённых категорий: ответ — «такого нет у вас», а не нулевой остаток.
+     *
+     * @return array<string, mixed>
+     */
+    private function skuNotInCategories(string $sku, string $action): array
+    {
+        return $this->success(
+            data: [
+                'sku' => $sku,
+                'found' => false,
+                'total_quantity' => null,
+                'warehouses' => [],
+                'conclusion' => sprintf(
+                    'Артикула «%s» нет среди товаров закреплённых категорий. Это не нулевой остаток: данные по этому артикулу пользователю не доступны. Так и скажи.',
+                    $sku,
+                ),
+                'data_source' => $this->stockSource(),
+                'stock_as_of' => app(ProvidesStockRows::class)->asOf(),
+            ],
+            message: sprintf('Артикул «%s» не найден среди закреплённых категорий (%s).', $sku, $action),
+        );
+    }
+
+    /**
+     * Перечень отделов по строкам остатков закреплённых категорий: отдел, число позиций и категории в нём.
+     *
+     * @param  list<array<string, mixed>>  $rows
+     * @return array<string, mixed>
+     */
+    private function departmentsOfRows(array $rows): array
+    {
+        $byDepartment = [];
+
+        foreach ($rows as $row) {
+            $department = (string) ($row['department'] ?? '');
+
+            if ($department === '') {
+                continue;
+            }
+
+            $byDepartment[$department]['skus'][(string) ($row['sku'] ?? '')] = true;
+
+            if (($row['category'] ?? '') !== '') {
+                $byDepartment[$department]['categories'][(string) $row['category']] = true;
+            }
+        }
+
+        ksort($byDepartment);
+
+        $departments = [];
+        $totalSkus = 0;
+
+        foreach ($byDepartment as $name => $found) {
+            $categories = array_keys($found['categories'] ?? []);
+            sort($categories);
+            $totalSkus += count($found['skus']);
+
+            $departments[] = ['department' => $name, 'total_skus' => count($found['skus']), 'categories' => $categories];
+        }
+
+        return $this->success([
+            'total_departments' => count($departments),
+            'total_skus' => $totalSkus,
+            'summary' => sprintf(
+                'Отделов с товарами закреплённых категорий: %d, товарных позиций в них: %d.',
+                count($departments),
+                $totalSkus,
+            ),
+            'departments' => $departments,
+            'data_source' => $this->stockSource(),
+            'stock_as_of' => app(ProvidesStockRows::class)->asOf(),
+        ]);
+    }
+
+    /**
+     * Отдел товара или категории среди закреплённых категорий.
+     *
+     * Категория ищется только по строкам остатков закреплённых категорий: общий справочник ответил бы и про чужие.
+     * Сопоставление категории с отделом — справочник устройства сети, а не данные о товарах, поэтому идёт без ограничения.
+     *
+     * @param  list<array<string, mixed>>  $rows
+     * @param  list<string>  $scope
+     * @return array<string, mixed>
+     */
+    private function departmentOfInCategories(mixed $product, mixed $knownCategory, array $rows, array $scope): array
+    {
+        $needle = is_string($product) ? trim($product) : '';
+        $given = is_string($knownCategory) ? trim($knownCategory) : '';
+
+        if ($needle === '' && $given === '') {
+            return $this->error('Не указан товар (product) или категория (category).', 'invalid_query');
+        }
+
+        $category = $given !== ''
+            ? (in_array($given, $scope, true) ? $given : null)
+            : $this->categoryOfProductAmongRows($needle, $rows);
+
+        if ($category === null) {
+            return $this->success(
+                data: [
+                    'product' => $needle,
+                    'category' => null,
+                    'department' => null,
+                    'data_source' => $this->stockSource(),
+                ],
+                message: $given !== ''
+                    ? sprintf('Категории «%s» нет среди закреплённых за пользователем.', $given)
+                    : sprintf('Товара «%s» нет среди закреплённых за пользователем категорий.', $needle),
+            );
+        }
+
+        return CategoryScope::withoutScope(fn (): array => $this->getDepartmentOf($needle !== '' ? $needle : null, $category));
+    }
+
+    /**
+     * Категория товара по строкам остатков: одна с заметным отрывом, иначе null (как у справочника ассортимента).
+     *
+     * @param  list<array<string, mixed>>  $rows
+     */
+    private function categoryOfProductAmongRows(string $needle, array $rows): ?string
+    {
+        $pattern = '/'.str_replace('/', '\/', WordStart::pattern(mb_strtolower($needle))).'/u';
+        $articlesByCategory = [];
+
+        foreach ($rows as $row) {
+            if (preg_match($pattern, mb_strtolower((string) ($row['name'] ?? ''))) === 1) {
+                $articlesByCategory[(string) ($row['category'] ?? '')][(string) ($row['sku'] ?? '')] = true;
+            }
+        }
+
+        $counts = array_map(count(...), $articlesByCategory);
+        arsort($counts);
+
+        if ($counts === []) {
+            return null;
+        }
+
+        $names = array_keys($counts);
+        $first = (int) $counts[$names[0]];
+        $second = isset($names[1]) ? (int) $counts[$names[1]] : 0;
+
+        return $second * 2 > $first ? null : (string) $names[0];
+    }
+
+    /**
+     * @param  array<string, mixed>  $arguments
+     * @return array<string, mixed>
+     */
+    private function perform(array $arguments, ?User $user): array
     {
         $action = $arguments['action'] ?? '';
         $sku = $arguments['sku'] ?? null;

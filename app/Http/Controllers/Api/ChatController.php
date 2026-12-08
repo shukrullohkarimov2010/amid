@@ -7,7 +7,10 @@ namespace App\Http\Controllers\Api;
 use App\Exceptions\OneCUnavailableException;
 use App\Http\Controllers\Controller;
 use App\Models\Department;
+use App\Models\User;
+use App\Services\Authorization\CategoryScope;
 use App\Services\Chat\DepartmentChatService;
+use App\Services\Data\OneCEntityResolver;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
@@ -16,21 +19,25 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 final class ChatController extends Controller
 {
-    public function __construct(private readonly DepartmentChatService $chat) {}
+    public function __construct(
+        private readonly DepartmentChatService $chat,
+        private readonly OneCEntityResolver $entities,
+    ) {}
 
     public function ask(Request $request): JsonResponse
     {
         $validated = $this->validateRequest($request);
         $user = $request->user();
         $department = $this->departmentFor($user, $validated['department_id'] ?? null);
+        $entity = $this->entityFor($user, $validated);
 
         try {
-            return response()->json($this->chat->answer($user, $department, $validated['query'], $validated['entity'] ?? null));
+            return response()->json($this->chat->answer($user, $department, $validated['query'], $entity));
         } catch (OneCUnavailableException $exception) {
             Log::error('1C chat retrieval failed', [
                 'user_id' => $user->id,
                 'department_id' => $department->id,
-                'entity' => $validated['entity'] ?? 'auto',
+                'entity' => $entity,
                 'exception' => $exception->getMessage(),
             ]);
 
@@ -47,10 +54,11 @@ final class ChatController extends Controller
         $validated = $this->validateRequest($request);
         $user = $request->user();
         $department = $this->departmentFor($user, $validated['department_id'] ?? null);
+        $entity = $this->entityFor($user, $validated);
 
-        return response()->stream(function () use ($user, $department, $validated): void {
+        return response()->stream(function () use ($user, $department, $validated, $entity): void {
             try {
-                echo 'data: '.json_encode($this->chat->answer($user, $department, $validated['query'], $validated['entity'] ?? null))."\n\n";
+                echo 'data: '.json_encode($this->chat->answer($user, $department, $validated['query'], $entity))."\n\n";
             } catch (OneCUnavailableException $exception) {
                 Log::error('1C chat retrieval failed', ['user_id' => $user->id, 'exception' => $exception->getMessage()]);
                 echo "event: error\ndata: ".json_encode(['error' => 'Данные 1С временно недоступны, попробуйте позже.'])."\n\n";
@@ -72,6 +80,27 @@ final class ChatController extends Controller
             'entity' => ['sometimes', 'string', 'in:stock,sales,documents,employees'],
             'department_id' => ['nullable', 'integer', 'exists:departments,id'],
         ]);
+    }
+
+    /**
+     * Остатки и продажи 1С отдаёт по подразделению целиком: отобрать из них закреплённые категории нечем.
+     * Пользователю, чьи товарные данные ограничены категориями, они закрыты, как и в основном чате.
+     *
+     * @param  array{query: string, entity?: string}  $validated
+     */
+    private function entityFor(User $user, array $validated): string
+    {
+        $entity = $validated['entity'] ?? $this->entities->detectEntity($validated['query']);
+
+        abort_if(
+            in_array($entity, ['stock', 'sales'], true)
+                && $user->canAny(['module.analytics', 'module.warehouse', 'module.nomenclature'])
+                && CategoryScope::restricts($user),
+            403,
+            'Остатки и продажи отдела нельзя отобрать по категориям, поэтому при ограничении по категориям они закрыты.',
+        );
+
+        return $entity;
     }
 
     private function departmentFor(mixed $user, ?int $requestedDepartmentId): Department

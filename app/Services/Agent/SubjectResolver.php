@@ -550,6 +550,12 @@ final class SubjectResolver
             return $sku;
         }
 
+        $named = $this->categoryNamedInFull($question);
+
+        if ($named !== null) {
+            return $named;
+        }
+
         $candidates = $this->candidates($question, $exclude);
 
         if ($candidates === []) {
@@ -611,6 +617,27 @@ final class SubjectResolver
         }
 
         return $this->bestAnchored($best['subject'], $matches, $candidates, $stems, $counts, $question);
+    }
+
+    /**
+     * «Категория Чайный напиток»: после слова «категория» стоит полное название из справочника.
+     *
+     * Человек сказал и что это категория, и какая. Прежде название из двух слов, чьё начало подходит нескольким
+     * категориям, уходило в поиск по наименованиям, и суммировались товары из разных категорий.
+     */
+    private function categoryNamedInFull(string $question): ?ResolvedSubject
+    {
+        $lowercased = mb_strtolower($question);
+
+        if (preg_match('/(?<![\p{L}])категори[яиюей]{1,2}\s+[«"]?/u', $lowercased, $marker, PREG_OFFSET_CAPTURE) !== 1) {
+            return null;
+        }
+
+        $category = $this->categoryAtStartOf(substr($lowercased, $marker[0][1] + strlen($marker[0][0])));
+
+        return $category === null
+            ? null
+            : new ResolvedSubject(term: $category, source: ResolvedSubject::IN_CATEGORY, word: mb_strtolower($category));
     }
 
     /**
@@ -1049,28 +1076,39 @@ final class SubjectResolver
      */
     public function startsWithCategoryName(string $text): bool
     {
+        return $this->categoryAtStartOf($text) !== null;
+    }
+
+    /**
+     * Категория витрины, полным названием которой начинается текст; из нескольких подходящих — самая длинная.
+     */
+    public function categoryAtStartOf(string $text): ?string
+    {
         $text = mb_strtolower(trim($text));
 
         if ($text === '') {
-            return false;
+            return null;
         }
 
         try {
             $categories = $this->assortment->categories();
         } catch (DataSourceUnavailableException) {
-            return false;
+            return null;
         }
+
+        $found = null;
 
         foreach ($categories as $category) {
             $name = mb_strtolower(trim($category));
 
             if ($name !== '' && str_starts_with($text, $name)
-                && preg_match('/^[\p{L}\d]/u', mb_substr($text, mb_strlen($name))) !== 1) {
-                return true;
+                && preg_match('/^[\p{L}\d]/u', mb_substr($text, mb_strlen($name))) !== 1
+                && ($found === null || mb_strlen($category) > mb_strlen($found))) {
+                $found = $category;
             }
         }
 
-        return false;
+        return $found;
     }
 
     /**
@@ -1339,6 +1377,13 @@ final class SubjectResolver
             ' ',
             mb_strtolower($question),
         );
+
+        // «ABC-анализ», «АВС XYZ анализ» — название разбора, а не товар: латинское «abc» уходило в отбор по
+        // наименованию, и разбор всего ассортимента считался по четырём товарам. Без слов о разборе («выручка ABC»)
+        // это по-прежнему может быть название.
+        if (preg_match('/анализ|разбор|групп|xyz/u', $withoutOrdinalPeriods) === 1) {
+            $withoutOrdinalPeriods = (string) preg_replace('/(?<![\p{L}])(?:abc|авс|абц|xyz|хуz|хуз|хyz)(?![\p{L}])/u', ' ', $withoutOrdinalPeriods);
+        }
 
         $tokens = preg_split('/[^\p{L}\-]+/u', $withoutOrdinalPeriods, -1, PREG_SPLIT_NO_EMPTY);
         $words = [];

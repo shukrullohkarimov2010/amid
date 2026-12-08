@@ -8,6 +8,7 @@ use App\Contracts\KnowsTheDepartments;
 use App\Contracts\ProvidesStockRows;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\MartOrigin;
+use App\Services\Authorization\CategoryScope;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
@@ -42,9 +43,13 @@ final class MartStockRows implements ProvidesStockRows
      * Памяти запроса достаточно: один вопрос обращается к остаткам
      * несколько раз, между вопросами данные и так надо перечитывать.
      *
-     * @var list<array<string, mixed>>|null
+     * Строки помнятся отдельно для каждого ограничения по категориям: объект один на процесс (в очереди — на
+     * много вопросов подряд), и строки, прочитанные для одного пользователя, не должны достаться другому — ни
+     * менеджеру чужие категории, ни ограниченному пользователю полный склад.
+     *
+     * @var array<string, list<array<string, mixed>>>
      */
-    private ?array $remembered = null;
+    private array $remembered = [];
 
     public function __construct(
         private readonly ClickHouseService $clickHouse,
@@ -53,12 +58,32 @@ final class MartStockRows implements ProvidesStockRows
     ) {}
 
     /**
+     * Ключ, под которым помнятся строки при действующем ограничении по категориям; «*» — ограничения нет.
+     */
+    private function scopeKey(): string
+    {
+        $categories = CategoryScope::active();
+
+        if ($categories === null) {
+            return '*';
+        }
+
+        sort($categories);
+
+        return 'scope:'.implode("\0", $categories);
+    }
+
+    /**
+     * Строки остатков; под ограничением по категориям (CategoryScope) — только его категорий.
+     *
      * @return list<array<string, mixed>>
      */
     public function rows(): array
     {
-        if ($this->remembered !== null) {
-            return $this->remembered;
+        $key = $this->scopeKey();
+
+        if (isset($this->remembered[$key])) {
+            return $this->remembered[$key];
         }
 
         // Витрина, наполненная из другой 1С, остатков не даёт.
@@ -77,11 +102,16 @@ final class MartStockRows implements ProvidesStockRows
             return [];
         }
 
-        $this->remembered = (function (): array {
+        $this->remembered[$key] = (function (): array {
+            // Под ограничением по категориям условие стоит в самом запросе: чужие строки не читаются вовсе,
+            // а не отбрасываются после чтения. Без ограничения запрос прежний.
+            $scope = CategoryScope::condition('category');
+
             $sql = sprintf(
                 'SELECT sku, product_name, category, warehouse, quantity, reserved, price '
-                    .'FROM %s ORDER BY warehouse, sku',
+                    .'FROM %s%s ORDER BY warehouse, sku',
                 $this->schema->qualifiedName(AnalyticsSchema::TABLE_STOCK),
+                $scope === '' ? '' : ' WHERE '.$scope,
             );
 
             try {
@@ -92,7 +122,10 @@ final class MartStockRows implements ProvidesStockRows
                 return [];
             }
 
-            $departmentOf = $this->departmentByCategory();
+            // Карта «категория → отдел» — справочник устройства сети, а не данные о товарах: ограничение по
+            // категориям ей не нужно, а её собственные запросы к витрине его условия не несут. К ответу идут
+            // только отделы строк, уже отобранных по категориям.
+            $departmentOf = CategoryScope::withoutScope(fn (): array => $this->departmentByCategory());
 
             return array_map(static function (array $row) use ($departmentOf): array {
                 $quantity = (float) ($row['quantity'] ?? 0);
@@ -116,7 +149,7 @@ final class MartStockRows implements ProvidesStockRows
             }, $rows);
         })();
 
-        return $this->remembered;
+        return $this->remembered[$key];
     }
 
     /**
@@ -145,7 +178,8 @@ final class MartStockRows implements ProvidesStockRows
         );
 
         try {
-            $value = $this->clickHouse->readQuery($sql)[0]['updated'] ?? null;
+            // Дата остатков — сведение о самой витрине, общее для всех пользователей и не называющее категорий.
+            $value = CategoryScope::withoutScope(fn (): mixed => $this->clickHouse->readQuery($sql)[0]['updated'] ?? null);
         } catch (Throwable) {
             return null;
         }

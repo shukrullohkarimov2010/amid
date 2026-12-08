@@ -7,7 +7,7 @@
 Amid-AI is a **Local AI Assistant** built with Laravel 12, designed for enterprise use. It provides:
 
 - ✅ **Verified Data**: Numerical responses verified byte-for-byte against tool results
-- ✅ **Access Control**: Row-level security with RBAC (roles/permissions)
+- ✅ **Access Control**: RBAC (roles/permissions) plus per-category data limits; row-level security by department/warehouse is not applied
 - ✅ **Data Leak Prevention**: Automatic detection and blocking of unauthorized data
 - ✅ **HTTPS/TLS 1.3**: All communication encrypted, HSTS enabled
 - ✅ **Audit Logging**: Complete incident tracking for compliance
@@ -104,9 +104,9 @@ Blocks responses containing sensitive data outside user's scope.
 
 #### 5. Authorization (Spatie Permissions)
 - Role-based access control
-- Row-level security
 - Dynamic permissions
-- Scopes (e.g., Moscow sales only)
+- Category limits: a category manager sees only the pinned categories (sales analytics, stock, nomenclature, shortages and dead stock); a role may also be limited to chosen categories
+- Not implemented: row-level security by department or warehouse. The `view_all_sales` and `view_all_warehouses` permissions currently restrict nothing in the chat
 
 ## Monitoring & Observability
 

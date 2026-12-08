@@ -121,7 +121,7 @@
 | B3 | CSRF-защита, rate limiting на login | Breeze встроенная защита | ✅ ГОТОВ |
 | B4 | Роль определяется backend, передаётся параметром | `AccessControlService::canAccessModule()` | ✅ ГОТОВ |
 | B5 | Каждый tool фильтрует по role/user_id | Tools требуют `user_id` параметра | ⚠️ ТРЕБУЕТ ПРОВЕРКИ |
-| B6 | Фильтрация ДО модели | `AccessControlService::applyRowLevelSecurity()` | ✅ ГОТОВ |
+| B6 | Фильтрация ДО модели | `AccessControlService::applyRowLevelSecurity()` есть в коде, но нигде не вызывается: ограничение по отделу и складу не применяется (уточнено 2026-12-08). Действует только ограничение по категориям | ❌ НЕ ПРИМЕНЯЕТСЯ |
 | B7 | Смена прав без изменения промпта | RBAC через `spatie/laravel-permission` | ✅ ГОТОВ |
 | B8 | Санитизация входа, защита от injection | `sanitizeInput()` в AgentService | ⚠️ ТРЕБУЕТ УСИЛЕНИЯ |
 | B9 | Red-team тестирование | ❌ **НЕ ЗАПЛАНИРОВАНО** | ❌ ТРЕБУЕТСЯ |

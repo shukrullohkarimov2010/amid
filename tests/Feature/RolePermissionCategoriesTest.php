@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Models\UserCategory;
 use App\Services\Authorization\CategoryScope;
 use App\Services\Authorization\RoleCategoryAccess;
+use App\Services\Tools\LiveProductSearchTool;
 use App\Services\Tools\NomenclatureTool;
 use Database\Seeders\RoleAndPermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -158,17 +159,22 @@ final class RolePermissionCategoriesTest extends TestCase
         $this->assertNull(RoleCategoryAccess::forRole('marketer', 'module.warehouse'));
     }
 
-    public function test_a_limited_nomenclature_permission_closes_the_unscoped_tool(): void
+    public function test_a_limited_nomenclature_permission_closes_the_unscoped_tool_and_narrows_the_scoped_one(): void
     {
-        $tool = app(NomenclatureTool::class);
+        $unscoped = app(LiveProductSearchTool::class);
+        $scoped = app(NomenclatureTool::class);
         $manager = $this->userWithRole('category-manager');
+        $manager->givePermissionTo('view_all_categories');
 
-        $this->assertTrue($tool->authorized($manager));
+        $this->assertTrue($unscoped->authorized($manager));
+        $this->assertNull($scoped->allowedCategories($manager));
 
         RoleCategoryAccess::sync('category-manager', 'module.nomenclature', ['Молоко']);
 
-        $this->assertFalse($tool->authorized($manager));
-        $this->assertTrue($tool->authorized($this->userWithRole('admin')));
+        $this->assertFalse($unscoped->authorized($manager));
+        $this->assertTrue($scoped->authorized($manager));
+        $this->assertSame(['Молоко'], $scoped->allowedCategories($manager));
+        $this->assertTrue($unscoped->authorized($this->userWithRole('admin')));
     }
 
     public function test_a_role_without_a_limit_removes_it_for_a_user_with_two_roles(): void

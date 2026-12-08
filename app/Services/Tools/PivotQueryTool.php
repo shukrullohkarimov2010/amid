@@ -245,6 +245,20 @@ final class PivotQueryTool extends AnalyticsBaseTool
     private function withBreakdownOfExpandedNames(array $arguments, array $expandedColumns): array
     {
         foreach (array_unique($expandedColumns) as $column) {
+            // Предел строк задавался по числу НАЗВАННЫХ («Туркуаз» — одно), а раскрытых значений больше: без этого
+            // «на каком месте Туркуаз» показывал место одного поставщика из девяти и выдавал его за место всех.
+            $expandedTo = 0;
+
+            foreach ($arguments['filters'] ?? [] as $filter) {
+                if (($filter['column'] ?? null) === $column) {
+                    $expandedTo += count((array) ($filter['value'] ?? $filter['values'] ?? []));
+                }
+            }
+
+            if (isset($arguments['limit']) && (int) $arguments['limit'] < $expandedTo) {
+                $arguments['limit'] = $expandedTo;
+            }
+
             $dimensions = is_array($arguments['dimensions'] ?? null) ? array_values($arguments['dimensions']) : [];
 
             if (in_array($column, $dimensions, true)) {

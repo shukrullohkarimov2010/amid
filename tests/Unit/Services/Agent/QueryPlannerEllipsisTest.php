@@ -129,6 +129,66 @@ class QueryPlannerEllipsisTest extends TestCase
         $this->assertContains('revenue', $worst->arguments['measures']);
     }
 
+    /**
+     * Живой случай: «а по Амид-13?» после вопроса за октябрь отвечалось за последние 90 дней.
+     */
+    public function test_a_new_store_replaces_only_the_store(): void
+    {
+        $plan = $this->follow('выручка Гипермаркет Север за июль 2026', 'а по Гипермаркет Юг?');
+
+        $this->assertNotNull($plan);
+        $this->assertSame('2026-07-01', $plan->arguments['period_start']);
+        $this->assertSame('2026-07-31', $plan->arguments['period_end']);
+        $this->assertSame(
+            [['column' => 'warehouse', 'operator' => 'eq', 'value' => 'Гипермаркет Юг']],
+            array_values(array_filter($plan->arguments['filters'], static fn (array $filter): bool => $filter['column'] === 'warehouse')),
+        );
+    }
+
+    public function test_a_new_product_keeps_the_store_and_the_period(): void
+    {
+        $plan = $this->follow('выручка Гипермаркет Север за июль 2026', 'а по молоку?');
+
+        $this->assertNotNull($plan);
+        $this->assertSame('2026-07-01', $plan->arguments['period_start']);
+        $this->assertContains(['column' => 'warehouse', 'operator' => 'eq', 'value' => 'Гипермаркет Север'], $plan->arguments['filters']);
+        $this->assertContains(['column' => 'product_name', 'operator' => 'word_starts', 'value' => 'молок'], $plan->arguments['filters']);
+    }
+
+    public function test_the_whole_chain_drops_the_store_and_keeps_the_period(): void
+    {
+        foreach (['а по всей сети?', 'а в целом?'] as $reply) {
+            $plan = $this->follow('выручка Гипермаркет Север за июль 2026', $reply);
+
+            $this->assertNotNull($plan, $reply);
+            $this->assertSame('2026-07-01', $plan->arguments['period_start'], $reply);
+            $this->assertArrayNotHasKey('filters', $plan->arguments, $reply);
+        }
+    }
+
+    /**
+     * Решение Q3: новая тема без периода берёт последний названный в разговоре, а не период по умолчанию.
+     */
+    public function test_a_new_question_without_a_period_takes_the_one_named_before(): void
+    {
+        $plan = $this->follow('какая выручка за июль 2026', 'топ 5 товаров по выручке');
+
+        $this->assertNotNull($plan);
+        $this->assertSame('2026-07-01', $plan->arguments['period_start']);
+        $this->assertSame('2026-07-31', $plan->arguments['period_end']);
+        $this->assertArrayNotHasKey('period', $plan->arguments);
+        $this->assertStringContainsString('из прошлого вопроса', $plan->rationale);
+    }
+
+    public function test_a_question_with_its_own_period_or_now_keeps_it(): void
+    {
+        $own = $this->follow('какая выручка за июль 2026', 'топ 5 товаров по выручке за июнь 2026');
+        $now = $this->follow('какая выручка за июль 2026', 'топ 5 товаров по выручке сейчас');
+
+        $this->assertSame('2026-06-01', $own?->arguments['period_start']);
+        $this->assertNotSame('2026-07-01', $now?->arguments['period_start'] ?? null);
+    }
+
     public function test_a_complete_new_question_is_not_a_continuation(): void
     {
         $plan = $this->follow('какая выручка за июль 2026', 'а какая маржа была за июнь 2025');

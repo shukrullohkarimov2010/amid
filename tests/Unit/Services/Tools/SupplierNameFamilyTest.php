@@ -126,6 +126,13 @@ final class SupplierNameFamilyTest extends TestCase
         $this->assertDoesNotMatchRegularExpression('/GROUP BY[^\n]*supplier/u', $sql);
     }
 
+    public function test_a_limit_set_for_one_name_grows_to_the_whole_family(): void
+    {
+        $this->ask('Туркуаз', ['dimensions' => ['supplier'], 'order_by' => 'purchase_amount', 'limit' => 1]);
+
+        $this->assertMatchesRegularExpression('/LIMIT 4(?!\d)/', $this->aggregateSql());
+    }
+
     public function test_an_unknown_supplier_is_still_not_found(): void
     {
         $data = $this->ask('Атлантида');

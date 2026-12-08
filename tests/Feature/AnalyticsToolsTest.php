@@ -369,6 +369,36 @@ class AnalyticsToolsTest extends TestCase
      * обе содержат часть дней. Сравнение «первый к последнему» идёт по полным неделям,
      * а не объявляет обрезок спадом на 60 %.
      */
+    public function test_a_first_week_before_the_loaded_data_is_not_compared(): void
+    {
+        // Живой случай: окно «за 12 месяцев», а данные начинаются 6 сентября. Неделя с 31 августа из одного дня
+        // считалась полной, и ответ объявлял «рост 581%».
+        $this->fakeClickHouse([
+            ['match' => 'min(date) AS first_date', 'rows' => [['first_date' => '2026-09-06', 'last_date' => '2026-09-27', 'rows' => 1000]]],
+            ['match' => 'max(updated_at) AS updated_at', 'rows' => [['updated_at' => '2026-09-27 03:00:00']]],
+            [
+                'match' => 'AS bucket',
+                'rows' => [
+                    ['bucket' => '2026-08-31', 'value' => 345_000.0],
+                    ['bucket' => '2026-09-07', 'value' => 2_290_000.0],
+                    ['bucket' => '2026-09-14', 'value' => 2_300_000.0],
+                    ['bucket' => '2026-09-21', 'value' => 2_355_000.0],
+                ],
+            ],
+        ]);
+
+        $summary = app(TrendAnalysisTool::class)->execute([
+            'measure' => 'quantity',
+            'grain' => 'week',
+            'period_start' => '2025-09-28',
+            'period_end' => '2026-09-27',
+        ])['data']['summary'];
+
+        $this->assertSame(['2026-08-31'], $summary['partial_periods']);
+        $this->assertSame(2_290_000.0, (float) $summary['first_value']);
+        $this->assertLessThan(3.0, abs((float) $summary['change_percent_first_to_last']));
+    }
+
     public function test_partial_weeks_do_not_make_a_fake_decline(): void
     {
         $this->fakeClickHouse([

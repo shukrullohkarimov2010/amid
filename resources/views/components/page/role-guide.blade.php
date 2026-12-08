@@ -9,7 +9,7 @@
     <dl class="mt-4 space-y-3.5">
         @foreach ([
             [\App\Enums\WorkspaceRole::Admin, 'Полный доступ: пользователи, аналитика, подключение к 1С.'],
-            [\App\Enums\WorkspaceRole::CategoryManager, 'Рабочее место категорийного менеджера: аналитика только по закреплённым категориям.'],
+            [\App\Enums\WorkspaceRole::CategoryManager, 'Рабочее место категорийного менеджера: продажи, остатки, номенклатура, нехватка и залежавшееся — только по закреплённым категориям.'],
             [\App\Enums\WorkspaceRole::Client, 'Рабочее место заказчика, только свои данные.'],
             [\App\Enums\WorkspaceRole::Marketer, 'Рабочее место маркетолога и аналитика.'],
             [\App\Enums\WorkspaceRole::FinancialAnalyst, 'Рабочее место финансового аналитика и аналитика.'],

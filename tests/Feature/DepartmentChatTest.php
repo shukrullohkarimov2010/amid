@@ -3,6 +3,7 @@
 use App\Models\ChatRequestLog;
 use App\Models\Department;
 use App\Models\User;
+use Database\Seeders\RoleAndPermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
@@ -118,4 +119,32 @@ test('1C failure prevents an Ollama call and returns a clear error', function ()
 
     Http::assertNotSent(fn (Request $request): bool => str_ends_with($request->url(), '/api/chat'));
     $this->assertDatabaseHas('chat_request_logs', ['user_id' => $user->id, 'department_id' => $department->id, 'entity' => 'stock']);
+});
+
+test('a category limited user cannot read unfiltered department stock or sales', function () {
+    $this->seed(RoleAndPermissionSeeder::class);
+    $department = department('buyers-1c', 'Buyers');
+    $user = User::factory()->create(['department_id' => $department->id]);
+    $user->assignRole('category-manager');
+    $user->assignedCategories()->create(['category' => 'Напитки']);
+    chatResponses([['Item' => 'Widget', 'Quantity' => 12]]);
+
+    foreach (['ask', 'stream'] as $route) {
+        foreach (['stock', 'sales'] as $entity) {
+            $this->actingAs($user, 'sanctum')
+                ->postJson("/api/v1/chat/department/{$route}", ['query' => 'Покажи', 'entity' => $entity])
+                ->assertForbidden();
+        }
+
+        // Сущность, угаданная по вопросу, проверяется так же, как названная явно.
+        $this->actingAs($user, 'sanctum')
+            ->postJson("/api/v1/chat/department/{$route}", ['query' => 'Остатки'])
+            ->assertForbidden();
+    }
+
+    Http::assertNothingSent();
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson('/api/v1/chat/department/ask', ['query' => 'Документы', 'entity' => 'documents'])
+        ->assertOk();
 });

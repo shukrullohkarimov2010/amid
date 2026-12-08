@@ -159,3 +159,39 @@ it('does not invent a place when the name or the ranking cannot be found', funct
     'без названного' => ['на каком месте по выручке'],
     'без слов о месте' => ['сколько закупили у Азизи'],
 ]);
+
+it('asks for the place of a supplier written after the word «поставщик»', function (): void {
+    $plans = membershipPlans('на каком месте поставщик Туркуаз за ноябрь');
+
+    expect($plans)->toHaveCount(2)
+        ->and($plans[0]->arguments['table'])->toBe(AnalyticsSchema::TABLE_PURCHASES)
+        ->and($plans[0]->arguments['filters'])->toBe([['column' => 'supplier', 'operator' => 'eq', 'value' => 'Туркуаз']])
+        ->and($plans[0]->arguments['rank_among'])->toBeTrue()
+        ->and($plans[0]->arguments['period_start'])->toBe($plans[1]->arguments['period_start']);
+});
+
+it('reads a place question after a talk about suppliers as a question about a supplier', function (): void {
+    $assortment = new FakeAssortment;
+    $planner = new QueryPlanner(
+        new IntentClassifier,
+        new SubjectResolver($assortment),
+        new AnalyticsSchema,
+        new PeriodResolver,
+        new FakeDepartments,
+        warehouses: new WarehouseResolver($assortment, new FakeStores),
+        martIsTheSource: static fn (): bool => true,
+    );
+
+    $plans = $planner->planAll('на каком месте Туркуаз', null, 'топ 10 крупных поставщиков');
+
+    expect($plans)->toHaveCount(2)
+        ->and($plans[0]->arguments['dimensions'])->toBe(['supplier'])
+        ->and($plans[0]->arguments['filters'])->toBe([['column' => 'supplier', 'operator' => 'eq', 'value' => 'Туркуаз']]);
+});
+
+it('filters the count of suppliers by the name given as «по названию»', function (): void {
+    $plan = membershipPlans('сколько поставщиков по названию Туркуаз')[0];
+
+    expect($plan->arguments['measures'])->toBe(['suppliers_count'])
+        ->and($plan->arguments['filters'])->toBe([['column' => 'supplier', 'operator' => 'eq', 'value' => 'туркуаз']]);
+});
