@@ -38,7 +38,7 @@ class RankingMeasureGuardTest extends TestCase
     {
         $text = (new RankingMeasureGuard)->ensure("Больше всего продано шоколада — 1 129.\n\n---\n*Источник данных:* база", [$this->units()], false);
 
-        $this->assertStringStartsWith('Рейтинг по количеству проданных единиц за период с 2026-11-02 по 2026-11-15:', $text);
+        $this->assertStringStartsWith('Рейтинг по количеству проданных единиц за период с 02.11.2026 по 15.11.2026:', $text);
         $this->assertStringContainsString('шоколада — 1 129', $text);
     }
 

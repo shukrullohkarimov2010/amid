@@ -49,6 +49,11 @@ final class ChangeExplanationTool extends AnalyticsBaseTool
      */
     private const RECONCILIATION_TOLERANCE = 0.5;
 
+    /**
+     * Какую долю итога базового периода должна составлять позиция, чтобы войти в рейтинг по проценту.
+     */
+    private const RATE_FLOOR_SHARE = 0.0002;
+
     public function definition(): ToolCallDefinition
     {
         return new ToolCallDefinition(
@@ -93,6 +98,17 @@ final class ChangeExplanationTool extends AnalyticsBaseTool
                             ],
                             'required' => ['column', 'value'],
                         ],
+                    ],
+                    'among_top' => [
+                        'type' => 'integer',
+                        'description' => 'Сравнивать только столько первых позиций разреза по показателю за анализируемый период («какая из этих пяти выросла»).',
+                        'minimum' => 2,
+                        'maximum' => 50,
+                    ],
+                    'list_changes' => [
+                        'type' => 'string',
+                        'description' => 'Перечислить все выросшие (up), все упавшие (down) или все позиции (all): «у каких магазинов упала выручка».',
+                        'enum' => ['up', 'down', 'all'],
                     ],
                     'limit' => [
                         'type' => 'integer',
@@ -158,9 +174,19 @@ final class ChangeExplanationTool extends AnalyticsBaseTool
                 ] + $this->sourceMeta($current), 'Данных за оба периода нет');
             }
 
-            $comparison = $this->compare($currentRows, $baselineRows, $measure);
+            $amongTop = max(0, min((int) ($arguments['among_top'] ?? 0), 50));
 
-            return $this->success([
+            if ($amongTop > 0) {
+                uasort($currentRows, static fn (array $a, array $b): int => $b[$measure] <=> $a[$measure]);
+                $currentRows = array_slice($currentRows, 0, $amongTop, true);
+                $baselineRows = array_intersect_key($baselineRows, $currentRows);
+            }
+
+            $comparison = $this->compare($currentRows, $baselineRows, $measure);
+            $rates = $this->rateRankings($comparison, $limit);
+            $listed = $this->listedChanges($comparison, (string) ($arguments['list_changes'] ?? ''), $current, $baseline, $dimension, $limit, $rates);
+
+            return $this->success(($listed === null ? [] : ['answer_appendix' => $listed]) + [
                 'measure' => $measure,
                 'measure_label' => $this->schema->measure($table, $measure)['label'],
                 'unit' => $this->schema->measure($table, $measure)['unit'],
@@ -183,9 +209,155 @@ final class ChangeExplanationTool extends AnalyticsBaseTool
                     : null,
                 'top_growth_drivers' => array_slice($comparison['growth'], 0, $limit),
                 'top_decline_drivers' => array_slice($comparison['decline'], 0, $limit),
-                'conclusion' => $this->conclusion($comparison, $measure, $dimension, $limit),
+            ] + $rates + [
+                'conclusion' => $amongTop > 0
+                    ? $this->amongTopConclusion($comparison, $amongTop)
+                    : $this->conclusion($comparison, $measure, $dimension, $limit),
             ] + $this->withComparisonNote($this->sourceMeta($current), $current, $baseline, $baselineNamed), 'Изменение разложено на составляющие');
         });
+    }
+
+    /**
+     * Рейтинги по темпу изменения — в процентах, а не в рублях.
+     *
+     * «Быстрее всего растёт» спрашивает про проценты, а рейтинг вкладов сортирует рубли: модель собирала процентный рейтинг
+     * из пятнадцати строк вкладов сама и пропускала позиции (в ответе «быстрее всех» стояло +171%, когда в тех же строках было +450%).
+     * Позиции с малой базой дают огромные проценты от копеек, поэтому в рейтинг входят только те, чья величина в базовом периоде
+     * не меньше доли от итога базового периода — порог назван в ответе.
+     *
+     * @param  array{totals: array<string, mixed>, growth: list<array<string, mixed>>, decline: list<array<string, mixed>>}  $comparison
+     * @return array<string, mixed>
+     */
+    private function rateRankings(array $comparison, int $limit): array
+    {
+        $floor = round(max(0.0, (float) $comparison['totals']['baseline']) * self::RATE_FLOOR_SHARE, 2);
+
+        $eligible = static fn (array $item): bool => $item['change_percent'] !== null && (float) $item['baseline'] > 0.0 && (float) $item['baseline'] >= $floor;
+
+        $growth = array_values(array_filter($comparison['growth'], $eligible));
+        $decline = array_values(array_filter($comparison['decline'], $eligible));
+
+        usort($growth, static fn (array $a, array $b): int => $b['change_percent'] <=> $a['change_percent']);
+        usort($decline, static fn (array $a, array $b): int => $a['change_percent'] <=> $b['change_percent']);
+
+        return [
+            'top_growth_rates' => array_slice($growth, 0, $limit),
+            'top_decline_rates' => array_slice($decline, 0, $limit),
+            'rate_floor' => [
+                'baseline_min' => $floor,
+                'note' => sprintf(
+                    'В рейтинги по проценту (top_growth_rates, top_decline_rates) входят только позиции, у которых в базовом периоде было не меньше %s: рост от малой базы даёт огромные проценты и ничего не говорит о размере. Этот порог назови в ответе, если приводишь проценты.',
+                    number_format($floor, 2, ',', ' '),
+                ),
+            ],
+        ];
+    }
+
+    /**
+     * «Какая из них выросла больше всего»: ответ — названная позиция, а не изменение их суммы.
+     *
+     * Общий вывод начинался с итога («показатель снизился»), и ответом становилось «не вырос, а снизился».
+     *
+     * @param  array{totals: array<string, mixed>, growth: list<array<string, mixed>>, decline: list<array<string, mixed>>}  $comparison
+     */
+    private function amongTopConclusion(array $comparison, int $amongTop): string
+    {
+        $describe = static fn (array $item): string => sprintf(
+            '«%s» (%s%s%s)',
+            $item['item'],
+            $item['change_absolute'] > 0 ? '+' : '',
+            number_format((float) $item['change_absolute'], 2, ',', ' '),
+            $item['change_percent'] === null ? '' : ', '.($item['change_absolute'] > 0 ? '+' : '').str_replace('.', ',', (string) $item['change_percent']).'%',
+        );
+        $growth = $comparison['growth'][0] ?? null;
+        $decline = $comparison['decline'][0] ?? null;
+
+        return trim(sprintf(
+            'Среди первых %d позиций за анализируемый период %s%s Выросли: %d, снизились: %d.',
+            $amongTop,
+            $growth === null ? 'ни одна не выросла.' : 'больше всего выросла '.$describe($growth).'.',
+            $decline === null ? '' : ' Сильнее всего снизилась '.$describe($decline).'.',
+            count($comparison['growth']),
+            count($comparison['decline']),
+        ));
+    }
+
+    /**
+     * Полный перечень изменений: на «у каких магазинов упала выручка» модель называла три из шестнадцати.
+     *
+     * @param  array{totals: array<string, mixed>, growth: list<array<string, mixed>>, decline: list<array<string, mixed>>}  $comparison
+     * @param  array{start: string, end: string, label: string, days: int}  $current
+     * @param  array{start: string, end: string, label: string, days: int}  $baseline
+     * @param  array<string, mixed>  $rates  рейтинги по проценту (rateRankings)
+     */
+    private function listedChanges(array $comparison, string $which, array $current, array $baseline, string $dimension, int $limit = 10, array $rates = []): ?string
+    {
+        $items = match ($which) {
+            'up' => $comparison['growth'],
+            'down' => $comparison['decline'],
+            'all' => [...$comparison['growth'], ...array_reverse($comparison['decline'])],
+            // Верх рейтинга длиной в названное число: «какие 5 товаров выросли сильнее всего» называли тремя.
+            'top_up' => array_slice($comparison['growth'], 0, $limit),
+            'top_down' => array_slice($comparison['decline'], 0, $limit),
+            'top_rate_up' => (array) ($rates['top_growth_rates'] ?? []),
+            'top_rate_down' => (array) ($rates['top_decline_rates'] ?? []),
+            default => null,
+        };
+
+        if ($items === null) {
+            return null;
+        }
+
+        $span = static fn (array $period): string => date('d.m', (int) strtotime($period['start'])).'–'.date('d.m.Y', (int) strtotime($period['end']));
+        $money = static fn (float $value): string => number_format($value, 2, ',', ' ');
+        $what = match ($dimension) {
+            'warehouse' => 'магазинов',
+            'category' => 'категорий',
+            default => 'позиций',
+        };
+        $floor = $this->money((float) ($rates['rate_floor']['baseline_min'] ?? 0));
+        $title = str_starts_with($which, 'top_')
+            ? sprintf(
+                '*%s (%d)* (%s → %s)%s',
+                match ($which) {
+                    'top_up' => 'Сильнее всего выросли, по сумме изменения',
+                    'top_down' => 'Сильнее всего снизились, по сумме изменения',
+                    'top_rate_up' => 'Быстрее всего выросли, по проценту',
+                    default => 'Быстрее всего снизились, по проценту',
+                },
+                count($items),
+                $span($baseline),
+                $span($current),
+                str_starts_with($which, 'top_rate') ? sprintf('; в рейтинг входят позиции, у которых в базовом периоде было не меньше %s', $floor) : '',
+            )
+            : sprintf(
+                '*%s %s: %d* (%s → %s)',
+                match ($which) {
+                    'up' => 'Выросло',
+                    'down' => 'Снизилось',
+                    default => 'Изменение',
+                },
+                $what,
+                count($items),
+                $span($baseline),
+                $span($current),
+            );
+
+        $lines = array_map(static fn (array $item): string => sprintf(
+            '- %s: %s → %s (%s%s%s)',
+            $item['item'],
+            $money((float) $item['baseline']),
+            $money((float) $item['current']),
+            $item['change_absolute'] > 0 ? '+' : '',
+            $money((float) $item['change_absolute']),
+            $item['change_percent'] === null ? '' : ', '.($item['change_absolute'] > 0 ? '+' : '').str_replace('.', ',', (string) $item['change_percent']).'%',
+        ), array_slice($items, 0, 30));
+
+        if (count($items) > 30) {
+            $lines[] = 'и ещё '.(count($items) - 30);
+        }
+
+        return implode("\n", [$title, ...$lines]);
     }
 
     /**
@@ -281,8 +453,9 @@ final class ChangeExplanationTool extends AnalyticsBaseTool
         foreach ($this->fetch($sql) as $row) {
             $item = (string) ($row['item'] ?? '');
 
+            // Продажи без названия категории входят в итог: пропуск давал «+1,99%» вместо «+2,01%».
             if ($item === '') {
-                continue;
+                $item = $dimension === 'category' ? 'Без категории' : 'Без названия';
             }
 
             $aggregated[$item] = [
@@ -431,6 +604,18 @@ final class ChangeExplanationTool extends AnalyticsBaseTool
             'effects_sum' => Metrics::round($sum, 2),
             'total_change' => Metrics::round($totalChange, 2),
             'reconciled' => $reconciled,
+            // Все пять составляющих одной строкой: по частям (цена, новые, структура) модель теряла объём и выбывшие позиции.
+            'breakdown_text' => $reconciled
+                ? sprintf(
+                    'Изменение %s складывается из пяти составляющих: цена %s; объём %s; структура %s; новые позиции %s; выбывшие позиции %s.',
+                    $this->signed($totalChange),
+                    $this->signed($priceEffect),
+                    $this->signed($volumeEffect),
+                    $this->signed($mixEffect),
+                    $this->signed($newEffect),
+                    $this->signed($lostEffect),
+                )
+                : null,
             'not_comparable_items' => $notComparable,
             'interpretation' => $reconciled
                 ? 'Эффект цены — изменение средней цены при прежних объёмах. Эффект объёма — изменение '
@@ -439,6 +624,18 @@ final class ChangeExplanationTool extends AnalyticsBaseTool
                 : 'ВНИМАНИЕ: раскладка не сошлась с общим изменением. Не приводи её пользователю как точную, '
                     .'ограничься общими цифрами изменения.',
         ];
+    }
+
+    private function money(float $value): string
+    {
+        return number_format($value, 2, ',', ' ');
+    }
+
+    private function signed(float $value): string
+    {
+        $rounded = Metrics::round($value, 2);
+
+        return ($rounded > 0 ? '+' : ($rounded < 0 ? '−' : '')).number_format(abs($rounded), 2, ',', ' ');
     }
 
     /**

@@ -128,6 +128,109 @@ final class DerivedArithmeticTest extends TestCase
     }
 
     /**
+     * «Во сколько выручка по бухгалтерии отличается от выручки по чекам»: два итога из двух таблиц, большее делится на меньшее.
+     */
+    public function test_it_prepares_a_ratio_between_two_tables(): void
+    {
+        $args = $this->arithmetic->forQuestion(
+            'какая выручка по бухгалтерии в ноябре и во сколько она отличается от выручки по чекам',
+            [
+                $this->sourceCall('ledger', 'ledger_revenue', 'Выручка по проводкам', 74025975.21),
+                $this->sourceCall('sales', 'revenue', 'Выручка', 114137731.14),
+            ],
+        );
+
+        $this->assertNotNull($args);
+        $this->assertSame('a / b', $args['expression']);
+        $this->assertSame(['a' => 114137731.14, 'b' => 74025975.21], $args['values']);
+        $this->assertStringContainsString('больше', $args['purpose']);
+    }
+
+    /**
+     * «Как она соотносится с выручкой по чекам»: доля первого итога (проводки) в втором (чеки), в процентах.
+     */
+    public function test_it_prepares_a_share_for_a_question_about_how_two_tables_relate(): void
+    {
+        $args = $this->arithmetic->forQuestion(
+            'какая выручка по бухгалтерии за октябрь и как она соотносится с выручкой по чекам',
+            [
+                $this->sourceCall('ledger', 'ledger_revenue', 'Выручка по проводкам', 75959169.42),
+                $this->sourceCall('sales', 'revenue', 'Выручка', 111891331.62),
+            ],
+        );
+
+        $this->assertNotNull($args);
+        $this->assertSame('a / b * 100', $args['expression']);
+        $this->assertSame(['a' => 75959169.42, 'b' => 111891331.62], $args['values']);
+    }
+
+    public function test_it_prepares_a_difference_between_two_tables(): void
+    {
+        $args = $this->arithmetic->forQuestion(
+            'на сколько выручка по бухгалтерии отличается от выручки по чекам',
+            [
+                $this->sourceCall('ledger', 'ledger_revenue', 'Выручка по проводкам', 74025975.21),
+                $this->sourceCall('sales', 'revenue', 'Выручка', 114137731.14),
+            ],
+        );
+
+        $this->assertNotNull($args);
+        $this->assertSame('a - b', $args['expression']);
+        $this->assertSame(['a' => 114137731.14, 'b' => 74025975.21], $args['values']);
+    }
+
+    /**
+     * «Сколько это от закупок»: доля первого итога (оплаты) от второго (закупки), в процентах.
+     */
+    public function test_it_prepares_a_share_of_one_table_in_another(): void
+    {
+        $args = $this->arithmetic->forQuestion(
+            'сколько мы заплатили контрагентам с расчётного счёта в ноябре и сколько это от закупок за ноябрь',
+            [
+                $this->sourceCall('supplier_payments', 'paid_amount', 'Сумма оплат', 7268041.11),
+                $this->sourceCall('purchases', 'purchase_amount', 'Сумма закупок', 48000000.0),
+            ],
+        );
+
+        $this->assertNotNull($args);
+        $this->assertSame('a / b * 100', $args['expression']);
+        $this->assertSame(['a' => 7268041.11, 'b' => 48000000.0], $args['values']);
+    }
+
+    /**
+     * Два итога одной таблицы — не два источника: так считается «на сколько выручка больше маржи», и это другой путь.
+     */
+    public function test_two_totals_of_one_table_are_not_two_sources(): void
+    {
+        $args = $this->arithmetic->forQuestion(
+            'на сколько выручка по бухгалтерии отличается от выручки по чекам',
+            [
+                $this->sourceCall('sales', 'revenue', 'Выручка', 114137731.14),
+                $this->sourceCall('sales', 'revenue', 'Выручка', 100.0),
+            ],
+        );
+
+        $this->assertNull($args);
+    }
+
+    private function sourceCall(string $table, string $measure, string $label, float $total): ToolCall
+    {
+        return new ToolCall(
+            id: 'source-'.$table,
+            name: 'run_pivot_query',
+            arguments: ['table' => $table, 'measures' => [$measure]],
+            result: [
+                'success' => true,
+                'data' => [
+                    'measures' => [$measure => ['label' => $label, 'unit' => 'RUB']],
+                    'dimensions' => [],
+                    'totals' => [$measure => $total],
+                ],
+            ],
+        );
+    }
+
+    /**
      * @param  array<string, float>  $totals
      */
     private function pivotCall(array $totals = ['revenue' => 108552644.56, 'margin' => 26295637.24]): ToolCall

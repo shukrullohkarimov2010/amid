@@ -91,6 +91,58 @@ final class WidgetPolishTest extends TestCase
         $this->assertContains(33_391_037.63, $chart['datasets'][0]['data'], 'Точка остаётся на графике: данные не выбрасываются.');
     }
 
+    public function test_change_cards_are_counted_between_complete_steps_only(): void
+    {
+        $weeks = [
+            ['date' => '2026-10-26', 'revenue' => 4_000_000.0, 'change_absolute' => 0.0, 'change_percent' => 0.0],
+            ['date' => '2026-11-02', 'revenue' => 26_000_000.0, 'change_absolute' => 22_000_000.0, 'change_percent' => 550.0],
+            ['date' => '2026-11-09', 'revenue' => 26_500_000.0, 'change_absolute' => 500_000.0, 'change_percent' => 1.9],
+            ['date' => '2026-11-16', 'revenue' => 25_500_000.0, 'change_absolute' => -1_000_000.0, 'change_percent' => -3.8],
+            ['date' => '2026-11-23', 'revenue' => 26_000_000.0, 'change_absolute' => 500_000.0, 'change_percent' => 2.0],
+        ];
+
+        $panel = $this->panel($weeks, ['summary' => ['partial_periods' => ['2026-10-26']]]);
+        $cards = array_values(array_filter($panel, static fn (array $widget): bool => in_array($widget['type'], ['kpi', 'kpi-sparkline'], true)));
+        $byTitle = [];
+
+        foreach ($cards as $card) {
+            $byTitle[$card['title']] = $card;
+        }
+
+        $this->assertSame(108_000_000.0, $byTitle['Выручка']['value'], 'Итог выручки берётся по всему ряду, неполная неделя в него входит.');
+        $this->assertSame(0.0, $byTitle['Изменение']['value'], 'Изменение между полными неделями: 22 000 000 к неполной неделе в него не входит (500 000 − 1 000 000 + 500 000).');
+        $this->assertLessThan(10.0, $byTitle['Изменение, %']['value'], 'Максимум изменения — по полным неделям, а не 550 % от неполной.');
+    }
+
+    public function test_the_table_leaves_changes_over_partial_weeks_empty_and_sums_the_rest(): void
+    {
+        $weeks = [
+            ['date' => '2026-08-31', 'revenue' => 3_500_000.0, 'change_absolute' => 0.0, 'change_percent' => 0.0],
+            ['date' => '2026-09-07', 'revenue' => 22_800_000.0, 'change_absolute' => 19_300_000.0, 'change_percent' => 551.0],
+            ['date' => '2026-09-14', 'revenue' => 23_500_000.0, 'change_absolute' => 700_000.0, 'change_percent' => 3.1],
+            ['date' => '2026-09-21', 'revenue' => 24_800_000.0, 'change_absolute' => 1_300_000.0, 'change_percent' => 5.5],
+            ['date' => '2026-09-28', 'revenue' => 16_200_000.0, 'change_absolute' => -8_600_000.0, 'change_percent' => -34.7],
+        ];
+
+        $panel = $this->panel($weeks, ['summary' => ['partial_periods' => ['2026-08-31', '2026-09-28']]]);
+        $table = $this->widget($panel, 'heat-table');
+
+        $this->assertNotNull($table);
+        $byDate = [];
+
+        foreach ($table['rows'] as $row) {
+            $byDate[$row['date']] = $row;
+        }
+
+        $this->assertNull($byDate['31.08.2026']['change_absolute']);
+        $this->assertNull($byDate['07.09.2026']['change_percent'], 'Изменение к неполной неделе не показывается.');
+        $this->assertSame(700_000.0, $byDate['14.09.2026']['change_absolute']);
+        $this->assertNull($byDate['28.09.2026']['change_absolute'], 'Изменение неполной недели не показывается.');
+        $this->assertSame(2_000_000.0, $table['footer']['change_absolute'], 'Итог изменений — по полным неделям: 700 000 + 1 300 000.');
+        $this->assertSame(90_800_000.0, $table['footer']['revenue'], 'Итог выручки — по всему ряду.');
+        $this->assertStringContainsString('изменение к ним и от них не считается', $table['partial_note']);
+    }
+
     public function test_dates_are_written_in_russian_not_as_in_the_database(): void
     {
         $panel = $this->panel($this->months());

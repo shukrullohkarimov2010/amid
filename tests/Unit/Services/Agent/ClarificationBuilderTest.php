@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Tests\Unit\Services\Agent;
 
+use App\Contracts\LLMDriver;
+use App\DTO\LLMResponse;
 use App\Services\Agent\ClarificationBuilder;
 use App\Services\Agent\IntentClassifier;
 use App\Services\Agent\QueryPlanner;
@@ -77,6 +79,60 @@ final class ClarificationBuilderTest extends TestCase
                 $this->assertNotSame(mb_strtolower($question), mb_strtolower($option), 'Вариант повторяет вопрос.');
             }
         }
+    }
+
+    /**
+     * @param  list<string>  $questions
+     */
+    private function proposing(array $questions): ClarificationBuilder
+    {
+        $llm = new class($questions) implements LLMDriver
+        {
+            public function __construct(private readonly array $questions) {}
+
+            public function chat(array $messages, array $tools = [], array $options = []): LLMResponse
+            {
+                return new LLMResponse(content: json_encode(['questions' => $this->questions], JSON_UNESCAPED_UNICODE), toolCalls: []);
+            }
+
+            public function embed(string $text): array
+            {
+                return [];
+            }
+
+            public function stream(array $messages, array $tools = []): iterable
+            {
+                yield '';
+            }
+        };
+
+        return new ClarificationBuilder($this->planner, new FakeAssortment(warehouses: ['Гипермаркет Омск Северный']), $llm);
+    }
+
+    public function test_the_options_follow_the_question_instead_of_the_same_four(): void
+    {
+        $clarification = $this->proposing([
+            'Маржа по категориям за прошлый месяц',
+            'Выручка по дням недели за прошлый месяц',
+            'Средний чек по магазинам за прошлый месяц',
+            'Выручка по неделям за прошлый месяц',
+        ])->forMisunderstood('как у нас вообще дела идут');
+
+        $this->assertSame('Маржа по категориям за прошлый месяц', $clarification['options'][0]);
+        $this->assertCount(4, $clarification['options']);
+    }
+
+    public function test_a_proposal_about_a_store_the_person_never_named_is_dropped(): void
+    {
+        $clarification = $this->proposing(['Выручка магазина Гипермаркет Омск Северный за прошлый месяц'])
+            ->forMisunderstood('как у нас вообще дела идут');
+
+        $this->assertNotContains('Выручка магазина Гипермаркет Омск Северный за прошлый месяц', $clarification['options']);
+    }
+
+    public function test_an_unreadable_proposal_leaves_the_templates(): void
+    {
+        $this->assertContains('Выручка за прошлый месяц', $this->proposing([])->forMisunderstood('помоги с отчётом')['options']);
     }
 
     public function test_the_period_the_person_named_is_kept_in_the_options(): void

@@ -116,7 +116,7 @@ final class StoreByMonthPlanningTest extends TestCase
         ], $plan->arguments);
     }
 
-    public function test_two_month_store_growth_question_is_unchanged(): void
+    public function test_two_month_store_growth_question_returns_a_short_ranked_top(): void
     {
         $plan = $this->onlyPlan('какой магазин показал самый большой рост выручки в ноябре к октябрю');
 
@@ -124,7 +124,8 @@ final class StoreByMonthPlanningTest extends TestCase
         $this->assertSame('warehouse', $plan->arguments['dimension']);
         $this->assertSame('2026-11-01', $plan->arguments['period_start']);
         $this->assertSame('2026-10-01', $plan->arguments['baseline_start']);
-        $this->assertSame(15, $plan->arguments['limit']);
+        $this->assertSame(5, $plan->arguments['limit']);
+        $this->assertSame('top_up', $plan->arguments['list_changes']);
     }
 
     public function test_two_named_months_without_dimension_still_go_to_the_month_series_pivot(): void

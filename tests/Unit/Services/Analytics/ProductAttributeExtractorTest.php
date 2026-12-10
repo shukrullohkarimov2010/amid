@@ -101,4 +101,49 @@ class ProductAttributeExtractorTest extends TestCase
     {
         $this->assertNull($this->extractor->extract('Стеллаж 2024 л')['volume']);
     }
+
+    /**
+     * «Сливочный» — не слива, а киви и алоэ — вкусы.
+     */
+    public function test_cream_is_not_plum_and_juice_flavours_are_known(): void
+    {
+        $this->assertNull($this->extractor->extract('Йогурт Милава сливочный 200 г')['flavour']);
+        $this->assertSame('слива', $this->extractor->extract('Сок Заря сливовый 1 л')['flavour']);
+        $this->assertSame('киви', $this->extractor->extract('Сок Тропик 1л Киви')['flavour']);
+        $this->assertSame('алоэ', $this->extractor->extract('Напиток Амид 500мл Алоэ Вера')['flavour']);
+    }
+
+    /**
+     * Кавычки в наименовании есть далеко не у всех: марка без них стоит между видом товара и размером.
+     */
+    public function test_a_brand_without_quotes_is_read_from_between_the_kind_and_the_size(): void
+    {
+        $this->assertSame('Добрый', $this->extractor->extract('Сок Добрый 1л Мультифрукт т/п .')['brand']);
+        $this->assertSame('Нури Зулол', $this->extractor->extract('Сок Нури Зулол 1л Вишневый т/п .')['brand']);
+        $this->assertSame('Коррект', $this->extractor->extract('Молоко Коррект 930мл 3,2%')['brand']);
+        $this->assertSame('Бон Аква', $this->extractor->extract('Вода питьевая Бон Аква 1,5л')['brand']);
+        // Кавычки по-прежнему главнее порядка слов.
+        $this->assertSame('Криница', $this->extractor->extract('Лимонад «Криница» 1л')['brand']);
+    }
+
+    /**
+     * Без размера или без слов перед ним границы марки нет — это null, а не первое попавшееся слово.
+     */
+    public function test_no_brand_is_invented_when_the_name_gives_no_boundary(): void
+    {
+        $this->assertNull($this->extractor->extract('Сок яблочный 1л')['brand']);
+        $this->assertNull($this->extractor->extract('Молоко пастеризованное 1л')['brand']);
+        $this->assertNull($this->extractor->extract('Хлеб белый')['brand']);
+        // Слово после размера — вариант, а не марка.
+        $this->assertNull($this->extractor->extract('Вода 0,5 л Родник')['brand']);
+    }
+
+    /**
+     * «Сок Добрый» — это вид «сок» с маркой «Добрый», а не особый «вид» товара.
+     */
+    public function test_a_capitalised_word_before_the_size_is_a_brand_not_part_of_the_kind(): void
+    {
+        $this->assertSame('Сок', $this->extractor->extract('Сок Добрый 1л Мультифрукт т/п')['kind']);
+        $this->assertSame('Сок яблочный', $this->extractor->extract('Сок яблочный Добрый 1л')['kind']);
+    }
 }

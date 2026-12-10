@@ -85,6 +85,12 @@ final class PriceChangeTool extends AnalyticsBaseTool implements RequiresGrounde
                         'description' => 'Что показать: up — подорожавшее, down — подешевевшее, both — и то и другое.',
                         'enum' => ['up', 'down', 'both'],
                     ],
+                    'min_change_percent' => [
+                        'type' => 'number',
+                        'description' => 'Порог изменения цены в процентах: «подорожало больше чем на 20%». '
+                            .'Число позиций, изменившихся сильнее порога, приходит готовым в threshold.',
+                        'minimum' => 0,
+                    ],
                     'limit' => [
                         'type' => 'integer',
                         'description' => 'Сколько позиций с каждой стороны (по умолчанию '.self::DEFAULT_TOP
@@ -151,8 +157,15 @@ final class PriceChangeTool extends AnalyticsBaseTool implements RequiresGrounde
             $risen = array_slice($changes, 0, $limit);
             $fallen = array_slice(array_reverse($changes), 0, $limit);
 
+            // «Сколько товаров подорожало» — это число, а не самый подорожавший: оба счёта готовы заранее.
+            $rose = count(array_filter($changes, static fn (array $change): bool => $change['price_change_percent'] > 0));
+            $dropped = count(array_filter($changes, static fn (array $change): bool => $change['price_change_percent'] < 0));
+
             $data = [
                 'compared' => count($changes),
+                'risen_count' => $rose,
+                'fallen_count' => $dropped,
+                'unchanged_count' => count($changes) - $rose - $dropped,
                 'period' => ['start' => $period['start'], 'end' => $period['end'], 'label' => $period['label']],
                 'previous_period' => [
                     'start' => $previous['start'],
@@ -164,6 +177,25 @@ final class PriceChangeTool extends AnalyticsBaseTool implements RequiresGrounde
                     .'Она меняется и от структуры продаж внутри позиции — например, когда '
                     .'кончилась скидка или чаще стала уходить крупная фасовка.',
             ];
+
+            $minChange = is_numeric($arguments['min_change_percent'] ?? null) ? max(0.0, (float) $arguments['min_change_percent']) : null;
+            $thresholdSentence = '';
+
+            if ($minChange !== null) {
+                $overRisen = count(array_filter($changes, static fn (array $change): bool => $change['price_change_percent'] > $minChange));
+                $overFallen = count(array_filter($changes, static fn (array $change): bool => $change['price_change_percent'] < -$minChange));
+                $data['threshold'] = ['min_change_percent' => $minChange, 'risen_count' => $overRisen, 'fallen_count' => $overFallen];
+
+                $label = rtrim(rtrim(number_format($minChange, 2, ',', ' '), '0'), ',');
+                $thresholdSentence = sprintf(
+                    'Подорожало больше чем на %s%%: %d позиций, подешевело больше чем на %s%%: %d (из %d сравнённых). ',
+                    $label,
+                    $overRisen,
+                    $label,
+                    $overFallen,
+                    count($changes),
+                );
+            }
 
             if ($direction !== 'down') {
                 $data['risen'] = $risen;
@@ -183,10 +215,13 @@ final class PriceChangeTool extends AnalyticsBaseTool implements RequiresGrounde
                 return $this->success($data + $this->sourceMeta($period), $data['conclusion']);
             }
 
-            $data['conclusion'] = sprintf(
-                'Сравнено %d позиций. Сильнее всего подорожала «%s»: %s → %s ₽ (%+.2f%%). '
+            $data['conclusion'] = $thresholdSentence.sprintf(
+                'Сравнено %d позиций: подорожало %d, подешевело %d, без изменения %d. Сильнее всего подорожала «%s»: %s → %s ₽ (%+.2f%%). '
                     .'Сильнее всего подешевела «%s»: %s → %s ₽ (%+.2f%%).',
                 count($changes),
+                $rose,
+                $dropped,
+                count($changes) - $rose - $dropped,
                 $risen[0]['product_name'],
                 $risen[0]['price_before'],
                 $risen[0]['price_now'],
@@ -277,15 +312,18 @@ final class PriceChangeTool extends AnalyticsBaseTool implements RequiresGrounde
         $prices = [];
 
         foreach ($this->fetch($sql) as $row) {
-            $quantity = $this->floatOrZero($row['sold_quantity'] ?? null);
+            // Цена — частное двух сумм: округлять их до копеек нельзя, весовой товар (килограммы с тремя знаками) сдвигает цену.
+            $quantity = is_numeric($row['sold_quantity'] ?? null) ? (float) $row['sold_quantity'] : 0.0;
 
             if ($quantity <= 0.0) {
                 continue;
             }
 
+            $revenue = is_numeric($row['sold_revenue'] ?? null) ? (float) $row['sold_revenue'] : 0.0;
+
             $prices[(string) $row['sku']] = [
                 'name' => (string) ($row['title'] ?? ''),
-                'price' => $this->floatOrZero($row['sold_revenue'] ?? null) / $quantity,
+                'price' => $revenue / $quantity,
                 'quantity' => $quantity,
             ];
         }

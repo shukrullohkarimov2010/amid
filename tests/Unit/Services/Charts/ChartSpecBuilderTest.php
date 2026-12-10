@@ -29,6 +29,17 @@ class ChartSpecBuilderTest extends TestCase
         ]);
     }
 
+    public function test_the_row_number_is_not_drawn_as_a_measure_next_to_revenue(): void
+    {
+        $spec = $this->specFor([
+            ['name_label' => 'Мясо говядина СП', 'rank' => 1, 'revenue' => 8335071.04],
+            ['name_label' => 'Колбаса полукопченая', 'rank' => 2, 'revenue' => 2617701.07],
+            ['name_label' => 'Торты (все) СП', 'rank' => 3, 'revenue' => 2160144.07],
+        ]);
+
+        $this->assertSame(['revenue'], array_column($spec['datasets'], 'label'));
+    }
+
     /**
      * Инструмент сам называет, что рисовать и чем подписывать.
      *

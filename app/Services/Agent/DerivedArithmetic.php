@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Agent;
 
 use App\DTO\ToolCall;
+use App\Services\Analytics\AnalyticsSchema;
 
 /**
  * Разность и отношение показателей считает инструмент, а не модель.
@@ -73,6 +74,13 @@ final class DerivedArithmetic
             return $percentOf;
         }
 
+        // «Во сколько выручка по бухгалтерии отличается от выручки по чекам», «сколько это от закупок»: два итога из двух таблиц.
+        $betweenSources = $this->betweenTwoSources($q, $toolCalls);
+
+        if ($betweenSources !== null) {
+            return $betweenSources;
+        }
+
         $operator = match (true) {
             $this->mentions($q, self::RATIO_PHRASES) => '/',
             $this->mentions($q, self::DIFFERENCE_PHRASES) => '-',
@@ -124,6 +132,92 @@ final class DerivedArithmetic
                     : 'отношение показателя «%s» к показателю «%s»',
                 $first['label'],
                 $second['label'],
+            ),
+        ];
+    }
+
+    /**
+     * Разность, отношение или доля двух итогов, взятых из разных таблиц: учёта бухгалтера и чеков, оплат и закупок.
+     *
+     * Каждый итог — результат своего запроса без разрезов, поэтому оба лежат в данных, а считает их инструмент. Разность
+     * и отношение берутся от большего к меньшему — знак при двух разных учётах только запутал бы, а какой из них больше,
+     * названо в подписи. Доля — первый итог от второго: порядок задан порядком планов, оплаты идут раньше закупок.
+     *
+     * @param  array<int, ToolCall>  $toolCalls
+     * @return array{expression: string, values: array<string, float>, purpose: string}|null
+     */
+    private function betweenTwoSources(string $q, array $toolCalls): ?array
+    {
+        $operator = match (true) {
+            preg_match('/сколько\s+(?:это|составля\p{L}*)\s+(?:в\s+процентах\s+)?от\s|какую\s+долю|какая\s+доля|какой\s+процент|в\s+процентах\s+от\s|процент\p{L}*\s+от\s|соотнос\p{L}*\s+(?:с|к)\s|соотношени\p{L}*/u', $q) === 1 => '%',
+            $this->mentions($q, self::RATIO_PHRASES) || preg_match('/во\s+сколько\s+(?:\p{L}+\s+){0,2}отлича/u', $q) === 1 => '/',
+            $this->mentions($q, self::DIFFERENCE_PHRASES) || str_contains($q, 'отлича') => '-',
+            default => null,
+        };
+
+        if ($operator === null) {
+            return null;
+        }
+
+        $sources = [];
+
+        foreach ($toolCalls as $call) {
+            $data = $call->name === 'run_pivot_query' && is_array($call->result) ? ($call->result['data'] ?? null) : null;
+
+            if (! is_array($data) || ($data['dimensions'] ?? []) !== [] || ! is_array($data['totals'] ?? null) || ! is_array($data['measures'] ?? null)) {
+                continue;
+            }
+
+            $key = array_key_first($data['measures']);
+            $description = $key === null ? null : $data['measures'][$key];
+            $value = $key === null ? null : ($data['totals'][$key] ?? null);
+
+            if (! is_array($description) || ! is_numeric($value)) {
+                continue;
+            }
+
+            $table = (string) ($call->arguments['table'] ?? AnalyticsSchema::TABLE_SALES);
+            $schema = new AnalyticsSchema;
+
+            $sources[] = [
+                'table' => $table,
+                'label' => sprintf('%s, %s', $description['label'] ?? $key, $schema->hasTable($table) ? mb_strtolower((string) ($schema->table($table)['label'] ?? $table)) : $table),
+                'unit' => (string) ($description['unit'] ?? ''),
+                'value' => (float) $value,
+            ];
+        }
+
+        if (count($sources) < 2) {
+            return null;
+        }
+
+        [$first, $second] = array_slice($sources, -2);
+
+        if ($first['table'] === $second['table'] || $first['unit'] !== $second['unit']) {
+            return null;
+        }
+
+        if ($operator === '%') {
+            return $second['value'] === 0.0 ? null : [
+                'expression' => 'a / b * 100',
+                'values' => ['a' => $first['value'], 'b' => $second['value']],
+                'purpose' => sprintf('доля «%s» от «%s», в процентах', $first['label'], $second['label']),
+            ];
+        }
+
+        [$larger, $smaller] = $first['value'] >= $second['value'] ? [$first, $second] : [$second, $first];
+
+        if ($operator === '/' && $smaller['value'] === 0.0) {
+            return null;
+        }
+
+        return [
+            'expression' => 'a '.$operator.' b',
+            'values' => ['a' => $larger['value'], 'b' => $smaller['value']],
+            'purpose' => sprintf(
+                $operator === '-' ? 'разница между «%s» (больше) и «%s» (меньше)' : 'во сколько раз «%s» (больше) превышает «%s» (меньше)',
+                $larger['label'],
+                $smaller['label'],
             ),
         ];
     }

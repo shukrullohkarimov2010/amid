@@ -352,7 +352,7 @@ final class PeriodResolver
         $take('/(?<![\p{L}\d])(\d{1,2})(?:\s+('.$genitive.'))?(?:\s+(?:по|до)\s+|\s*[—–-]\s*)(\d{1,2})\s+('.$genitive.')(?:\s+((?:19|20)\d{2}))?/u', function (array $g) use ($group, $anchor, $dayLabel): ?array {
             $toMonth = self::MONTH_GENITIVE[$g[4]];
             $fromMonth = ($group($g, 2) !== null) ? self::MONTH_GENITIVE[$g[2]] : $toMonth;
-            $year = $group($g, 5) !== null ? (int) $g[5] : $this->latestYearFor($toMonth, (int) $g[3], $anchor);
+            $year = $group($g, 5) !== null ? (int) $g[5] : $this->latestYearFor($toMonth, (int) $g[3], $anchor, true);
 
             if (! checkdate($toMonth, (int) $g[3], $year) || ! checkdate($fromMonth, (int) $g[1], $year)) {
                 return null;
@@ -385,7 +385,7 @@ final class PeriodResolver
         // этого правила «28 сентября» разбиралось как один день, и ответ был выручкой за день вместо квартала.
         $take('/(?<![\p{L}])(?:за\s+)?(?:текущ\p{L}*\s+|этот\s+|последн\p{L}*\s+)?квартал\s+по\s+(\d{1,2})\s+('.$genitive.')(?:\s+((?:19|20)\d{2}))?/u', function (array $g) use ($group, $anchor, $dayLabel): ?array {
             $month = self::MONTH_GENITIVE[$g[2]];
-            $year = $group($g, 3) !== null ? (int) $g[3] : $this->latestYearFor($month, (int) $g[1], $anchor);
+            $year = $group($g, 3) !== null ? (int) $g[3] : $this->latestYearFor($month, (int) $g[1], $anchor, true);
 
             if (! checkdate($month, (int) $g[1], $year)) {
                 return null;
@@ -427,7 +427,7 @@ final class PeriodResolver
 
         $take('/(?<![\p{L}\d])(\d{1,2})\s+('.$genitive.')(?:\s+((?:19|20)\d{2}))?/u', function (array $g) use ($group, $anchor, $dayLabel): ?array {
             $month = self::MONTH_GENITIVE[$g[2]];
-            $year = $group($g, 3) !== null ? (int) $g[3] : $this->latestYearFor($month, (int) $g[1], $anchor);
+            $year = $group($g, 3) !== null ? (int) $g[3] : $this->latestYearFor($month, (int) $g[1], $anchor, true);
 
             if (! checkdate($month, (int) $g[1], $year)) {
                 return null;
@@ -594,13 +594,24 @@ final class PeriodResolver
 
     /**
      * Последний год, в котором названные месяц и число ещё не позже якоря.
+     *
+     * Названное число («8 декабря») — вчерашний день, даже если выгрузка дошла только до 4 декабря: это тот же год, а не прошлый.
+     * Прошлый год подставлял вопрос о дне, которого в выгрузке просто ещё нет, и ответ звучал «данные начинаются с сентября».
+     * Месяц без числа по-прежнему меряется по выгрузке.
      */
-    private function latestYearFor(int $month, ?int $day, DateTimeImmutable $anchor): int
+    private function latestYearFor(int $month, ?int $day, DateTimeImmutable $anchor, bool $dayNamed = false): int
     {
         $year = (int) $anchor->format('Y');
         $candidate = sprintf('%04d-%02d-%02d', $year, $month, $day ?? 1);
+        $bound = $anchor->format('Y-m-d');
 
-        return $candidate > $anchor->format('Y-m-d') ? $year - 1 : $year;
+        if ($dayNamed) {
+            $bound = max($bound, Carbon::now()->format('Y-m-d'));
+            $year = max($year, (int) substr($bound, 0, 4));
+            $candidate = sprintf('%04d-%02d-%02d', $year, $month, $day ?? 1);
+        }
+
+        return $candidate > $bound ? $year - 1 : $year;
     }
 
     private function latestQuarterYear(int $quarter, DateTimeImmutable $anchor): int

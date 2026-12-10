@@ -566,6 +566,80 @@ final class WidgetBuilder
     }
 
     /**
+     * Ряд без неполных шагов и без шагов, которые сравнивались с неполным: изменение к неполной неделе — не изменение.
+     *
+     * @param  array<string, mixed>  $chart
+     * @return array<string, mixed>
+     */
+    private function withoutChangesOverPartialSteps(array $chart): array
+    {
+        $partial = array_map('strval', (array) ($chart['partial_labels'] ?? []));
+
+        if ($partial === []) {
+            return $chart;
+        }
+
+        $labels = array_map('strval', $chart['labels']);
+        $order = $this->chronologicalOrder($labels);
+
+        $drop = [];
+
+        foreach ($order as $rank => $index) {
+            if (in_array($labels[$index], $partial, true)) {
+                $drop[$index] = true;
+
+                if (isset($order[$rank + 1])) {
+                    $drop[$order[$rank + 1]] = true;
+                }
+            }
+        }
+
+        $keep = array_values(array_diff(array_keys($labels), array_keys($drop)));
+
+        if ($keep === [] || count($keep) === count($labels)) {
+            return $chart;
+        }
+
+        $pick = static fn (array $items): array => array_values(array_intersect_key($items, array_flip($keep)));
+
+        return [
+            ...$chart,
+            'labels' => $pick($chart['labels']),
+            'datasets' => array_map(static fn (array $dataset): array => [...$dataset, 'data' => $pick($dataset['data'])], $chart['datasets']),
+        ];
+    }
+
+    /**
+     * Номера шагов ряда в порядке времени: даты «2026-09-07» и «07.09.2026» читаются как даты, прочие подписи остаются в том порядке, в каком пришли.
+     *
+     * @param  list<string>  $labels
+     * @return list<int>
+     */
+    private function chronologicalOrder(array $labels): array
+    {
+        $key = static function (string $label, int $index): string {
+            if (preg_match('/^(\d{4})-(\d{2})-(\d{2})/', $label, $m) === 1) {
+                return $m[1].$m[2].$m[3];
+            }
+
+            if (preg_match('/^(\d{2})\.(\d{2})\.(\d{4})$/', $label, $m) === 1) {
+                return $m[3].$m[2].$m[1];
+            }
+
+            return sprintf('%08d', $index);
+        };
+
+        $order = array_keys($labels);
+        $dated = count(array_filter($labels, static fn (string $label): bool => preg_match('/^(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})/', $label) === 1)) === count($labels);
+
+        if ($dated) {
+            usort($order, static fn (int $a, int $b): int => $key($labels[$a], $a) <=> $key($labels[$b], $b));
+        }
+
+        return $order;
+    }
+
+    /**
      * Ряд без неполных шагов — для расчётов, которые сравнивают точки между собой.
      *
      * @param  array<string, mixed>  $chart
@@ -823,11 +897,17 @@ final class WidgetBuilder
         $sampleOf = $chart['sample_of'] ?? null;
 
         $cards = [];
+        $complete = $this->withoutChangesOverPartialSteps($chart);
 
-        foreach ($chart['datasets'] as $dataset) {
+        foreach ($chart['datasets'] as $position => $dataset) {
             if (count($cards) >= self::MAX_KPI) {
                 break;
             }
+
+            // Изменение шага к предыдущему считается между полными шагами: неполная неделя в начале ряда давала «рост 540 %»
+            // и «изменение за период −599 837», которых за полные недели не было. Итоги показателей, а не их изменений, берутся по всему ряду.
+            $scope = in_array($dataset['label'], ['change_absolute', 'change_percent'], true) ? $complete : $chart;
+            $dataset = $scope['datasets'][$position] ?? $dataset;
 
             // Ранг — номер строки, а не величина: карточка «Место 50 — максимум по показанным» в ABC-анализе ничего не измеряла.
             if (in_array($dataset['label'], ['rank', 'position'], true)) {
@@ -879,10 +959,10 @@ final class WidgetBuilder
 
             // Ряд во времени показывается прямо под числом: итог и его ход
             // читаются одним взглядом. Меньше трёх точек — не ход, а отрезок.
-            if (($chart['label_is_time'] ?? false) === true && count($dataset['data']) >= 3) {
+            if (($scope['label_is_time'] ?? false) === true && count($dataset['data']) >= 3) {
                 // Ряд идёт от раннего к позднему: у списка аномалий порядок обратный, и подписи
                 // «с 26.09 по 19.09» стояли задом наперёд.
-                $labels = array_map(static fn (mixed $label): string => (string) $label, $chart['labels']);
+                $labels = array_map(static fn (mixed $label): string => (string) $label, $scope['labels']);
                 $series = array_map(static fn (mixed $value): float => round((float) $value, 2), $dataset['data']);
                 $order = array_keys($labels);
                 usort($order, static fn (int $a, int $b): int => $labels[$a] <=> $labels[$b]);
@@ -1411,6 +1491,14 @@ final class WidgetBuilder
             : sprintf('Показано %d из %d', count($rows), (int) $chart['sample_of']),
         ];
 
+        // Изменение к неполной неделе (или от неё) не считается: «+551 %» к неделе из одного дня и «−37 %» для недели из пяти
+        // дней читались как ход выручки. Ячейка пустая, итог изменений складывается из оставшихся.
+        $partialNote = null;
+
+        if (($chart['label_is_time'] ?? false) === true) {
+            [$rows, $partialNote] = $this->withoutChangesOverPartialRows($rows, $chart);
+        }
+
         // Наименование рядом с артикулом: таблица из одних кодов не отвечает
         // на вопрос «а что это за товар», а название на оси графика
         // не помещается — поэтому оно живёт в таблице, а не в подписи.
@@ -1470,7 +1558,55 @@ final class WidgetBuilder
             ),
             'rows' => $rows,
             'footer' => $footer,
+            ...($partialNote === null ? [] : ['partial_note' => $partialNote]),
         ];
+    }
+
+    /**
+     * Строки таблицы по времени: изменение у неполных шагов и у шагов сразу после них убирается.
+     *
+     * @param  array<int, array<string, mixed>>  $rows
+     * @param  array<string, mixed>  $chart
+     * @return array{0: array<int, array<string, mixed>>, 1: string|null}
+     */
+    private function withoutChangesOverPartialRows(array $rows, array $chart): array
+    {
+        $partial = array_map('strval', (array) ($chart['partial_labels'] ?? []));
+        $field = (string) $chart['label_field'];
+        $changeColumns = array_values(array_intersect(array_column($chart['datasets'], 'label'), ['change_absolute', 'change_percent']));
+
+        if ($partial === [] || $changeColumns === []) {
+            return [$rows, null];
+        }
+
+        $labels = array_map(static fn (array $row): string => (string) ($row[$field] ?? ''), $rows);
+        $order = $this->chronologicalOrder($labels);
+
+        $blank = [];
+
+        foreach ($order as $rank => $index) {
+            if (in_array($labels[$index], $partial, true)) {
+                $blank[$index] = true;
+
+                if (isset($order[$rank + 1])) {
+                    $blank[$order[$rank + 1]] = true;
+                }
+            }
+        }
+
+        if ($blank === []) {
+            return [$rows, null];
+        }
+
+        foreach (array_keys($blank) as $index) {
+            foreach ($changeColumns as $column) {
+                $rows[$index][$column] = null;
+            }
+        }
+
+        $named = array_values(array_intersect($labels, $partial));
+
+        return [$rows, 'Неполные периоды ('.implode(', ', $named).'): в них не весь шаг, поэтому изменение к ним и от них не считается.'];
     }
 
     /**

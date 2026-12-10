@@ -355,8 +355,8 @@ final class AgentChatController extends Controller
 
                         // «Проверено: …» идёт перед done отдельным токеном. В $fullContent не входит: проверка ниже
                         // сверяет только то, что написала модель.
-                        if (config('chat.verified_line', true) && ! in_array($metadata['source'] ?? null, ['clarification', AgentService::SOURCE_RECEIPT_COUNT], true)) {
-                            $verifiedLine = $this->verifiedLine->for($metadata['tool_calls'] ?? []);
+                        if (! in_array($metadata['source'] ?? null, ['clarification', AgentService::SOURCE_RECEIPT_COUNT], true)) {
+                            $verifiedLine = $this->verifiedLine->tailFor($metadata['tool_calls'] ?? [], $fullContent);
 
                             if ($verifiedLine !== '') {
                                 echo "event: token\ndata: ".json_encode(['token' => "\n\n".$verifiedLine], JSON_UNESCAPED_UNICODE)."\n\n";

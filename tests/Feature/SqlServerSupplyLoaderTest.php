@@ -120,8 +120,15 @@ it('reads from the sources with read-only queries the guard accepts, every one f
 
         // Регистры и документы читаются только с отбором по периоду, сдвинутому на 2000 лет: без него
         // 1С просматривает таблицу целиком (десятки миллионов строк), и боевая база не справляется.
-        $this->assertStringContainsString("'4026-09-05'", $sql, $entity);
-        $this->assertStringContainsString("'4026-12-06'", $sql, $entity);
+        // Исключение — небольшие справочники и регистры сведений без периода (штрихкоды, договоры, ассортимент):
+        // они читаются целиком, одним запросом, и в описании помечены windowed = false.
+        if (($definition['windowed'] ?? true) === false) {
+            $this->assertSame('once', $definition['chunk'], $entity);
+        } else {
+            $this->assertStringContainsString("'4026-09-05'", $sql, $entity);
+            $this->assertStringContainsString("'4026-12-06'", $sql, $entity);
+        }
+
         $this->assertStringNotContainsString('_AccumRgT', $sql, $entity);
 
         // Таблицы 1С называются с ведущим подчёркиванием (_Document981): без него источник отвечает «таблицы нет».
@@ -227,3 +234,51 @@ it('leaves the placeholder stock of own production out of count, surplus and act
         expect($command)->not->toContain('>= 90000');
     }
 });
+
+it('reads the shared name dictionaries and the chart of accounts with read-only queries', function (): void {
+    $guard = new ReadOnlyQueryGuard;
+    $loader = supplyLoader(supplySource(), supplyClickHouse());
+
+    foreach (['xsrc_names', 'xsrc_accounts'] as $table) {
+        $guard->assertReadOnly($loader->dictionaryQuery($table));
+    }
+
+    $names = $loader->dictionaryQuery('xsrc_names');
+
+    // Кассы, статьи движения денег, сегменты, виды цен, категории, марки — из розничной; организации и договоры — из бухгалтерской.
+    foreach (['Retail.dbo._Reference124', 'Retail.dbo._Reference259', 'Retail.dbo._Reference242', 'Accounting.dbo._Reference378', 'Accounting.dbo._Reference159'] as $table) {
+        expect($names)->toContain($table);
+    }
+
+    expect($loader->dictionaryQuery('xsrc_accounts'))->toContain('ПланСчетов_Хозрасчетный');
+});
+
+it('keeps people and card numbers out of the ledger and the bonus points', function (): void {
+    $definitions = supplyLoader(supplySource(), supplyClickHouse())->definitions();
+    $from = new DateTimeImmutable('2026-09-05');
+    $to = new DateTimeImmutable('2026-12-05');
+
+    // Содержание проводок (_Fld38166) и субконто несут имена людей и номера документов; номера карт — только их число.
+    $ledger = ($definitions['ledger']['query'])($from, $to);
+    expect($ledger)->not->toContain('_Fld38166')->and($ledger)->not->toContain('_Value');
+
+    // Данные главной книги лежат в таблице с суффиксом X1 (одноимённая без суффикса пуста), а восемь миллионов проводок в месяц
+    // суммируются на стороне 1С: по сети идёт оборот пары счетов за день, а не каждая проводка.
+    expect($ledger)->toContain('_AccRg38156X1')->and($ledger)->toContain('GROUP BY')->and($ledger)->toContain('SUM(_Fld38160) AS amount');
+
+    $bonus = ($definitions['bonus_points']['query'])($from, $to);
+    expect($bonus)->toContain('COUNT(DISTINCT _Fld17799RRef) AS cards')->and($bonus)->not->toContain('_Fld17799RRef AS');
+});
+
+it('loads every new entity next to the live table and swaps it once after the sums agree', function (string $entity): void {
+    $clickHouse = supplyClickHouse();
+
+    $report = supplyLoader(supplySource(), $clickHouse)->load(supplySettings(), 30, new DateTimeImmutable('2026-12-05'), [$entity]);
+
+    expect($report['rows'])->toHaveKey($entity)
+        ->and(array_values(array_filter($clickHouse->commands, fn (string $c): bool => str_starts_with($c, 'EXCHANGE TABLES'))))->toHaveCount(1);
+})->with([
+    'cash_shifts', 'cash_movements', 'cash_register_money', 'bonus_points', 'assortment', 'assortment_quotas', 'product_segments', 'current_prices',
+    'barcodes', 'packaging', 'assembly', 'transfer_orders', 'warehouse_orders', 'store_schedules', 'supplier_payments', 'contracts',
+    'accounting_writeoffs', 'vat_sales_book', 'accounting_returns', 'ledger',
+]);

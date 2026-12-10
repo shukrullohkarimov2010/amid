@@ -112,6 +112,14 @@ final class ProductPhraseAudit
             return $plans;
         }
 
+        // Слово стоит там, где называют товар («сколько продали мотоциклов»): модель здесь ошибается, а снятый отбор
+        // отвечал бы итогом по всей сети под именем спрошенного товара.
+        if ($this->isObjectOfQuestion($query, $ruleWords)) {
+            Log::info('product_phrase_audit', ['verdict' => 'product_kept', 'rule_words' => $ruleWords]);
+
+            return $plans;
+        }
+
         $replanned = $this->planner->planAll(trim($this->withoutWords($query, $ruleWords)), $audience, $previousQuery, $earlierQueries);
 
         if ($replanned !== [] && $this->productWordsOf($replanned) === []) {
@@ -123,6 +131,21 @@ final class ProductPhraseAudit
         Log::info('product_phrase_audit', ['verdict' => 'product_dropped_no_plan', 'rule_words' => $ruleWords]);
 
         return [];
+    }
+
+    /**
+     * Названо ли слово предметом вопроса: после «продали», «остатки», «маржа по», «цена на», «сколько».
+     *
+     * @param  list<string>  $words
+     */
+    private function isObjectOfQuestion(string $query, array $words): bool
+    {
+        $stems = implode('|', array_map(fn (string $word): string => preg_quote($word, '/'), $words));
+
+        return preg_match(
+            '/(?<![\p{L}])(?:продал\p{L}*|продаж\p{L}*|прода[её]тся|продаются|купил\p{L}*|остат\p{L}*|цен[аыуе](?:\s+на)?|стоит|стоят|сколько|выручк\p{L}*(?:\s+по)?|марж\p{L}*(?:\s+по)?|прибыл\p{L}*(?:\s+по)?|закуп\p{L}*|списа\p{L}*|возврат\p{L}*(?:\s+по)?|по|есть\s+ли(?:\s+в\s+продаже)?)\s+(?:'.$stems.')/u',
+            $this->normalize($query),
+        ) === 1;
     }
 
     /**

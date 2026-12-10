@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Models;
 
+use App\Services\Uploads\DatasetSchemaBuilder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -254,6 +255,62 @@ final class UploadedDataset extends Model
             }
         }
 
+        // Слово, набранное вперемешку латиницей и кириллицей («kolichestво»): в латинице оно то же, что имя столбца.
+        $folded = $this->foldToLatin($wanted);
+        $sameInLatin = array_values(array_filter($columns, fn (array $c): bool => $this->foldToLatin($squash((string) $c['name'])) === $folded
+            || $this->foldToLatin($squash((string) $c['label'])) === $folded));
+
+        if (count($sameInLatin) === 1) {
+            return (string) $sameInLatin[0]['name'];
+        }
+
+        // Опечатка в одну букву, в том числе латинская среди кириллицы («Вырuчка»): единственный
+        // столбец на расстоянии одной правки. Живой прогон: такой отказ закончился ответом
+        // «Источник данных временно недоступен» на вопрос, на который файл отвечал.
+        if (mb_strlen($wanted) >= 5) {
+            $near = array_values(array_filter($columns, static fn (array $c): bool => self::withinOneEdit($squash((string) $c['label']), $wanted)
+                || self::withinOneEdit($squash((string) $c['name']), $wanted)));
+
+            if (count($near) === 1) {
+                return (string) $near[0]['name'];
+            }
+        }
+
         return null;
+    }
+
+    /** Слово латиницей по той же таблице, по которой имена столбцов строились из подписей. */
+    private function foldToLatin(string $word): string
+    {
+        return strtr(mb_strtolower($word), DatasetSchemaBuilder::TRANSLIT);
+    }
+
+    /**
+     * Различаются ли строки не больше чем одной буквой: заменой, вставкой или пропуском.
+     */
+    private static function withinOneEdit(string $first, string $second): bool
+    {
+        if ($first === $second) {
+            return true;
+        }
+
+        $a = preg_split('//u', $first, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $b = preg_split('//u', $second, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+
+        if (abs(count($a) - count($b)) > 1) {
+            return false;
+        }
+
+        $i = 0;
+
+        while ($i < count($a) && $i < count($b) && $a[$i] === $b[$i]) {
+            $i++;
+        }
+
+        return match (true) {
+            count($a) === count($b) => array_slice($a, $i + 1) === array_slice($b, $i + 1),
+            count($a) > count($b) => array_slice($a, $i + 1) === array_slice($b, $i),
+            default => array_slice($a, $i) === array_slice($b, $i + 1),
+        };
     }
 }

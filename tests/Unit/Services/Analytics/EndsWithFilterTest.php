@@ -137,6 +137,6 @@ final class EndsWithFilterTest extends TestCase
         $compiler = new QueryCompiler($this->schema);
         $method = new \ReflectionMethod($compiler, 'filterCondition');
 
-        return (string) $method->invoke($compiler, AnalyticsSchema::TABLE_STOCK, $filter);
+        return (string) $method->invoke($compiler, AnalyticsSchema::TABLE_STOCK, $filter, null, [$filter]);
     }
 }

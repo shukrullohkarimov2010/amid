@@ -48,6 +48,28 @@ final class VerifiedLineTest extends TestCase
         $this->assertStringContainsString('отбор — только закреплённые за вами категории', $line);
     }
 
+    public function test_only_the_measures_the_answer_speaks_of_get_a_formula(): void
+    {
+        $call = $this->pivot(data: ['measures' => ['margin' => ['label' => 'Маржа'], 'orders_count' => ['label' => 'Количество чеков']]]);
+        $lines = app(VerifiedLine::class);
+
+        $answer = $lines->for([$call], '3 декабря было 60 чеков на сумму более 1 200.');
+
+        $this->assertStringContainsString('чеки = число разных чеков', $answer);
+        $this->assertStringNotContainsString('маржа', $answer);
+        $this->assertStringContainsString('маржа = выручка − себестоимость', $lines->for([$call], 'Чеков 60, маржа 21 650.'));
+    }
+
+    public function test_a_period_starting_before_the_data_is_said(): void
+    {
+        $line = app(VerifiedLine::class)->for([$this->pivot(data: [
+            'period' => ['start' => '2025-12-05', 'end' => '2026-12-04'],
+            'period_warning' => 'Данные загружены только с 2026-09-06, поэтому начало запрошенного периода не покрыто — итоги неполные.',
+        ])]);
+
+        $this->assertStringContainsString('05.12.2025–04.12.2026 (данные с 06.09.2026)', $line);
+    }
+
     public function test_a_failed_or_absent_calculation_gets_no_line(): void
     {
         $lines = app(VerifiedLine::class);

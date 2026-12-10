@@ -68,7 +68,11 @@ final class DatasetQueryTool extends BaseTool implements OperatesOnUploadedDatas
                 .'максимум, счёт, с разрезом по столбцам и отбором по значению. Вызови без '
                 .'measures, чтобы увидеть столбцы и несколько первых строк, если не уверен, '
                 .'какие есть данные. Названия столбцов бери точно такими, как они перечислены — '
-                .'придуманное имя будет отклонено.',
+                .'придуманное имя будет отклонено. Сравнение значений («сравни А и Б», «чем отличаются») — '
+                .'тот же вызов: показатель с разрезом по столбцу значений (dimensions), нужные строки возьми из ответа. '
+                .'Вопрос «что продаётся мало / хуже всего / слабо» без названного показателя неоднозначен: '
+                .'посчитай два списка — по количеству и по выручке (или сумме), если в файле есть оба столбца, '
+                .'и скажи в ответе прямо, что слово «мало» понято двумя способами, и назови оба.',
             inputSchema: [
                 'type' => 'object',
                 'properties' => [
@@ -103,7 +107,9 @@ final class DatasetQueryTool extends BaseTool implements OperatesOnUploadedDatas
                             'required' => ['column', 'operator', 'value'],
                         ],
                     ],
-                    'order_by' => ['type' => 'string', 'description' => 'Столбец или agg-псевдоним для сортировки.'],
+                    'order_by' => ['type' => 'string', 'description' => 'По чему сортировать: столбец разреза или столбец показателя '
+                        .'(тогда по его итогу, например «Выручка» при sum). Для «больше всего», «топ N», '
+                        .'«меньше всего» задай вместе с order_direction и limit.'],
                     'order_direction' => ['type' => 'string', 'enum' => ['asc', 'desc']],
                     'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => self::MAX_LIMIT],
                 ],
@@ -187,6 +193,7 @@ final class DatasetQueryTool extends BaseTool implements OperatesOnUploadedDatas
             $measureSpecs = $this->validateMeasures($measures, $dataset);
             $dimensions = $this->validateColumns($requestedDimensions, $dataset, 'разрез');
             $filters = $this->validateFilters($this->arrayArgument($arguments['filters'] ?? []), $dataset);
+            $orderBy = $this->resolveOrderBy($arguments, $measureSpecs, $dimensions, $dataset);
         } catch (InvalidArgumentException $e) {
             return $this->error($e->getMessage(), 'invalid_query');
         }
@@ -200,7 +207,6 @@ final class DatasetQueryTool extends BaseTool implements OperatesOnUploadedDatas
         );
         $groupBy = array_map(static fn (string $d): string => "`{$d}`", $dimensions);
 
-        $orderBy = $this->resolveOrderBy($arguments, $measureSpecs, $dimensions);
         // Перечень значений обрезать нельзя: по обрезанному не сосчитать, сколько их.
         $limit = min((int) ($arguments['limit'] ?? ($dimensionsOnly ? self::MAX_LIMIT : 20)), self::MAX_LIMIT);
 
@@ -215,8 +221,16 @@ final class DatasetQueryTool extends BaseTool implements OperatesOnUploadedDatas
         );
 
         try {
-            $rows = $this->clickHouse->readQuery($sql);
+            $rows = array_map(
+                fn (array $row): array => $this->roundedAverages($row, $measureSpecs),
+                $this->clickHouse->readQuery($sql),
+            );
             $totals = $this->totals($table, $where, $measureSpecs);
+            $matchingRows = (int) ($totals['matching_rows'] ?? 0);
+            unset($totals['matching_rows']);
+            $totals = $this->roundedAverages($totals, $measureSpecs);
+            $textMatches = $this->textFilterMatches($table, $filters, $dataset);
+            $emptyResult = $matchingRows === 0 ? $this->describeEmptyResult($table, $dataset, $filters) : null;
         } catch (Throwable $e) {
             report($e);
 
@@ -234,6 +248,8 @@ final class DatasetQueryTool extends BaseTool implements OperatesOnUploadedDatas
             'truncated' => count($rows) >= $limit,
             'rows' => $rows,
             'totals' => $totals,
+            ...($textMatches === [] ? [] : ['text_filter_matches' => $textMatches]),
+            ...($emptyResult === null ? [] : ['empty_result' => $emptyResult]),
             // Русские подписи имён, которые видит панель виджетов. Без них
             // показатель `avg_roznichnaya_cena_rub_0` выходил на экран как есть.
             'field_labels' => $this->fieldLabels($dataset, $measureSpecs, $dimensions),
@@ -556,11 +572,240 @@ final class DatasetQueryTool extends BaseTool implements OperatesOnUploadedDatas
                 'gte' => "{$column} >= {$literal}",
                 'lt' => "{$column} < {$literal}",
                 'lte' => "{$column} <= {$literal}",
-                'contains' => "positionCaseInsensitiveUTF8({$column}, {$literal}) > 0",
+                'contains' => $this->containsCondition($column, (string) $filter['value']),
             };
         }
 
         return implode(' AND ', $parts);
+    }
+
+    /**
+     * Вхождение текста без учёта регистра и пробелов: в файле «Амид- 4 (Шелкокомбинат)», а спрашивают «Амид-4».
+     * Прежде такой отбор молча не находил ничего, и ответ звучал «выручка не указана» при живых 106 тысячах.
+     */
+    private function containsCondition(string $column, string $value): string
+    {
+        $needle = (string) preg_replace('/\s+/u', '', $value);
+
+        if ($needle === '') {
+            return 'positionCaseInsensitiveUTF8('.$column.', '.SqlEscaper::literal($value).') > 0';
+        }
+
+        return sprintf(
+            'positionCaseInsensitiveUTF8(replaceRegexpAll(%s, %s, \'\'), %s) > 0',
+            $column,
+            SqlEscaper::literal('\\s+'),
+            SqlEscaper::literal($needle),
+        );
+    }
+
+    /**
+     * С какими значениями столбца совпал отбор по тексту.
+     *
+     * «Амид-1» входит и в «Амид-1», и в «Амид-19»: итог тогда сложен из нескольких магазинов, а читается
+     * как один. Модель получает перечень совпавших значений и обязана назвать его в ответе.
+     *
+     * @param  list<array{column: string, operator: string, value: mixed, type: string}>  $filters
+     * @return list<array<string, mixed>>
+     */
+    private function textFilterMatches(string $table, array $filters, UploadedDataset $dataset): array
+    {
+        $labels = [];
+
+        foreach ($dataset->columns ?? [] as $column) {
+            $labels[$column['name']] = (string) ($column['label'] ?? $column['name']);
+        }
+
+        $found = [];
+
+        foreach ($filters as $filter) {
+            if ($filter['operator'] !== 'contains' || $filter['type'] === 'number' || $filter['type'] === 'date') {
+                continue;
+            }
+
+            $values = $this->clickHouse->readQuery(sprintf(
+                'SELECT DISTINCT toString(`%1$s`) AS value FROM %2$s WHERE %3$s ORDER BY value LIMIT 21',
+                $filter['column'],
+                $table,
+                $this->compileWhere([$filter]),
+            ));
+            $matched = array_map(static fn (array $row): string => (string) $row['value'], $values);
+
+            $squash = static fn (string $text): string => mb_strtolower((string) preg_replace('/\s+/u', '', $text));
+
+            // Совпало ровно то, что названо, — сказать нечего.
+            if ($matched === [] || (count($matched) === 1 && $squash($matched[0]) === $squash((string) $filter['value']))) {
+                continue;
+            }
+
+            $more = count($matched) > 20;
+            $matched = array_slice($matched, 0, 20);
+            $column = $labels[$filter['column']] ?? $filter['column'];
+
+            $found[] = [
+                'column' => $column,
+                'text' => (string) $filter['value'],
+                'matched_values' => $matched,
+                'more_than_listed' => $more,
+                'note' => count($matched) === 1
+                    ? sprintf(
+                        'Отбор «%s» нашёл в столбце «%s» одно значение: «%s». Назови в ответе, что посчитано именно по нему.',
+                        (string) $filter['value'],
+                        $column,
+                        $matched[0],
+                    )
+                    : sprintf(
+                        'Отбор «%s» совпал с несколькими значениями столбца «%s»%s: итог сложен из всех них. '
+                        .'Назови это в ответе; если нужно одно значение — повтори запрос с его полным названием (operator eq).',
+                        (string) $filter['value'],
+                        $column,
+                        $more ? ' (показаны первые 20)' : '',
+                    ),
+            ];
+        }
+
+        return $found;
+    }
+
+    /**
+     * Что сказать, когда по отбору нет ни одной строки: за какие даты файл и какие значения в нём есть.
+     * Голое «данные не найдены» не отличало «товара нет» от «в файле другой месяц».
+     *
+     * @param  list<array{column: string, operator: string, value: mixed, type: string}>  $filters
+     * @return array<string, mixed>
+     */
+    private function describeEmptyResult(string $table, UploadedDataset $dataset, array $filters): array
+    {
+        $periods = [];
+
+        foreach ($dataset->columns ?? [] as $column) {
+            if (($column['type'] ?? null) !== 'date') {
+                continue;
+            }
+
+            $range = $this->clickHouse->readQuery(sprintf(
+                'SELECT toString(min(`%1$s`)) AS first, toString(max(`%1$s`)) AS last FROM %2$s',
+                $column['name'],
+                $table,
+            ))[0] ?? null;
+
+            if ($range !== null) {
+                $periods[] = sprintf('%s: с %s по %s', $column['label'] ?? $column['name'], $range['first'], $range['last']);
+            }
+        }
+
+        $elsewhere = $this->textFoundInOtherColumns($table, $filters, $dataset);
+
+        return [
+            'note' => 'В файле нет ни одной строки под этот отбор. '
+                .($this->hasContradictingFilters($filters) ? 'Два отбора по одному столбцу с разными значениями соединены «И» — такой строки быть не может. '
+                    .'Для сравнения значений возьми этот столбец в dimensions и выбери нужные строки из результата. ' : '')
+                .($elsewhere === [] ? '' : implode(' ', $elsewhere).' ')
+                .($periods === [] ? '' : 'Что есть в файле — '.implode('; ', $periods).'. ')
+                .'Скажи пользователю, что именно в файле отсутствует (период или значение), и не подставляй числа из другого источника.',
+        ];
+    }
+
+    /**
+     * Два отбора одного столбца с разными значениями («Магазин = А» и «Магазин = Б», или «содержит А» и «содержит Б»):
+     * вместе, через «И», они пусты всегда — так модель записывала «сравни А и Б».
+     *
+     * @param  list<array{column: string, operator: string, value: mixed, type: string}>  $filters
+     */
+    private function hasContradictingFilters(array $filters): bool
+    {
+        $squash = static fn (mixed $value): string => mb_strtolower((string) preg_replace('/\s+/u', '', (string) $value));
+        $seen = [];
+
+        foreach ($filters as $filter) {
+            if (! in_array($filter['operator'], ['eq', 'contains'], true) || $filter['type'] !== 'string') {
+                continue;
+            }
+
+            $value = $squash($filter['value']);
+
+            foreach ($seen[$filter['column']] ?? [] as [$operator, $other]) {
+                // Подстрока другого значения («Амид-1» и «Амид-19») ещё может совпасть с одной строкой.
+                $nested = $operator === 'contains' && $filter['operator'] === 'contains'
+                    && ($value === $other || str_contains($value, $other) || str_contains($other, $value));
+
+                if (! $nested && $value !== $other) {
+                    return true;
+                }
+            }
+
+            $seen[$filter['column']][] = [$filter['operator'], $value];
+        }
+
+        return false;
+    }
+
+    /**
+     * Искомый текст нашёлся в другом столбце: «Амид-19» отбирали по «Товару», а это значение столбца «Магазин».
+     * Пустой отбор по неверному столбцу читался как «такого нет в файле», и это была неправда.
+     *
+     * @param  list<array{column: string, operator: string, value: mixed, type: string}>  $filters
+     * @return list<string>
+     */
+    private function textFoundInOtherColumns(string $table, array $filters, UploadedDataset $dataset): array
+    {
+        $found = [];
+
+        foreach ($filters as $filter) {
+            if (! in_array($filter['operator'], ['contains', 'eq'], true) || $filter['type'] !== 'string') {
+                continue;
+            }
+
+            // Искомое «Амид-19», отобранное точным равенством по «Товару», в «Магазине» стоит частью длинного названия.
+            $filter['operator'] = 'contains';
+
+            foreach ($dataset->columns ?? [] as $column) {
+                if ($column['name'] === $filter['column'] || ($column['type'] ?? null) !== 'string') {
+                    continue;
+                }
+
+                $values = $this->clickHouse->readQuery(sprintf(
+                    'SELECT DISTINCT toString(`%1$s`) AS value FROM %2$s WHERE %3$s ORDER BY value LIMIT 5',
+                    $column['name'],
+                    $table,
+                    $this->compileWhere([['column' => $column['name']] + $filter]),
+                ));
+
+                if ($values === []) {
+                    continue;
+                }
+
+                $found[] = sprintf(
+                    'Текст «%s» есть в другом столбце — «%s» (например: %s). Повтори запрос с отбором по нему.',
+                    (string) $filter['value'],
+                    $column['label'] ?? $column['name'],
+                    implode('; ', array_map(static fn (array $row): string => '«'.$row['value'].'»', $values)),
+                );
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * Среднее приходит из ClickHouse с хвостом знаков («970,8863…»), и модель пересказывала его как есть.
+     * Округляет код, а не модель: копейки для денег, четыре знака для долей меньше единицы.
+     *
+     * @param  array<string, mixed>  $row
+     * @param  list<array{column: string, agg: string, alias: string}>  $measureSpecs
+     * @return array<string, mixed>
+     */
+    private function roundedAverages(array $row, array $measureSpecs): array
+    {
+        foreach ($measureSpecs as $spec) {
+            $value = $row[$spec['alias']] ?? null;
+
+            if ($spec['agg'] === 'avg' && is_numeric($value)) {
+                $row[$spec['alias']] = round((float) $value, abs((float) $value) >= 1 ? 2 : 4);
+            }
+        }
+
+        return $row;
     }
 
     /**
@@ -577,6 +822,7 @@ final class DatasetQueryTool extends BaseTool implements OperatesOnUploadedDatas
             static fn (array $m): string => sprintf('%s(`%s`) AS `%s`', $m['agg'], $m['column'], $m['alias']),
             $measureSpecs,
         );
+        $select[] = 'count() AS `matching_rows`';
 
         $sql = sprintf(
             'SELECT %s FROM %s%s',
@@ -589,32 +835,89 @@ final class DatasetQueryTool extends BaseTool implements OperatesOnUploadedDatas
     }
 
     /**
+     * Порядок строк. Названное моделью имя, которое не удалось понять, — отказ, а не молчаливый пропуск:
+     * без ORDER BY «первый магазин по выручке» с LIMIT 1 выходил случайной строкой группы. Живой прогон
+     * на файле: «какой магазин принёс больше всего» назвал четвёртый по выручке с её числом.
+     *
      * @param  array<string, mixed>  $arguments
      * @param  list<array{column: string, agg: string, alias: string}>  $measureSpecs
      * @param  list<string>  $dimensions
      * @return array{column: string, direction: string}|null
+     *
+     * @throws InvalidArgumentException
      */
-    private function resolveOrderBy(array $arguments, array $measureSpecs, array $dimensions): ?array
+    private function resolveOrderBy(array $arguments, array $measureSpecs, array $dimensions, UploadedDataset $dataset): ?array
     {
         $requested = $arguments['order_by'] ?? null;
-
-        if ($requested === null && $measureSpecs !== []) {
-            $requested = $measureSpecs[0]['alias'];
-        }
-
-        if ($requested === null) {
-            return null;
-        }
-
-        $known = array_merge($dimensions, array_map(static fn (array $m): string => $m['alias'], $measureSpecs));
-
-        if (! in_array($requested, $known, true)) {
-            return null;
-        }
-
+        $requested = is_string($requested) && trim($requested) !== '' ? trim($requested) : null;
         $direction = ($arguments['order_direction'] ?? 'desc') === 'asc' ? 'ASC' : 'DESC';
 
-        return ['column' => $requested, 'direction' => $direction];
+        if ($requested === null) {
+            return $measureSpecs === [] ? null : ['column' => $measureSpecs[0]['alias'], 'direction' => $direction];
+        }
+
+        $column = $this->orderColumn($requested, $measureSpecs, $dimensions, $dataset);
+
+        if ($column === null) {
+            $aliases = array_map(static fn (array $m): string => $m['alias'], $measureSpecs);
+
+            throw new InvalidArgumentException(sprintf(
+                'Сортировать по «%s» нельзя. Допустимо: %s. Это ошибка запроса, а не сбой: назови одно из этих '
+                .'имён (или столбец показателя, тогда сортировка пойдёт по его итогу) либо не указывай order_by.',
+                $requested,
+                implode(', ', array_merge($dimensions, $aliases)),
+            ));
+        }
+
+        return ['column' => $column, 'direction' => $direction];
+    }
+
+    /**
+     * Что на самом деле названо в order_by: псевдоним показателя, столбец разреза или столбец показателя.
+     * Модель не видит псевдонимов вида `sum_vyruchka_0`, поэтому шлёт `sum_vyruchka`, `Выручка` или `sum_Выручка`.
+     *
+     * @param  list<array{column: string, agg: string, alias: string}>  $measureSpecs
+     * @param  list<string>  $dimensions
+     */
+    private function orderColumn(string $requested, array $measureSpecs, array $dimensions, UploadedDataset $dataset): ?string
+    {
+        foreach ($dimensions as $dimension) {
+            if ($dimension === $requested) {
+                return $dimension;
+            }
+        }
+
+        foreach ($measureSpecs as $spec) {
+            if ($spec['alias'] === $requested) {
+                return $spec['alias'];
+            }
+        }
+
+        // «sum_vyruchka», «sum(Выручка)», «sum_Выручка_0»: действие и столбец.
+        if (preg_match('/^(sum|avg|min|max|count)[\s_(]+(.+?)\)?(?:_\d+)?$/iu', $requested, $parts) === 1) {
+            $column = $dataset->resolveColumnName($parts[2]);
+
+            foreach ($measureSpecs as $spec) {
+                if ($column !== null && $spec['column'] === $column && $spec['agg'] === mb_strtolower($parts[1])) {
+                    return $spec['alias'];
+                }
+            }
+        }
+
+        // Просто столбец: разреза — по нему самому, показателя — по его итогу, если он один.
+        $column = $dataset->resolveColumnName($requested);
+
+        if ($column === null) {
+            return null;
+        }
+
+        if (in_array($column, $dimensions, true)) {
+            return $column;
+        }
+
+        $matching = array_values(array_filter($measureSpecs, static fn (array $spec): bool => $spec['column'] === $column));
+
+        return count($matching) === 1 ? $matching[0]['alias'] : null;
     }
 
     /**

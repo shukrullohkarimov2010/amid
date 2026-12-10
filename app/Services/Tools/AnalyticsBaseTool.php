@@ -18,6 +18,7 @@ use App\Services\Analytics\QueryCompiler;
 use App\Services\Analytics\SqlEscaper;
 use App\Services\Data\ClickHouseHealthCheck;
 use App\Services\Data\ClickHouseService;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -200,7 +201,7 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
      * @param  array{start: string, end: string, label: string, days: int}|null  $period
      * @return array<string, mixed>
      */
-    protected function sourceMeta(?array $period = null, string $dataset = 'sales'): array
+    protected function sourceMeta(?array $period = null, string $dataset = 'sales', ?string $table = null): array
     {
         $freshness = $this->freshness->probe();
 
@@ -209,6 +210,16 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
             'data_last_available_date' => $freshness['sales_last_date'],
             'data_lag_days' => $freshness['lag_days'],
         ];
+
+        // Таблица бухгалтерской базы ходит по своим датам: оплаты кончаются там, докуда заполнен учёт, а не там, докуда выгружены чеки.
+        $own = $this->ownCalendar($table);
+
+        if ($own !== null) {
+            $freshness['sales_last_date'] = $own['last'];
+            $freshness['sales_first_date'] = $own['first'];
+            $meta['data_last_available_date'] = $own['last'];
+            $meta['data_lag_days'] = (int) abs(Carbon::parse($own['last'])->startOfDay()->diffInDays(now()->startOfDay()));
+        }
 
         if ($dataset === 'orders') {
             // У заказов свой ход. Подключённая база обмена их не передаёт, и таблица осталась от
@@ -269,6 +280,37 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
     }
 
     /**
+     * Границы таблицы, у которой свой календарь, не совпадающий с чеками: главная книга, оплаты с расчётного счёта, кассовые смены.
+     *
+     * Для остальных таблиц — null: они, как и прежде, меряются по продажам.
+     *
+     * @return array{first: string|null, last: string}|null
+     */
+    protected function ownCalendar(?string $table): ?array
+    {
+        if ($table === null || ! in_array($table, [AnalyticsSchema::TABLE_LEDGER, AnalyticsSchema::TABLE_SUPPLIER_PAYMENTS, AnalyticsSchema::TABLE_CASH_SHIFTS], true)) {
+            return null;
+        }
+
+        $range = $this->freshness->tableRange($table);
+
+        return $range['last'] === null ? null : ['first' => $range['first'], 'last' => $range['last']];
+    }
+
+    /**
+     * Чего именно «не было», когда за период нет данных: ноль продаж и ноль оплат — разные утверждения.
+     */
+    protected function eventsNoun(?string $table): string
+    {
+        return match ($table) {
+            AnalyticsSchema::TABLE_LEDGER => 'проводок',
+            AnalyticsSchema::TABLE_SUPPLIER_PAYMENTS => 'оплат',
+            AnalyticsSchema::TABLE_CASH_SHIFTS => 'смен',
+            default => 'продаж',
+        };
+    }
+
+    /**
      * Ответ на вопрос о периоде целиком РАНЬШЕ первой загруженной даты: «выручка за февраль 2023» при данных с 2024-09-29.
      *
      * Ноль с оговоркой в period_warning читался как «продаж не было», а оговорку модель пересказывала не всегда.
@@ -284,9 +326,11 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
             return null;
         }
 
+        $table = is_string($extra['table'] ?? null) ? $extra['table'] : null;
+
         $first = substr((string) ($dataset === 'orders'
             ? ($this->freshness->ordersRange()['first'] ?? '')
-            : ($this->freshness->probe()['sales_first_date'] ?? '')), 0, 10);
+            : ($this->ownCalendar($table)['first'] ?? $this->freshness->probe()['sales_first_date'] ?? '')), 0, 10);
 
         if ($first === '' || $period['end'] >= $first) {
             return null;
@@ -298,12 +342,13 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
                 'requested_period' => $period['label'],
                 'earliest_loaded_date' => $first,
                 'answer_guidance' => sprintf(
-                    'Данных за период (%s) в витрине нет: она начинается с %s. Не называй ноль — ноль означал бы, что продаж не было, '
+                    'Данных за период (%s) в витрине нет: она начинается с %s. Не называй ноль — ноль означал бы, что %s не было, '
                         .'а за этот период их просто нет в выгрузке. Скажи прямо, что данных за этот период нет, и назови дату, с которой они есть.',
                     $period['label'],
                     $first,
+                    $this->eventsNoun($table),
                 ),
-            ] + $this->sourceMeta($period, $dataset),
+            ] + $this->sourceMeta($period, $dataset, $table),
             sprintf('За период (%s) данных нет — витрина начинается с %s.', $period['label'], $first),
         );
     }

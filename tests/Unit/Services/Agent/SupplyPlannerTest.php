@@ -232,3 +232,57 @@ it('takes the table\'s own first and last date for the whole loaded window, not 
 it('marks the plan\'s period as chosen by the method, so that an audience default cannot replace it', function (): void {
     expect(supplyPlans('Какие товары чаще всего возвращают покупатели?')[0]->periodIsDeliberate)->toBeTrue();
 });
+
+it('keeps the sum when a count of documents is asked together with it', function (): void {
+    $plan = supplyPlans('сколько перемещений с центрального склада в магазины было в ноябре и на какую сумму')[0];
+
+    expect($plan->arguments['table'])->toBe(AnalyticsSchema::TABLE_TRANSFERS)
+        ->and($plan->arguments['measures'])->toBe(['documents_count', 'transfer_amount']);
+});
+
+it('breaks inventory shortage down by store when asked in which stores it is the biggest', function (): void {
+    $plan = supplyPlans('в каких магазинах самая большая недостача по инвентаризациям за ноябрь, топ 3')[0];
+
+    expect($plan->arguments['table'])->toBe(AnalyticsSchema::TABLE_INVENTORY_COUNTS)
+        ->and($plan->arguments['dimensions'])->toBe(['warehouse'])
+        ->and($plan->arguments['limit'])->toBe(3);
+});
+
+it('keeps the central warehouse out of a question about stores but not out of a question about warehouses', function (): void {
+    $stores = supplyPlans('в каких магазинах самая большая недостача по инвентаризациям за ноябрь, топ 3')[0];
+    $warehouses = supplyPlans('на каких складах самая большая недостача по инвентаризациям за ноябрь, топ 3')[0];
+
+    expect($stores->arguments['filters'])->toContain(['column' => 'warehouse', 'operator' => 'starts_with', 'value' => 'Магазин'])
+        ->and($warehouses->arguments['filters'] ?? [])->not->toContain(['column' => 'warehouse', 'operator' => 'starts_with', 'value' => 'Магазин']);
+});
+
+it('gives the second part of a returns question its own breakdown by product', function (): void {
+    $plans = supplyPlans('сколько товара вернули поставщикам в ноябре и какие позиции чаще всего');
+
+    expect($plans)->toHaveCount(2)
+        ->and($plans[0]->arguments)->not->toHaveKey('dimensions')
+        ->and($plans[1]->arguments['table'])->toBe(AnalyticsSchema::TABLE_SUPPLIER_RETURNS)
+        ->and($plans[1]->arguments['dimensions'])->toBe(['product_name'])
+        ->and($plans[1]->arguments['measures'])->toBe(['documents_count', 'quantity', 'supplier_return_amount'])
+        ->and($plans[1]->arguments['order_by'])->toBe('documents_count');
+});
+
+it('reads a number of days after "без продаж больше" as the length of the period, not as a revenue threshold', function (): void {
+    $plan = supplyPlans('какие товары лежат без продаж больше 60 дней и на какую сумму')[0];
+
+    expect($plan->tool)->toBe('inventory_analytics')
+        ->and($plan->arguments['action'])->toBe('dead_stock')
+        ->and($plan->arguments)->not->toHaveKey('materiality');
+});
+
+it('routes "сколько закупок" to the purchases table, not to sales', function (string $question): void {
+    $plans = supplyPlans($question);
+
+    expect($plans)->toHaveCount(1)
+        ->and($plans[0]->arguments['table'])->toBe(AnalyticsSchema::TABLE_PURCHASES)
+        ->and($plans[0]->arguments['measures'])->toContain('purchase_amount')
+        ->and($plans[0]->arguments['measures'])->not->toContain('revenue');
+})->with([
+    'сколько закупок было в ноябре',
+    'сколько закупок молока было в ноябре и на какую сумму',
+]);

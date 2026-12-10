@@ -746,6 +746,11 @@ final class ChartSpecBuilder
             $measures[] = $field;
         }
 
+        // Порядковый номер строки — не показатель: столбцы «Место» рядом с выручкой (ABC-анализ) ничего
+        // не измеряли и читались как величина. Остаётся только там, где кроме него нечего рисовать.
+        $withoutRank = array_values(array_filter($measures, static fn (string $field): bool => $field !== 'rank'));
+        $measures = $withoutRank === [] ? $measures : $withoutRank;
+
         // Доля — это тот же показатель, выраженный иначе.
         //
         // Рядом с выручкой она давала второй ряд другого порядка величины,

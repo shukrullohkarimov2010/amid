@@ -9,6 +9,7 @@ use App\Contracts\SourceAgnostic;
 use App\DTO\ToolCallDefinition;
 use App\Models\User;
 use App\Services\RAG\RAGService;
+use App\Services\Uploads\ActiveSourceResolver;
 
 /**
  * Tool for knowledge base queries.
@@ -67,9 +68,15 @@ final class KnowledgeBaseTool extends BaseTool implements ProvidesDocuments, Sou
         $results = $this->rag->search($query, $category, 5, $user);
 
         if (empty($results)) {
+            // Пока выбран файл-таблица, вопрос о числах — не к базе знаний: на такой пустой ответ модель
+            // отвечала «у меня нет инструмента», хотя инструмент файла рядом.
+            $dataset = $user !== null ? app(ActiveSourceResolver::class)->active($user) : null;
+
             return $this->success(
                 data: [],
-                message: __('No relevant documents found in the knowledge base.'),
+                message: $dataset !== null && $dataset->isTabular()
+                    ? __('В базе знаний ответа нет. Числа и сравнения по выбранному файлу считает инструмент query_uploaded_file: вызови его (показатель, разрез, отбор, сортировка).')
+                    : __('No relevant documents found in the knowledge base.'),
             );
         }
 

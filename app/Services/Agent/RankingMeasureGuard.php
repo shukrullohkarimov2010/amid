@@ -45,12 +45,18 @@ final class RankingMeasureGuard
 
         $measure = (string) $call->arguments['order_by'];
         [$banner, $body] = $this->splitBanner($content);
+        // Подпись периода из результата модель переписывает как есть: «за с 2026-11-01 по 2026-11-30».
+        $body = (string) preg_replace(
+            '/за\s+(?:период\s+)?(?:с\s+)?(\d{4})-(\d{2})-(\d{2})\s*(?:по|–|—|-)\s*(\d{4})-(\d{2})-(\d{2})/u',
+            'за $3.$2.$1–$6.$5.$4',
+            $body,
+        );
 
         if (preg_match(self::HINTS[$measure], mb_substr($body, 0, 400)) !== 1) {
             $ascending = ($call->arguments['order_direction'] ?? 'desc') === 'asc';
             $label = $call->result['data']['period']['label'] ?? null;
             $line = ($ascending ? 'Антирейтинг (наименьшие значения) по ' : 'Рейтинг по ').self::NAMES[$measure]
-                .(is_string($label) && $label !== '' ? ' за период '.$label : '').':';
+                .(is_string($label) && $label !== '' ? ' за период '.preg_replace('/(\d{4})-(\d{2})-(\d{2})/', '$3.$2.$1', $label) : '').':';
             $body = $line."\n\n".ltrim($body);
         }
 

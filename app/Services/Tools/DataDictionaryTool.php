@@ -171,19 +171,51 @@ final class DataDictionaryTool extends AnalyticsBaseTool
         // выданным за число отделов.
         $label = $dimension === 'category' ? 'товарные категории' : 'склады и магазины';
 
+        // Перечень обрезан по числу строк: настоящее число значений считается отдельно, иначе «сколько категорий» отвечалось
+        // числом обрезки («100»), а перечень выдавался за полный.
+        $total = $this->distinctValues(AnalyticsSchema::TABLE_SALES, $dimension);
+        $truncated = $total !== null && $total > count($values);
+
         return $this->success([
             'dimension' => $dimension,
             'label' => $label,
-            'count' => count($values),
+            'count' => $truncated ? $total : count($values),
+            'shown' => count($values),
+            'truncated' => $truncated,
             'values' => $values,
-            'conclusion' => sprintf(
-                'В данных %d %s: %s. Это полный перечень — значений, которых здесь нет, '
-                    .'в системе не существует, и подбирать похожее нельзя.',
-                count($values),
-                $label,
-                implode(', ', $values),
-            ),
+            'conclusion' => $truncated
+                ? sprintf(
+                    'В данных %d %s. Показаны %d самых ходовых (по числу строк продаж): %s. Это НЕ полный перечень: назвать отсутствующей категорию, '
+                        .'которой нет в этом списке, нельзя — её нужно искать в витрине по названию.',
+                    $total,
+                    $label,
+                    count($values),
+                    implode(', ', $values),
+                )
+                : sprintf(
+                    'В данных %d %s: %s. Это полный перечень — значений, которых здесь нет, '
+                        .'в системе не существует, и подбирать похожее нельзя.',
+                    count($values),
+                    $label,
+                    implode(', ', $values),
+                ),
         ], 'Перечень значений разреза');
+    }
+
+    /**
+     * Сколько всего разных значений у колонки (не обрезанное числом строк перечня).
+     */
+    private function distinctValues(string $table, string $column): ?int
+    {
+        $rows = $this->fetch(sprintf(
+            'SELECT uniqExact(%s) AS total FROM %s WHERE %s != %s',
+            $column,
+            $this->schema->qualifiedName($table),
+            $column,
+            SqlEscaper::literal(''),
+        ));
+
+        return isset($rows[0]['total']) && is_numeric($rows[0]['total']) ? (int) $rows[0]['total'] : null;
     }
 
     /**

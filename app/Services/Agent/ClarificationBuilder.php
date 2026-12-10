@@ -5,19 +5,20 @@ declare(strict_types=1);
 namespace App\Services\Agent;
 
 use App\Contracts\KnowsTheAssortment;
+use App\Contracts\LLMDriver;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 
 /**
  * Уточняющий вопрос с вариантами ответа — вместо заглушки «я не понял, переформулируйте».
  *
- * Варианты составляет код, а не модель, по той же причине, что и подсказки под ответом
- * (FollowUpSuggester): маршрут вопроса к инструменту детерминирован, и вариант, до которого
- * маршрут не доходит, оказался бы кнопкой, ведущей в новое «не понял». Поэтому КАЖДЫЙ
- * вариант прогоняется через планировщик и выбрасывается, если плана нет или названа
- * несуществующая сущность.
+ * Варианты по смыслу вопроса предлагает модель, а оставляет код: шаблоны давали одни и те же четыре кнопки на любой
+ * непонятный вопрос. Маршрут вопроса к инструменту детерминирован, и вариант, до которого маршрут не доходит, оказался
+ * бы кнопкой, ведущей в новое «не понял», — поэтому КАЖДЫЙ вариант прогоняется через планировщик и выбрасывается,
+ * если плана нет, названа несуществующая сущность или товар и магазин, которых человек не называл.
  *
- * Названия магазинов берутся из справочника витрины, показатели и разрезы — из словаря
- * планировщика. Ничего не сочиняется: вариант — это вопрос, который система заведомо
- * умеет отвечать, собранный из слов, которые человек уже сказал.
+ * Когда модель недоступна или предложила меньше четырёх годных, добирают шаблоны из слов, которые человек уже сказал:
+ * названия магазинов — из справочника витрины, показатели и разрезы — из словаря планировщика.
  *
  * Кнопка отправляет вариант дословно, поэтому он написан законченным вопросом,
  * а не обрывком.
@@ -64,6 +65,10 @@ final class ClarificationBuilder
         'Чего не хватает на складах',
         'Какие категории выросли за последний месяц',
         'Выручка по магазинам за прошлый месяц',
+        'Маржа по категориям за прошлый месяц',
+        'Средний чек по магазинам за прошлый месяц',
+        'Динамика выручки по неделям за прошлый месяц',
+        'Списания по магазинам за прошлый месяц',
     ];
 
     /**
@@ -85,6 +90,7 @@ final class ClarificationBuilder
     public function __construct(
         private readonly QueryPlanner $planner,
         private readonly KnowsTheAssortment $assortment,
+        private readonly ?LLMDriver $llm = null,
     ) {}
 
     /**
@@ -171,12 +177,13 @@ final class ClarificationBuilder
             }
         }
 
-        $options = $this->workable($candidates, $query);
+        // Сначала варианты по смыслу самого вопроса, шаблоны добирают до четырёх.
+        $options = $this->workable([...$this->proposed($query, $previousQuery), ...$candidates], $query);
 
         // Меньше двух вариантов выбором не назвать: добираем общими, чтобы человеку было
         // от чего оттолкнуться, и тогда вопрос тоже общий.
         if (count($options) < 2) {
-            $starters = $this->workable(self::STARTERS, $query);
+            $starters = $this->workable($this->starters($query), $query);
             $options = array_values(array_unique([...$options, ...$starters]));
             $options = array_slice($options, 0, self::LIMIT);
 
@@ -190,6 +197,124 @@ final class ClarificationBuilder
         }
 
         return ['question' => $question, 'options' => $options];
+    }
+
+    /**
+     * Варианты по словам самого вопроса: предлагает модель, оставляет код.
+     *
+     * Модель получает только вопрос пользователя и прошлый вопрос — данных сети в запросе нет.
+     *
+     * @return list<string>
+     */
+    private function proposed(string $query, ?string $previousQuery): array
+    {
+        if ($this->llm === null || trim($query) === '') {
+            return [];
+        }
+
+        $system = 'Сотрудник сети магазинов написал сообщение, и неясно, что именно ему показать. Предложи 6 разных коротких вопросов '
+            .'к данным сети — те, что он вероятнее всего имел в виду, по смыслу его слов. Система умеет: выручка, маржа, рентабельность, '
+            .'количество, чеки, средний чек, средняя цена; разрезы по магазинам, категориям, товарам, дням недели, неделям, месяцам; '
+            .'лучшие и худшие; сравнение двух периодов, что выросло и что упало; остатки, чего не хватает, неликвид; закупки, '
+            .'поставщики, возвраты, списания, перемещения. Не придумывай названий товаров, категорий, поставщиков и магазинов: только '
+            .'названные им. Период — названный им, иначе «за прошлый месяц». Каждый вопрос законченный, на русском, до 12 слов. '
+            .'Ответ — только JSON без пояснений: {"questions": ["..."]}.';
+        $user = 'Сообщение: «'.$query.'»'.($previousQuery === null || trim($previousQuery) === '' ? '' : "\nПрошлый вопрос: «".$previousQuery.'»');
+
+        try {
+            $response = $this->llm->chat(
+                [['role' => 'system', 'content' => $system], ['role' => 'user', 'content' => $user]],
+                [],
+                ['max_tokens' => 1500, 'temperature' => 0.3],
+            );
+        } catch (Throwable $e) {
+            Log::info('clarification_proposals', ['error' => mb_substr($e->getMessage(), 0, 120)]);
+
+            return [];
+        }
+
+        if (preg_match('/\{.*\}/su', (string) $response->content, $json) !== 1) {
+            return [];
+        }
+
+        $questions = json_decode($json[0], true)['questions'] ?? null;
+        $said = trim($query.' '.$previousQuery);
+
+        return array_values(array_filter(
+            is_array($questions) ? $questions : [],
+            fn (mixed $question): bool => is_string($question) && mb_strlen($question) >= 8 && mb_strlen($question) <= 120
+                && $this->namesOnlyWhatWasSaid($question, $said),
+        ));
+    }
+
+    /**
+     * Вариант не вводит товара, категории, поставщика или магазина, которых человек не называл.
+     */
+    private function namesOnlyWhatWasSaid(string $question, string $said): bool
+    {
+        $stores = $this->planner->recognized($said)['stores'];
+        preg_match_all('/\p{L}{3,}/u', mb_strtolower($said), $words);
+
+        foreach ($this->planner->planAll($question) as $plan) {
+            $named = (array) ($plan->arguments['warehouse'] ?? []);
+
+            foreach ((array) ($plan->arguments['filters'] ?? []) as $filter) {
+                $column = $filter['column'] ?? null;
+                $values = array_map('strval', (array) ($filter['value'] ?? []));
+
+                if ($column === 'warehouse' && in_array($filter['operator'] ?? null, ['eq', 'in'], true)) {
+                    array_push($named, ...$values);
+                }
+
+                if (in_array($column, ['product_name', 'name', 'category', 'sku', 'supplier'], true) && ! $this->sharesWord($values, $words[0])) {
+                    return false;
+                }
+            }
+
+            if (array_diff($named, $stores) !== []) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Есть ли у названий отбора слово, однокоренное сказанному.
+     *
+     * @param  list<string>  $values
+     * @param  list<string>  $said
+     */
+    private function sharesWord(array $values, array $said): bool
+    {
+        foreach ($values as $value) {
+            preg_match_all('/\p{L}{3,}/u', mb_strtolower($value), $parts);
+
+            foreach ($parts[0] as $part) {
+                foreach ($said as $word) {
+                    $need = max(3, min(mb_strlen($part), mb_strlen($word)) - 2);
+
+                    if (mb_substr($part, 0, $need) === mb_substr($word, 0, $need)) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Общие вопросы: первый всегда на месте, остальные начинаются с разного — на разные сообщения разные кнопки.
+     *
+     * @return list<string>
+     */
+    private function starters(string $query): array
+    {
+        $rest = array_slice(self::STARTERS, 1);
+        $from = crc32(mb_strtolower(trim($query))) % count($rest);
+
+        return [self::STARTERS[0], ...array_slice($rest, $from), ...array_slice($rest, 0, $from)];
     }
 
     /**
@@ -207,7 +332,7 @@ final class ClarificationBuilder
                 $this->assortment->warehouses(),
                 static fn (string $store): bool => ! str_starts_with($store, 'РЦ'),
             ));
-        } catch (\Throwable) {
+        } catch (Throwable) {
             return null;
         }
 
@@ -271,7 +396,7 @@ final class ClarificationBuilder
     {
         try {
             $similar = self::similarCategories($name, $this->assortment->categories());
-        } catch (\Throwable) {
+        } catch (Throwable) {
             return null;
         }
 

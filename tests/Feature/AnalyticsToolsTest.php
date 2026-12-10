@@ -544,6 +544,75 @@ class AnalyticsToolsTest extends TestCase
 
         // Главный виновник снижения назван по имени.
         $this->assertSame('Мыло', $result['data']['top_decline_drivers'][0]['item']);
+
+        // Все пять составляющих — одной строкой, со знаками.
+        $this->assertStringContainsString('Изменение −15 000,00 складывается из пяти составляющих', $decomposition['breakdown_text']);
+        $this->assertStringContainsString('новые позиции +15 000,00; выбывшие позиции −20 000,00', $decomposition['breakdown_text']);
+    }
+
+    /**
+     * «Быстрее всего растёт» — проценты, и позиция с мизерной базой не должна возглавлять рейтинг роста.
+     */
+    public function test_explain_change_ranks_growth_by_percent_above_a_base_floor(): void
+    {
+        Http::fake(function (Request $request) {
+            $sql = $request->body();
+
+            if (str_contains($sql, 'min(date) AS first_date')) {
+                return Http::response($this->toJsonEachRow([
+                    ['first_date' => '2025-01-01', 'last_date' => '2026-08-09', 'rows' => 1000],
+                ]));
+            }
+
+            if (str_contains($sql, 'max(updated_at)')) {
+                return Http::response($this->toJsonEachRow([['updated_at' => '2026-08-09 03:00:00']]));
+            }
+
+            if (str_contains($sql, "date >= '2026-07-01'")) {
+                return Http::response($this->toJsonEachRow([
+                    ['item' => 'Крупный', 'rev_sum' => 1100000.0, 'qty_sum' => 1000.0, 'mrg_sum' => 1.0],
+                    ['item' => 'Средний', 'rev_sum' => 6000.0, 'qty_sum' => 100.0, 'mrg_sum' => 1.0],
+                    ['item' => 'Мизерный', 'rev_sum' => 60.0, 'qty_sum' => 10.0, 'mrg_sum' => 1.0],
+                    ['item' => 'Падающий', 'rev_sum' => 1000.0, 'qty_sum' => 10.0, 'mrg_sum' => 1.0],
+                ]));
+            }
+
+            return Http::response($this->toJsonEachRow([
+                ['item' => 'Крупный', 'rev_sum' => 1000000.0, 'qty_sum' => 1000.0, 'mrg_sum' => 1.0],
+                ['item' => 'Средний', 'rev_sum' => 2000.0, 'qty_sum' => 100.0, 'mrg_sum' => 1.0],
+                ['item' => 'Мизерный', 'rev_sum' => 5.0, 'qty_sum' => 1.0, 'mrg_sum' => 1.0],
+                ['item' => 'Падающий', 'rev_sum' => 4000.0, 'qty_sum' => 10.0, 'mrg_sum' => 1.0],
+            ]));
+        });
+
+        $result = app(ChangeExplanationTool::class)->execute([
+            'measure' => 'revenue',
+            'dimension' => 'product_name',
+            'period_start' => '2026-07-01',
+            'period_end' => '2026-07-31',
+            'baseline_start' => '2026-06-01',
+            'baseline_end' => '2026-06-30',
+            'limit' => 3,
+            'list_changes' => 'top_rate_up',
+        ]);
+
+        $this->assertTrue($result['success']);
+
+        // Перечень по проценту дописывается готовым: порядок «Средний», затем «Крупный», порог базы назван.
+        $appendix = $result['data']['answer_appendix'];
+        $this->assertStringContainsString('Быстрее всего выросли, по проценту (2)', $appendix);
+        $this->assertLessThan(mb_strpos($appendix, '- Крупный'), mb_strpos($appendix, '- Средний'));
+        $this->assertStringNotContainsString('Мизерный', $appendix);
+        $this->assertStringContainsString('+200%', $appendix);
+
+        $rates = array_column($result['data']['top_growth_rates'], 'item');
+
+        // По рублям лидирует «Крупный», по проценту — «Средний»; «Мизерный» (+1100%) отсечён порогом базы.
+        $this->assertSame('Крупный', $result['data']['top_growth_drivers'][0]['item']);
+        $this->assertSame(['Средний', 'Крупный'], $rates);
+        $this->assertSame(['Падающий'], array_column($result['data']['top_decline_rates'], 'item'));
+        $this->assertGreaterThan(5.0, $result['data']['rate_floor']['baseline_min']);
+        $this->assertStringContainsString('top_growth_rates', $result['data']['rate_floor']['note']);
     }
 
     /**

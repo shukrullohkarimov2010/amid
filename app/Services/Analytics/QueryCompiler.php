@@ -190,6 +190,26 @@ final class QueryCompiler
     }
 
     /**
+     * Сумма складывающегося показателя по строкам, прошедшим порог: «убыток по убыточным товарам», а не маржа всей сети.
+     */
+    public function compileMatchingTotal(PivotSpec $spec, string $measure): string
+    {
+        $matching = new PivotSpec(
+            table: $spec->table,
+            measures: [$measure],
+            dimensions: $spec->dimensions,
+            filters: $spec->filters,
+            period: $spec->period,
+            orderBy: null,
+            orderDirection: 'desc',
+            limit: 10_000_000,
+            materiality: $spec->materiality,
+        );
+
+        return 'SELECT sum('.$this->measureAlias($measure).') AS s FROM ('.$this->compile($matching).')';
+    }
+
+    /**
      * Число в SQL — без экспоненты и без локальной запятой.
      *
      * `(string) 0.05` в некоторых локалях даёт «0,05», а очень мелкое
@@ -302,6 +322,28 @@ final class QueryCompiler
                 ],
                 $derived['document_total_sql'],
             ).')';
+        }
+
+        if ($derived !== null && isset($derived['marks'])) {
+            $conditions = [];
+
+            foreach ($filter->values as $value) {
+                if (! in_array($filter->operator, ['eq', 'in'], true) || ! isset($derived['marks'][(string) $value])) {
+                    throw InvalidAnalyticsQueryException::invalidFilter(sprintf('отбор «%s» принимает eq или in: %s', $filter->column, implode(', ', array_keys($derived['marks']))));
+                }
+
+                $mark = SqlEscaper::literal($derived['marks'][(string) $value]);
+                $others = SqlEscaper::literal(implode('|', array_diff_key($derived['marks'], [(string) $value => true])));
+
+                // Без пометки в названии упаковку называет категория («Сок т/п»).
+                $conditions[] = sprintf(
+                    '(match(lowerUTF8(product_name), %1$s) OR (match(lowerUTF8(category), %1$s) AND NOT match(lowerUTF8(product_name), %2$s)))',
+                    $mark,
+                    $others,
+                );
+            }
+
+            return '('.implode(' OR ', $conditions).')';
         }
 
         if ($derived !== null && isset($derived['range_sql'])) {

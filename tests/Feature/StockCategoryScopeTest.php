@@ -265,6 +265,56 @@ test('inventory analytics reads every table under the category condition', funct
     }
 })->with(['overview', 'dead_stock', 'stockout_risk', 'turnover']);
 
+test('the stock value split into virtual and real stock is read under the category condition too', function (): void {
+    $mart = new class extends ClickHouseService
+    {
+        /** @var list<string> */
+        public array $queries = [];
+
+        public function __construct() {}
+
+        public function readQuery(string $query): array
+        {
+            CategoryScope::assertScoped($query);
+            app(ReadOnlyQueryGuard::class)->assertReadOnly($query);
+            $this->queries[] = $query;
+
+            if (str_contains($query, 'AS stock_virtual_value')) {
+                return [['positions' => 1, 'stock_value' => 500, 'stock_virtual_value' => 400, 'stock_real_cost' => 60]];
+            }
+
+            if (str_contains($query, 'AS conditional')) {
+                return [['place' => 'Магазин 1', 'shown' => 500, 'conditional' => 400, 'at_cost' => 60]];
+            }
+
+            if (str_starts_with($query, 'SELECT st.sku AS sku')) {
+                return [[
+                    'sku' => 'TOY-1', 'product_name' => 'Кукла', 'category' => 'Игрушки', 'quantity' => 5, 'reserved' => 0,
+                    'available' => 5, 'stock_value' => 500, 'sold_quantity' => 90, 'revenue' => 1000,
+                ]];
+            }
+
+            return [];
+        }
+    };
+    $this->app->instance(ClickHouseService::class, $mart);
+
+    $result = app(InventoryAnalyticsTool::class)->execute(
+        ['action' => 'overview', 'include_warehouses' => true, 'warehouse_kind' => 'stores'],
+        stockScopeUser('category-manager', 'Игрушки'),
+    );
+
+    $split = array_values(array_filter($mart->queries, static fn (string $query): bool => str_contains($query, 'AS conditional')));
+
+    expect($result['success'])->toBeTrue()
+        ->and($split)->toHaveCount(1)
+        ->and(stockScopeText($result))->toContain('Стоимость запаса без условного остатка');
+
+    foreach ($mart->queries as $query) {
+        expect($query)->toContain(CategoryScope::marker());
+    }
+});
+
 test('a manager without pinned categories gets a refusal and nothing is read', function (string $tool, array $arguments): void {
     Http::fake();
 
@@ -322,3 +372,89 @@ test('an administrator and a user who sees all categories are not restricted', f
         expect($query)->not->toContain(CategoryScope::marker());
     }
 })->with(['admin', 'marketer']);
+
+test('the stock value by category lists categories with the virtual stock apart, under the category condition', function (): void {
+    $mart = new class extends ClickHouseService
+    {
+        /** @var list<string> */
+        public array $queries = [];
+
+        public function __construct() {}
+
+        public function readQuery(string $query): array
+        {
+            CategoryScope::assertScoped($query);
+            app(ReadOnlyQueryGuard::class)->assertReadOnly($query);
+            $this->queries[] = $query;
+
+            if (str_contains($query, 'AS stock_virtual_value')) {
+                return [['positions' => 1, 'stock_value' => 500, 'stock_virtual_value' => 400, 'stock_real_cost' => 60]];
+            }
+
+            if (str_contains($query, 'AS conditional')) {
+                return [['place' => 'Игрушки', 'shown' => 500, 'conditional' => 400, 'at_cost' => 60]];
+            }
+
+            if (str_starts_with($query, 'SELECT st.sku AS sku')) {
+                return [[
+                    'sku' => 'TOY-1', 'product_name' => 'Кукла', 'category' => 'Игрушки', 'quantity' => 5, 'reserved' => 0,
+                    'available' => 5, 'stock_value' => 500, 'sold_quantity' => 90, 'revenue' => 1000,
+                ]];
+            }
+
+            return [];
+        }
+    };
+    $this->app->instance(ClickHouseService::class, $mart);
+
+    $data = app(InventoryAnalyticsTool::class)->execute(
+        ['action' => 'overview', 'include_categories' => true, 'limit' => 5],
+        stockScopeUser('category-manager', 'Игрушки'),
+    )['data'];
+
+    $split = array_values(array_filter($mart->queries, static fn (string $query): bool => str_contains($query, 'AS conditional')));
+
+    expect($split)->toHaveCount(1)
+        ->and($split[0])->toContain('category AS place')->and($split[0])->toContain(CategoryScope::marker())
+        ->and($data['appendix_title'])->toBe('Стоимость запаса')
+        ->and($data['answer_appendix'])->toContain('• Игрушки — 100,00 по цене продажи, 60,00 по себестоимости (ещё 400,00 условного остатка)')
+        ->and($data['answer_appendix'])->toContain('Показаны 1 категорий из 1')
+        ->and($data['answer_guidance'])->toContain('категориям');
+});
+
+test('the stock value by category sums unrounded row values so the total matches the mart to the kopeck', function (): void {
+    $mart = new class extends ClickHouseService
+    {
+        public function __construct() {}
+
+        public function readQuery(string $query): array
+        {
+            if (str_contains($query, 'AS stock_virtual_value')) {
+                return [['positions' => 400, 'stock_value' => 1.6, 'stock_virtual_value' => 0, 'stock_real_cost' => 0.8]];
+            }
+
+            if (str_contains($query, 'AS conditional')) {
+                return array_map(static fn (int $index): array => [
+                    'place' => 'Игрушки '.$index, 'shown' => 0.004, 'conditional' => 0, 'at_cost' => 0.002,
+                ], range(1, 400));
+            }
+
+            if (str_starts_with($query, 'SELECT st.sku AS sku')) {
+                return [[
+                    'sku' => 'TOY-1', 'product_name' => 'Кукла', 'category' => 'Игрушки', 'quantity' => 5, 'reserved' => 0,
+                    'available' => 5, 'stock_value' => 500, 'sold_quantity' => 90, 'revenue' => 1000,
+                ]];
+            }
+
+            return [];
+        }
+    };
+    $this->app->instance(ClickHouseService::class, $mart);
+
+    $data = app(InventoryAnalyticsTool::class)->execute(
+        ['action' => 'overview', 'include_categories' => true, 'limit' => 5],
+        stockScopeUser('category-manager', 'Игрушки'),
+    )['data'];
+
+    expect($data['answer_appendix'])->toContain('1,60 по цене последней продажи, 0,80 по себестоимости');
+});

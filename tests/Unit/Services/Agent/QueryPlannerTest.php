@@ -257,6 +257,79 @@ class QueryPlannerTest extends TestCase
     }
 
     /**
+     * Свойства, которые пользователь велит не учитывать, предметом вопроса не становятся.
+     *
+     * «Вне зависимости от тары упаковки, объёма и бренда» раньше делало предметом слово «тара»
+     * и включало в разбор все три названных свойства, хотя они названы, чтобы их отбросить.
+     * Вызов с таким предметом отклонялся проверкой аргументов, и стадия в чате становилась красной.
+     */
+    public function test_it_drops_properties_the_user_asked_to_ignore(): void
+    {
+        $plan = $this->planner->plan(
+            'какие вкусы лимонадов предпочитают покупатели сделай рейтинг вне зависимости от тары упаковки, '
+                .'объема в упаковке и бренда лимонадов за месяц ноябрь',
+        );
+
+        $this->assertSame('analyze_product_attributes', $plan->tool);
+        $this->assertSame('лимонад', $plan->arguments['query']);
+        $this->assertSame(['flavour'], $plan->arguments['attributes']);
+        // «Предпочитают» — это сколько раз выбирали, то есть штуки, а не рубли.
+        $this->assertSame('quantity', $plan->arguments['measure']);
+    }
+
+    /**
+     * «Это какие бренды?» следом за вопросом про ноябрь — тоже про ноябрь.
+     *
+     * Наследование периода работало только для сводных запросов, и вопрос про марки молча уходил на «последние 90 дней»:
+     * цифры другого периода под видом продолжения разговора.
+     */
+    public function test_a_follow_up_about_attributes_keeps_the_period_of_the_conversation(): void
+    {
+        $plans = $this->planner->planAll(
+            'это какие бренды лимонадов?',
+            null,
+            'какие вкусы лимонадов предпочитают покупатели за месяц ноябрь',
+        );
+
+        $this->assertCount(1, $plans);
+        $this->assertSame('analyze_product_attributes', $plans[0]->tool);
+        $this->assertSame(['brand'], $plans[0]->arguments['attributes']);
+        $this->assertSame('2026-11-01', $plans[0]->arguments['period_start']);
+        $this->assertSame('2026-11-30', $plans[0]->arguments['period_end']);
+        $this->assertArrayNotHasKey('period', $plans[0]->arguments);
+    }
+
+    /**
+     * «Популярнее», «предпочитают» — слова о порядке, а не товар, даже если стоят в наименовании.
+     *
+     * В живой витрине есть «Популярн…», и вопрос «какие вкусы йогуртов популярнее» разбирал вместо йогуртов этот
+     * пустой срез и отвечал «данные не найдены». Выбор предмета зависит от числа наименований в живой витрине,
+     * в подставной он не воспроизводится, поэтому проверяется сам список слов вопроса.
+     */
+    public function test_ranking_words_are_never_candidates_for_the_subject(): void
+    {
+        $stems = (new \ReflectionClass(SubjectResolver::class))->getReflectionConstant('STOPWORD_STEMS')->getValue();
+
+        foreach (['популярнее', 'популярные', 'предпочитают', 'предпочтения', 'востребованные'] as $word) {
+            $this->assertTrue(
+                array_reduce($stems, static fn (bool $found, string $stem): bool => $found || str_starts_with($word, $stem), false),
+                $word.' должно быть словом вопроса, а не предметом',
+            );
+        }
+    }
+
+    /**
+     * Те же слова без «вне зависимости» остаются запрошенными свойствами.
+     */
+    public function test_it_keeps_properties_that_are_not_excluded(): void
+    {
+        $plan = $this->planner->plan('что важнее для покупателей лимонадов: вкус или объём или бренд');
+
+        $this->assertSame('analyze_product_attributes', $plan->tool);
+        $this->assertEqualsCanonicalizing(['flavour', 'volume', 'brand'], $plan->arguments['attributes']);
+    }
+
+    /**
      * Тот самый вопрос, на котором прежний разбор ломался.
      *
      * Хвост после оборота давал в фильтр «напитков прежде чем купить какой

@@ -224,7 +224,8 @@ final class AttributeAnalysisTool extends AnalyticsBaseTool implements RequiresG
             }
 
             $period = $this->periodFor($arguments);
-            $filters = $this->filtersFrom($arguments);
+            $groupCategories = $this->categoriesNamedBy($arguments, $period);
+            $filters = $this->filtersFrom($arguments, $groupCategories);
             $rows = $this->fetch($this->buildQuery($period, $filters));
 
             // Слово из вопроса может называть не товар, а товарную группу.
@@ -279,6 +280,32 @@ final class AttributeAnalysisTool extends AnalyticsBaseTool implements RequiresG
             $products = $this->products($rows, $measure);
             $analysis = $this->analyze($products, $arguments, $measure);
 
+            // Спрошено одно свойство — ответ это рейтинг его значений, а не то, насколько оно объясняет разброс по товарам.
+            if ($this->answersWithValues($arguments) && count($analysis['attributes']) === 1) {
+                $analysis = $this->asValueRanking($analysis, $measure);
+            }
+
+            $valueRanking = $this->answersWithValues($arguments) && count($analysis['attributes']) === 1
+                ? $this->valueRankingRows($analysis['attributes'][0]['all_values'] ?? $analysis['attributes'][0]['values'] ?? [], $measure)
+                : [];
+
+            foreach ($analysis['attributes'] as $index => $attributeAnalysis) {
+                unset($analysis['attributes'][$index]['all_values']);
+            }
+
+            $categoryBreakdown = $this->categoryBreakdown($products);
+
+            $categoryNote = $groupCategories === [] ? '' : sprintf(
+                ' Отобраны товары категорий: «%s». Товары, у которых слово «%s» есть только в названии, а категория другая, в расчёт не входят — скажи это в ответе.',
+                implode('», «', $groupCategories),
+                trim((string) $arguments['query']),
+            ).(count($groupCategories) > 1 ? sprintf(
+                ' В справочнике «%s» — это несколько отдельных категорий (%d), и ответ складывается из них всех: назови каждую категорию и её долю из category_breakdown. '
+                    .'Подписи вроде «ж/б», «п/б», «с/б», «т/п» — сокращения упаковки (жестяная банка, пластиковая бутылка, стекло, тетрапак); других расшифровок не выдумывай.',
+                trim((string) $arguments['query']),
+                count($groupCategories),
+            ) : '');
+
             // Выборка ограничена самыми продаваемыми артикулами. Если срез больше — это надо сказать числами,
             // а не молчать: «покрытие 80 %» считалось внутри выборки и выглядело как покрытие всего среза.
             $slice = count($rows) >= self::MAX_SKUS ? $this->sliceTotals($period, $filters, $measure, array_sum(array_column($products, 'value'))) : null;
@@ -298,6 +325,8 @@ final class AttributeAnalysisTool extends AnalyticsBaseTool implements RequiresG
                 [
                     'found' => true,
                     'selection' => $this->selectionDescription($arguments),
+                    'selected_categories' => $groupCategories,
+                    'category_breakdown' => $categoryBreakdown,
                     'measure' => $measure,
                     'products_analyzed' => count($products),
                     'slice' => $slice,
@@ -337,10 +366,18 @@ final class AttributeAnalysisTool extends AnalyticsBaseTool implements RequiresG
                     // «coverage_percent»: семь рядов разной природы под
                     // английскими именами. Товаров, о которых спросили,
                     // на картинке не было вовсе.
-                    'chart_rows' => 'top_products',
-                    'chart_label' => 'product_name',
+                    //
+                    // Спрошено ОДНО свойство — на графике его значения («яблоко», «персик»), а не товары, которых в
+                    // таком ответе нет (top_products пуст), и не служебные слова наименований из frequent_tokens:
+                    // сборщик подхватывал их как «первый набор строк», и на картинке стояли «сок», «т/п», «200мл»,
+                    // «добрый» с числом товаров, хотя рейтинг вкусов был совсем другим.
+                    'value_ranking' => $valueRanking,
+                    // Подпись колонки значений на графике — название свойства («Вкус или вид»), а не «Значение».
+                    ...($valueRanking === [] ? [] : ['field_labels' => ['value' => (string) ($analysis['attributes'][0]['label'] ?? 'Значение')]]),
+                    'chart_rows' => $valueRanking === [] ? 'top_products' : 'value_ranking',
+                    'chart_label' => $valueRanking === [] ? 'product_name' : 'value',
                     'frequent_tokens' => $this->frequentTokens($products),
-                    'conclusion' => $analysis['conclusion'].$sliceNote,
+                    'conclusion' => $analysis['conclusion'].$categoryNote.$sliceNote,
                     'caveats' => [
                         'Это структура фактических продаж, а не исследование поведения покупателей: '
                             .'данных о просмотрах, сравнении товаров и мотивах выбора в системе нет.',
@@ -355,6 +392,12 @@ final class AttributeAnalysisTool extends AnalyticsBaseTool implements RequiresG
                             .'решающим или имеющим наибольшее значение — их различие не измеримо.',
                         'Связь свойства с продажами не означает причины: на выручку влияют также цена, '
                             .'промо, выкладка и наличие товара на полке.',
+                        ...(in_array('brand', array_column($analysis['attributes'], 'attribute'), true) || $this->answersWithValues($arguments)
+                            ? ['Марка берётся из кавычек наименования, а без них — из слов между видом товара и размером '
+                                .'(«Сок Добрый 1л» — марка «Добрый»). Это правило по порядку слов, а не справочник марок: '
+                                .'одна марка в разных написаниях («Tropic» и «Тропик») считается разными, '
+                                .'а у «Алоэ Вера Амид» в марку попало и название вкуса. Скажи об этом одной фразой.']
+                            : []),
                     ],
                 ] + $this->sourceMeta($period),
                 'Разбор ассортимента по свойствам выполнен',
@@ -381,13 +424,16 @@ final class AttributeAnalysisTool extends AnalyticsBaseTool implements RequiresG
      * сверяются со схемой и экранируются — модель не пишет SQL и здесь.
      *
      * @param  array<string, mixed>  $arguments
+     * @param  list<string>  $groupCategories  категории, названные словом запроса
      * @return list<AnalyticsFilter>
      */
-    private function filtersFrom(array $arguments): array
+    private function filtersFrom(array $arguments, array $groupCategories = []): array
     {
         $specifications = [];
 
-        if (($query = $this->stringOrNull($arguments['query'] ?? null)) !== null) {
+        if ($groupCategories !== []) {
+            $specifications[] = ['column' => 'category', 'operator' => 'in', 'value' => $groupCategories];
+        } elseif (($query = $this->stringOrNull($arguments['query'] ?? null)) !== null) {
             // Одно слово ищется по началу слова: «кола» стоит внутри
             // «шоколад», «сок» — внутри «Колосок», и вхождение приводило
             // бы разбор свойств к чужим товарам. Составной запрос остаётся
@@ -411,6 +457,114 @@ final class AttributeAnalysisTool extends AnalyticsBaseTool implements RequiresG
         }
 
         return $this->buildFilters($specifications, AnalyticsSchema::TABLE_SALES);
+    }
+
+    /**
+     * Категории, названные словом запроса: «сок» — это «Сок т/п» и «Сок п/б», а не всё, где в названии есть «сок».
+     *
+     * Отбор по слову в названии приносил в «соки» йогурт, консервы «в собственном соку», соковыжималки и фен.
+     *
+     * @param  array<string, mixed>  $arguments
+     * @param  array{start: string, end: string, label: string, days: int}  $period
+     * @return list<string>
+     */
+    private function categoriesNamedBy(array $arguments, array $period): array
+    {
+        $query = FilterValueResolver::normalize((string) $this->stringOrNull($arguments['query'] ?? null));
+
+        if ($this->stringOrNull($arguments['category'] ?? null) !== null || preg_match('/^\p{L}{3,}$/u', $query) !== 1) {
+            return [];
+        }
+
+        $rows = $this->fetch(sprintf(
+            'SELECT DISTINCT category AS category_name FROM %s WHERE %s ORDER BY category_name',
+            $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES),
+            $this->compiler->compileWhere(AnalyticsSchema::TABLE_SALES, $period, []),
+        ));
+
+        // «соки» называет категории, начинающиеся словом «Сок».
+        $forms = [$query, (string) preg_replace('/[иы]$/u', '', $query)];
+        $named = [];
+
+        foreach ($rows as $row) {
+            $category = (string) ($row['category_name'] ?? '');
+            $first = preg_split('/[\s,(]+/u', FilterValueResolver::normalize($category))[0] ?? '';
+
+            if ($category !== '' && in_array($first, $forms, true)) {
+                $named[] = $category;
+            }
+        }
+
+        return $named;
+    }
+
+    /**
+     * Ответ на вопрос об одном свойстве: рейтинг его значений по продажам.
+     *
+     * Доля объяснённого разброса отвечает на другое — почему один ТОВАР продаётся лучше другого. На «какие вкусы
+     * берут» из неё выходило «выраженного предпочтения не видно», когда яблочного сока продавали вдвое больше
+     * следующего вкуса.
+     *
+     * @param  array{attributes: list<array<string, mixed>>, ranking: list<array<string, mixed>>, measured_attributes: list<array<string, mixed>>, ranking_conclusive: bool, ranking_gap_points: float|null, min_ranking_gap_points: float, conclusion: string}  $analysis
+     * @return array<string, mixed>
+     */
+    private function asValueRanking(array $analysis, string $measure): array
+    {
+        $attribute = $analysis['attributes'][0];
+        $values = $attribute['values'];
+
+        if (count($values) < 2) {
+            return $analysis;
+        }
+
+        $unit = (string) $this->schema->measure(AnalyticsSchema::TABLE_SALES, $measure)['unit'];
+        $parts = [];
+
+        foreach (array_slice($values, 0, 10) as $position => $row) {
+            $parts[] = sprintf(
+                '%d) «%s» — %s %s (%s%%)',
+                $position + 1,
+                $row['value'],
+                number_format((float) $row['total'], 2, ',', ' '),
+                $unit,
+                str_replace('.', ',', (string) $row['share_percent']),
+            );
+        }
+
+        $ratio = (float) $values[1]['total'] > 0 ? round((float) $values[0]['total'] / (float) $values[1]['total'], 1) : null;
+        $leader = $ratio !== null && $ratio < 1.1
+            ? sprintf('Первые два значения идут почти наравне: «%s» и «%s».', $values[0]['value'], $values[1]['value'])
+            : sprintf(
+                'Лидер — «%s»: %s%% распознанного%s.',
+                $values[0]['value'],
+                str_replace('.', ',', (string) $values[0]['share_percent']),
+                $ratio === null ? '' : sprintf(', в %s раза больше, чем «%s»', str_replace('.', ',', (string) $ratio), $values[1]['value']),
+            );
+
+        $coverage = $attribute['coverage_percent'];
+        $missing = $coverage === null || $coverage >= 100.0 ? '' : sprintf(
+            ' Признак «%s» распознан у %s%% показателя; у остальных %s%% значения в названии нет, и в рейтинг они не входят — обязательно скажи это.',
+            $attribute['label'],
+            str_replace('.', ',', (string) $coverage),
+            str_replace('.', ',', (string) Metrics::round(100.0 - $coverage, 2)),
+        );
+
+        $analysis['conclusion'] = sprintf(
+            'Продажи по значениям признака «%s»: %s. %s%s Это рейтинг фактических продаж: отвечай по нему и не пиши, что выраженного предпочтения не видно.',
+            $attribute['label'],
+            implode('; ', $parts),
+            $leader,
+            $missing,
+        );
+        $analysis['attributes'][0]['explains_percent'] = null;
+        $analysis['attributes'][0]['explains_percent_uncorrected'] = null;
+        $analysis['attributes'][0]['explains_comment'] = '';
+        $analysis['ranking'] = [];
+        $analysis['measured_attributes'] = [];
+        $analysis['ranking_conclusive'] = null;
+        $analysis['ranking_gap_points'] = null;
+
+        return $analysis;
     }
 
     /**
@@ -570,6 +724,25 @@ final class AttributeAnalysisTool extends AnalyticsBaseTool implements RequiresG
             'min_ranking_gap_points' => self::MIN_RANKING_GAP_POINTS,
             'conclusion' => $this->conclusion($ranked, $analyzed, count($products), $measure, $gap),
         ];
+    }
+
+    /**
+     * Значения свойства строками для графика: значение, величина показателя, доля.
+     *
+     * @param  list<array<string, mixed>>  $values
+     * @return list<array<string, mixed>>
+     */
+    private function valueRankingRows(array $values, string $measure): array
+    {
+        if (count($values) < 2) {
+            return [];
+        }
+
+        return array_map(static fn (array $row): array => [
+            'value' => (string) $row['value'],
+            $measure => $row['total'],
+            'share_percent' => $row['share_percent'],
+        ], array_values($values));
     }
 
     /**
@@ -792,6 +965,9 @@ final class AttributeAnalysisTool extends AnalyticsBaseTool implements RequiresG
                 $skuCoverage,
             ),
             'values' => array_slice($rows, 0, self::MAX_GROUPS),
+            // Полный перечень значений нужен графику: из пятнадцати показанных доли и итог не сходились бы
+            // с рейтингом в ответе (27 значений, ещё 12 за пределами списка). В результат инструмента не попадает.
+            'all_values' => $rows,
         ];
     }
 
@@ -883,7 +1059,7 @@ final class AttributeAnalysisTool extends AnalyticsBaseTool implements RequiresG
             return '';
         }
 
-        $unit = $measure === 'revenue' ? ' ₽' : ' ед.';
+        $unit = ' '.$this->schema->measure(AnalyticsSchema::TABLE_SALES, $measure)['unit'];
 
         $parts = array_map(
             static fn (array $row): string => sprintf(
@@ -1036,9 +1212,9 @@ final class AttributeAnalysisTool extends AnalyticsBaseTool implements RequiresG
                 // получены, разобрано столько-то товаров; отсутствие связи
                 // и есть ответ на вопрос, и подменять его отказом нельзя.
                 .'ВАЖНО: это содержательный результат измерения, а НЕ отсутствие данных. '
-                .'Сообщи пользователю именно это: товары разобраны, но ни объём, ни упаковка, '
-                .'ни вкус не объясняют различий в продажах — выраженного предпочтения по этим '
-                .'признакам не видно. Не пиши «данных нет» и «ничего не найдено».';
+                .'Сообщи пользователю именно это: товары разобраны, но разобранные признаки не объясняют, '
+                .'почему один товар продаётся лучше другого. Это НЕ значит, что все значения признака берут '
+                .'поровну: если суммы по значениям различаются, назови их. Не пиши «данных нет» и «ничего не найдено».';
         }
 
         return $conclusion;
@@ -1088,6 +1264,46 @@ final class AttributeAnalysisTool extends AnalyticsBaseTool implements RequiresG
         }
 
         return $tokens;
+    }
+
+    /**
+     * Из каких категорий складывается выборка и какую долю показателя даёт каждая.
+     *
+     * Слово из вопроса («сок») в справочнике бывает названием нескольких категорий, разведённых по упаковке.
+     * Без этой разбивки ответ называл их списком и не говорил, сколько на какую приходится.
+     *
+     * @param  list<array<string, mixed>>  $products
+     * @return list<array{category: string, skus: int, value: float, share_percent: float|null}>
+     */
+    private function categoryBreakdown(array $products): array
+    {
+        $byCategory = [];
+
+        foreach ($products as $product) {
+            $category = (string) $product['category'];
+            $byCategory[$category]['skus'] = ($byCategory[$category]['skus'] ?? 0) + 1;
+            $byCategory[$category]['value'] = ($byCategory[$category]['value'] ?? 0.0) + (float) $product['value'];
+        }
+
+        if (count($byCategory) < 2) {
+            return [];
+        }
+
+        $total = array_sum(array_column($byCategory, 'value'));
+        $rows = [];
+
+        foreach ($byCategory as $category => $figures) {
+            $rows[] = [
+                'category' => (string) $category,
+                'skus' => $figures['skus'],
+                'value' => Metrics::round($figures['value'], 2),
+                'share_percent' => Metrics::share($figures['value'], $total),
+            ];
+        }
+
+        usort($rows, static fn (array $a, array $b): int => $b['value'] <=> $a['value']);
+
+        return $rows;
     }
 
     /**

@@ -35,6 +35,8 @@ use Carbon\CarbonImmutable;
  */
 final class QueryPlanner
 {
+    use PlansPinnedQuestions;
+
     /**
      * Показатели: слово в вопросе → имя показателя в схеме витрины.
      *
@@ -200,6 +202,8 @@ final class QueryPlanner
         'дню недели' => 'weekday',
         'дней недели' => 'weekday',
         'день недели' => 'weekday',
+        'дни недели' => 'weekday',
+        'днях недели' => 'weekday',
         'по будням' => 'weekday',
         'будни' => 'weekday',
         'выходны' => 'weekday',
@@ -414,7 +418,7 @@ final class QueryPlanner
     private const ATTRIBUTE_WORDS = [
         'volume' => ['объём', 'объем', 'обьем', 'литр', 'литраж', 'миллилитр', 'мл'],
         'flavour' => ['вкус', 'аромат'],
-        'pack' => ['упаковк', 'бутылк', 'банк', 'стекл', 'пэт', 'жестян'],
+        'pack' => ['упаковк', 'бутылк', 'банк', 'стекл', 'пэт', 'жестян', 'тара', 'тары', 'таре', 'тару', 'тарой'],
         'weight' => ['веса', 'весу', 'весом', 'грамм', 'фасовк'],
         'kind' => ['тип товара', 'вид товара', 'разновидност'],
         // Слова марки. Предметом вопроса они быть не могут — «бренд»
@@ -568,7 +572,7 @@ final class QueryPlanner
             return array_map(fn (QueryPlan $plan): QueryPlan => $this->withExplicitPeriod($plan, $query), $membership);
         }
 
-        $query = $this->withoutNameQuotes($query);
+        $query = $this->withBrandSpelling($this->withoutNameQuotes($query));
 
         // Такие реплики не продолжаются и не наследуются: продолжением служит ближайший вопрос о данных.
         if ($previousQuery !== null && trim($previousQuery) !== '') {
@@ -580,6 +584,32 @@ final class QueryPlanner
             $earlierQueries = array_map(fn (string $earlier): string => $this->withoutNameQuotes($earlier), array_slice($history, 1));
         }
 
+        if ($previousQuery !== null && $this->asksIfWholeChain($query)) {
+            $confirmation = $this->planWholeChainConfirmation($previousQuery, $audience, $earlierQueries);
+
+            if ($confirmation !== null) {
+                return [$confirmation];
+            }
+        }
+
+        $pinned = $this->planPinned($query);
+
+        if ($pinned === [] && $previousQuery !== null) {
+            $pinned = $this->planPinnedFollowUp($query, $previousQuery, $audience, $earlierQueries);
+        }
+
+        if ($pinned !== []) {
+            return $pinned;
+        }
+
+        if ($previousQuery !== null) {
+            $groupFollowUp = $this->planGroupFollowUp($query, $previousQuery, $audience, $earlierQueries);
+
+            if ($groupFollowUp !== []) {
+                return $groupFollowUp;
+            }
+        }
+
         $exclusion = $this->splitExclusion($query);
 
         $plans = $exclusion === null
@@ -589,7 +619,248 @@ final class QueryPlanner
                 $this->planAllIncluding($exclusion['rest'], $audience, $previousQuery, $earlierQueries),
             );
 
+        // Две части одной фразы, давшие один и тот же запрос, — это один запрос.
+        $unique = [];
+
+        foreach ($plans as $plan) {
+            $unique[$plan->tool.json_encode($plan->arguments)] ??= $plan;
+        }
+
+        $plans = array_map(fn (QueryPlan $plan): QueryPlan => $this->withQuestionDetails($plan, $query), array_values($unique));
+        $plans = $this->withBothEndsOfRanking($plans, $query);
+
         return $previousQuery === null ? $plans : $this->withPeriodOfConversation($plans, $query, [$previousQuery, ...$earlierQueries]);
+    }
+
+    /**
+     * «Покажи пятёрку лучших и самый слабый»: два края одного рейтинга — два плана, по одному на край.
+     *
+     * Один запрос с одним порядком отдавал либо лучших, либо слабых: в ответе пропадала половина вопроса.
+     *
+     * @param  list<QueryPlan>  $plans
+     * @return list<QueryPlan>
+     */
+    private function withBothEndsOfRanking(array $plans, string $query): array
+    {
+        if (count($plans) !== 1 || $plans[0]->tool !== 'run_pivot_query' || count((array) ($plans[0]->arguments['dimensions'] ?? [])) !== 1) {
+            return $plans;
+        }
+
+        $q = $this->normalized($query);
+        $best = $this->hasAny($q, ['лучших', 'лучшие', 'лучший', 'наибольш', 'топ ', 'больше всего']) || $this->explicitTopN($q) !== null;
+        $worst = $this->hasAny($q, ['самый слабый', 'самого слабого', 'слабейш', 'самый худший', 'самого худшего', 'худший', 'самый низк', 'самого низк', 'наименьш']);
+        $dimension = (string) ($plans[0]->arguments['dimensions'][0] ?? '');
+
+        if (! $best || ! $worst || ! in_array($dimension, ['warehouse', 'category', 'product_name', 'sku'], true) || ! isset($plans[0]->arguments['order_by'])) {
+            return $plans;
+        }
+
+        $arguments = $plans[0]->arguments;
+        $measure = (string) $arguments['order_by'];
+        unset($arguments['materiality']);
+
+        $top = [...$arguments, 'order_direction' => 'desc', 'limit' => $this->explicitTopN($q) ?? 5];
+        $bottom = [...$arguments, 'order_direction' => 'asc', 'limit' => 1];
+        $this->applyMateriality($bottom, $measure);
+
+        $focus = trim(($plans[0]->focus ?? '').' Спрошены оба края рейтинга: первый результат — лучшие, второй — самый слабый; назови и тех, и другого со значениями из строк.');
+
+        return [
+            new QueryPlan($plans[0]->tool, $top, $plans[0]->stage, $plans[0]->rationale, $focus, $plans[0]->focusRow, $plans[0]->focusRows, $plans[0]->periodIsDeliberate),
+            new QueryPlan($plans[0]->tool, $bottom, 'Смотрю самый слабый', $plans[0]->rationale, $focus, $plans[0]->focusRow, $plans[0]->focusRows, $plans[0]->periodIsDeliberate),
+        ];
+    }
+
+    /**
+     * «Это количество во всех магазинах?» — переспрос об охвате прошлого ответа, а не новый вопрос.
+     */
+    private function asksIfWholeChain(string $query): bool
+    {
+        return preg_match(
+            '/^(?:(?:а|и|то\s+есть)[\s,]+)?это\s+(?:\p{L}+\s+){0,3}?(?:во?\s+всех\s+(?:магазинах|филиалах|точках)|по\s+всем\s+(?:магазинам|филиалам|точкам)|по\s+всей\s+сети|все\s+магазины)[\s?.!]*$/u',
+            $this->normalized($query),
+        ) === 1;
+    }
+
+    /**
+     * Тот же показатель и период, что в прошлом ответе, по каждому магазину и итогом по сети.
+     *
+     * Прежде такой переспрос разбирался как новый вопрос и получал другой период: на «это количество во всех
+     * магазинах?» после ряда по неделям приходило число за прошлый месяц.
+     *
+     * @param  list<string>  $earlierQueries
+     */
+    private function planWholeChainConfirmation(string $previousQuery, ?Audience $audience, array $earlierQueries): ?QueryPlan
+    {
+        $audience = $audience !== null && $audience->isKnown() ? $audience : $this->audiences->resolve(null, $previousQuery);
+        $previousPlans = $this->planPrevious($previousQuery, $audience, $earlierQueries);
+        $previous = $previousPlans === [] ? null : $previousPlans[count($previousPlans) - 1];
+
+        if ($previous === null || ! in_array($previous->tool, ['run_pivot_query', 'analyze_trend'], true) || isset($previous->arguments['table'])) {
+            return null;
+        }
+
+        $measures = array_values((array) ($previous->arguments['measures'] ?? $previous->arguments['measure'] ?? 'revenue'));
+        $filters = array_values((array) ($previous->arguments['filters'] ?? []));
+        $stores = [];
+
+        foreach ($filters as $position => $filter) {
+            if (($filter['column'] ?? null) === 'warehouse') {
+                array_push($stores, ...array_values((array) ($filter['value'] ?? [])));
+                unset($filters[$position]);
+            }
+        }
+
+        $filters = array_values($filters);
+
+        return new QueryPlan(
+            tool: 'run_pivot_query',
+            arguments: [
+                'measures' => $measures,
+                'dimensions' => ['warehouse'],
+                'order_by' => $measures[0],
+                'order_direction' => 'desc',
+                'limit' => 100,
+            ] + ($filters === [] ? [] : ['filters' => $filters])
+                + array_intersect_key($previous->arguments, ['period' => 0, 'period_start' => 0, 'period_end' => 0]),
+            stage: 'Проверяю охват прошлого ответа',
+            rationale: 'переспрос об охвате: тот же показатель и период по всем магазинам',
+            focus: $stores === []
+                ? 'Пользователь переспрашивает, по всем ли магазинам дан прошлый ответ. Первой строкой ответь прямо: да, прошлый расчёт был по всей сети. Затем назови период, итог по сети за него (totals) и сколько магазинов в расчёте.'
+                : 'Пользователь переспрашивает, по всем ли магазинам дан прошлый ответ. Первой строкой ответь прямо: нет, прошлый расчёт был только по «'.implode('», «', $stores).'». Затем назови период, итог по всей сети за него (totals) и число по названному.',
+            periodIsDeliberate: true,
+        );
+    }
+
+    /**
+     * Ответ на уточнение после вопроса о группе товаров: «выручку в сомони», «разбивку по сортам», «а в стекле?».
+     *
+     * Прежде такая реплика теряла группу — «выручку в сомони» после фруктов давала выручку всей сети, а
+     * «по сортам» искала товар со словом «сорт». Берётся только реплика, где нет ничего, кроме перечисленных
+     * здесь уточнений, магазина и периода; всё остальное разбирается обычным путём.
+     *
+     * @return list<QueryPlan>
+     */
+    private function planGroupFollowUp(string $query, string $previousQuery, ?Audience $audience, array $earlierQueries): array
+    {
+        $q = str_replace('ё', 'е', $this->normalized($query));
+        $word = static fn (string $words): string => '/(?<![\p{L}\d])(?:'.$words.')(?![\p{L}\d])/u';
+        $details = [
+            'revenue' => 'выручк\p{L}*|сомони|сумм\p{L}*|деньг\p{L}*|денег',
+            'quantity' => 'килограмм\p{L}*|кг|количеств\p{L}*|штук\p{L}*|литр\p{L}*|объем\p{L}*',
+            'items' => 'сорт\p{L}*|товар\p{L}*|позици\p{L}*|наименовани\p{L}*',
+            'stores' => 'магазин\p{L}*|филиал\p{L}*|точк\p{L}*|точкам',
+            'weeks' => 'динамик\p{L}*|по\s+неделям',
+            'packaging' => 'стекл\p{L}*|асептич\p{L}*|тетра\p{L}*|картон\p{L}*|пластик\p{L}*|пэт|жестян\p{L}*|банк\p{L}*|с\/б|т\/п|п\/б|ж\/б',
+        ];
+
+        $asked = array_keys(array_filter($details, static fn (string $words): bool => preg_match($word($words), $q) === 1));
+        $period = 'январ\p{L}*|феврал\p{L}*|март\p{L}*|апрел\p{L}*|ма[йея]|июн\p{L}*|июл\p{L}*|август\p{L}*|сентябр\p{L}*|октябр\p{L}*|ноябр\p{L}*|декабр\p{L}*|прошл\p{L}*|эт(?:у|от|ой|ом)|последн\p{L}*|недел\p{L}*|месяц\p{L}*|дн(?:я|ей|и)|вчера|сегодня|\d{1,4}';
+        $filler = 'а|и|то|же|тогда|теперь|еще|покажи|показать|дай|сделай|разбивк\p{L}*|раздели\p{L}*|подробнее|в|во|по|за|на|с|только|пожалуйста|вид(?:ам|ы)?|упаковк\p{L}*|бутылк\p{L}*|амид[\s-]*\d*';
+
+        $namesPeriod = preg_match($word($period), $q) === 1;
+        $namesStore = $this->warehouses?->namedIn($query) !== [] && $this->warehouses !== null;
+
+        if ($asked === [] && ! $namesStore) {
+            return [];
+        }
+
+        $rest = (string) preg_replace($word(implode('|', [...array_values($details), $period, $filler])), ' ', $q);
+
+        if (preg_match('/\p{L}/u', $rest) === 1) {
+            return [];
+        }
+
+        // Один только магазин («а в амид 4?») уже продолжается обычным путём.
+        if ($asked === []) {
+            return [];
+        }
+
+        $audience = $audience !== null && $audience->isKnown() ? $audience : $this->audiences->resolve(null, $previousQuery);
+        $plans = [];
+
+        foreach ($this->planPrevious($previousQuery, $audience, $earlierQueries) as $previous) {
+            $arguments = $previous->arguments;
+            $filters = array_values((array) ($arguments['filters'] ?? []));
+            $categories = [];
+
+            foreach ($filters as $filter) {
+                if (($filter['column'] ?? null) === 'category') {
+                    $categories = array_values((array) ($filter['value'] ?? []));
+                }
+            }
+
+            $kind = ProductGroups::kindOf($categories);
+
+            $stock = ($arguments['table'] ?? null) === AnalyticsSchema::TABLE_STOCK;
+
+            if ($previous->tool !== 'run_pivot_query' || (isset($arguments['table']) && ! $stock) || $kind === null) {
+                return [];
+            }
+
+            // У остатков нет выручки, недель и пометки упаковки в отборе: такая реплика разбирается обычным путём.
+            if ($stock && array_diff($asked, ['stores', 'items']) !== []) {
+                return [];
+            }
+
+            $measures = match (true) {
+                in_array('revenue', $asked, true) => ['revenue'],
+                in_array('quantity', $asked, true) => ['quantity', 'revenue'],
+                default => array_values((array) ($arguments['measures'] ?? ['revenue'])),
+            };
+            $dimensions = match (true) {
+                in_array('stores', $asked, true) && ! $namesStore => ['warehouse'],
+                in_array('weeks', $asked, true) => ['week'],
+                in_array('items', $asked, true) => ['product_name'],
+                default => array_values((array) ($arguments['dimensions'] ?? [])),
+            };
+            $packaging = in_array('packaging', $asked, true) ? ProductGroups::packagingNamedIn($q) : null;
+
+            if (in_array('packaging', $asked, true) && ($packaging === null || $kind !== 'liquid')) {
+                return [];
+            }
+
+            if ($packaging !== null) {
+                $filters = array_values(array_filter($filters, static fn (array $filter): bool => ($filter['column'] ?? null) !== 'packaging'));
+                $filters[] = ['column' => 'packaging', 'operator' => 'eq', 'value' => $packaging];
+            }
+
+            unset($arguments['share_of_whole'], $arguments['order_by_share']);
+            $arguments = array_merge($arguments, [
+                'measures' => $measures,
+                'dimensions' => $dimensions,
+                'filters' => $filters,
+                'order_by' => $dimensions === ['week'] ? 'week' : $measures[0],
+                'order_direction' => $dimensions === ['week'] ? 'asc' : 'desc',
+                // «Топ 5», а затем «в стекле?» — это тоже топ 5.
+                'limit' => $dimensions === array_values((array) ($previous->arguments['dimensions'] ?? [])) && isset($previous->arguments['limit'])
+                    ? $previous->arguments['limit']
+                    : ($dimensions === ['product_name'] ? 10 : 100),
+            ]);
+
+            $plan = new QueryPlan(
+                tool: 'run_pivot_query',
+                arguments: $arguments,
+                stage: 'Уточняю по той же группе товаров',
+                rationale: 'уточнение к прошлому вопросу о группе товаров',
+                focus: 'Это уточнение к прошлому вопросу: товары и период те же, меняется только названное в реплике.'
+                    .($packaging === null ? '' : ' Отбор по упаковке: '.$packaging.'.')
+                    .match ($kind) {
+                        'liquid' => ' У каждого названного товара говори его мл или литры и упаковку (package_summary, package_rows).',
+                        'produce' => ' Количество называй в килограммах (weight_summary), штучные позиции — отдельно.',
+                        default => ' Количество и выручку называй по каждому виду (category_summary).',
+                    },
+                periodIsDeliberate: true,
+            );
+
+            if ($namesStore) {
+                $plan = $this->withNamedWarehouse($plan, $query);
+            }
+
+            $plans[] = $namesPeriod ? $this->withExplicitPeriod($plan, $query) : $plan;
+        }
+
+        return $plans;
     }
 
     /**
@@ -631,7 +902,7 @@ final class QueryPlanner
             // Вопрос периода не называет, значит период плана — умолчание, каким бы ключом он ни был задан.
             // Остатки и справочники периода не имеют; ряд по времени сжимать до одного отрезка нельзя. Планы по
             // документам поставок помечают своё трёхмесячное умолчание намеренным — для них оно тоже уступает.
-            if ($plan->tool !== 'run_pivot_query'
+            if (! in_array($plan->tool, ['run_pivot_query', 'analyze_product_attributes'], true)
                 || ($plan->periodIsDeliberate && ! isset($arguments['table']))
                 || (! isset($arguments['period']) && ! isset($arguments['period_start']))
                 || array_intersect($arguments['dimensions'] ?? [], ['date', 'day', 'week', 'month', 'quarter', 'year']) !== []
@@ -676,7 +947,9 @@ final class QueryPlanner
 
         $window = $this->period($text);
 
-        return $window === null ? null : ['period' => $window];
+        // «За последние 2 недели» и «за 45 дней» именованного окна не имеют: без дат такой период
+        // не запоминался, и следующий вопрос молча получал другой.
+        return $window === null ? $this->customDayRange($text) : ['period' => $window];
     }
 
     /**
@@ -921,7 +1194,10 @@ final class QueryPlanner
             $elliptical = $this->planEllipsis($query, $previousQuery, $audience, $earlierQueries);
 
             if ($elliptical !== null) {
-                return [$this->withNamedWarehouse($elliptical, $query)];
+                return array_map(
+                    fn (QueryPlan $plan): QueryPlan => $this->withNamedWarehouse($plan, $query),
+                    $this->forEveryComparedProduct($elliptical, $query, $previousQuery, $audience, $earlierQueries),
+                );
             }
         }
 
@@ -990,10 +1266,27 @@ final class QueryPlanner
             );
         }
 
+        // Две половины вопроса о бухгалтерских таблицах, которые по отдельности теряют смысл: «сколько заплатили и сколько это от закупок»,
+        // «сколько договоров и сколько разных контрагентов». Деление на части оставило бы каждой половине только свою таблицу.
+        $together = $this->planBookkeepingTogether($supplyClause);
+
+        if ($together !== []) {
+            return array_map(fn (QueryPlan $plan): QueryPlan => $this->withExplicitPeriod($plan, $query), $together);
+        }
+
+        // «Сколько товаров продавалось и сколько из них принесли убыток»: вторая часть без названия предмета читалась итогом маржи.
+        $countWithLosses = $this->planCountWithLosses($query);
+
+        if ($countWithLosses !== []) {
+            return array_map(fn (QueryPlan $plan): QueryPlan => $this->withExplicitPeriod($plan, $query), $countWithLosses);
+        }
+
         $previousClause = null;
 
         foreach ($this->clauses($query) as $clause) {
             $fromThisClause = [];
+
+            $clause = $this->withCarriedMonth($clause, $previousClause);
 
             $clausePlans = $this->planClause($clause);
 
@@ -1013,7 +1306,7 @@ final class QueryPlanner
             foreach ($clausePlans as $plan) {
                 $plan = $this->namingDepartments(
                     $this->forAudience(
-                        $this->withExactProduct($this->withShareOfWhole($this->withNamedWarehouse($this->withExplicitPeriod($plan, $this->periodSourceFor($clause, $query)), $query), $query), $query),
+                        $this->withExactProduct($this->withShareOfWhole($this->withProductGroup($this->withNamedWarehouse($this->withExplicitPeriod($plan, $this->periodSourceFor($clause, $query)), $query), $query), $query), $query),
                         $audience,
                         $query,
                     ),
@@ -1370,6 +1663,12 @@ final class QueryPlanner
             return [];
         }
 
+        $byProduct = $this->supplyProductFollow($clause, $previous);
+
+        if ($byProduct !== null) {
+            return [$byProduct];
+        }
+
         $dimension = $this->dimension($clause);
 
         // «…и по складам»: назван только другой разрез — показатель и отбор прежние.
@@ -1401,6 +1700,48 @@ final class QueryPlanner
 
         // «…и сколько осталось»: назван только другой показатель — предмет берётся из прошлой части.
         return $this->withCarriedSubject($clause, $this->planClause($clause), $previous, $previousClause);
+    }
+
+    /**
+     * «Сколько вернули поставщикам и какие позиции чаще всего»: вторая часть — те же документы в разрезе товаров.
+     *
+     * Часть без слов о самих документах плана не получала, и вопрос отвечался одной суммой с добавкой «какие позиции возвращали
+     * чаще, в данных не указано» — при том что разрез по товарам в таблице есть.
+     */
+    private function supplyProductFollow(string $clause, QueryPlan $previous): ?QueryPlan
+    {
+        $table = $previous->arguments['table'] ?? null;
+        $supplyTables = [
+            AnalyticsSchema::TABLE_PURCHASES, AnalyticsSchema::TABLE_RECEIPTS, AnalyticsSchema::TABLE_SUPPLIER_RETURNS,
+            AnalyticsSchema::TABLE_CUSTOMER_RETURNS, AnalyticsSchema::TABLE_TRANSFERS,
+        ];
+
+        if (! is_string($table) || ! in_array($table, $supplyTables, true)
+            || ! (new AnalyticsSchema)->hasColumn($table, 'product_name')
+            || ! $this->hasAny($clause, ['какие товар', 'какие позиц', 'какие артикул', 'каких товар', 'каких позиц', 'какой товар', 'какая позиц', 'по товарам', 'по позициям'])
+            || $this->hasAny($clause, ['сколько', 'сумм'])) {
+            return null;
+        }
+
+        $returns = in_array($table, [AnalyticsSchema::TABLE_CUSTOMER_RETURNS, AnalyticsSchema::TABLE_SUPPLIER_RETURNS], true);
+        $amount = collect($previous->arguments['measures'] ?? [])->first(static fn (string $measure): bool => $measure !== 'documents_count') ?? 'documents_count';
+        $measures = $returns && $this->hasAny($clause, ['чаще', 'часто']) ? ['documents_count', 'quantity', $amount] : array_values(array_unique([$amount, 'quantity']));
+
+        return new QueryPlan(
+            tool: 'run_pivot_query',
+            arguments: [
+                ...$previous->arguments,
+                'measures' => $measures,
+                'dimensions' => ['product_name'],
+                'order_by' => $measures[0],
+                'order_direction' => 'desc',
+                'limit' => $this->explicitTopN($clause) ?? 10,
+            ],
+            stage: $previous->stage,
+            rationale: 'продолжение предыдущей части вопроса в разрезе товаров',
+            focus: $previous->focus,
+            periodIsDeliberate: $previous->periodIsDeliberate,
+        );
     }
 
     /**
@@ -1649,10 +1990,24 @@ final class QueryPlanner
                 'limit' => 5,
             ];
 
+            // «Из них» — столько же позиций, сколько было в прошлом рейтинге, и все они перечисляются.
+            if (isset($previous->arguments['limit']) && $previous->arguments['limit'] >= 2 && $previous->arguments['limit'] <= 30) {
+                $arguments['among_top'] = $previous->arguments['limit'];
+                $arguments['list_changes'] = 'all';
+            }
+
             $window = $this->period($q);
+            $discussed = $this->twoDiscussedPeriods([$previousQuery, ...$earlierQueries]);
 
             if ($window !== null) {
                 $arguments['period'] = $window;
+            } elseif ($discussed !== null) {
+                // «Топ за ноябрь», «а за октябрь?», «какая из них выросла»: сравниваются эти два периода, позднее с ранним.
+                unset($arguments['compare_to']);
+                $arguments += [
+                    'period_start' => $discussed[1]['period_start'], 'period_end' => $discussed[1]['period_end'],
+                    'baseline_start' => $discussed[0]['period_start'], 'baseline_end' => $discussed[0]['period_end'],
+                ];
             } elseif (isset($previous->arguments['period_start'], $previous->arguments['period_end'])) {
                 $arguments['period_start'] = $previous->arguments['period_start'];
                 $arguments['period_end'] = $previous->arguments['period_end'];
@@ -1757,6 +2112,12 @@ final class QueryPlanner
         $previous = $previousPlans[count($previousPlans) - 1];
         $arguments = $previous->arguments;
         $changes = [];
+
+        // «А в октябре как они продавались» — те же товары, что в прошлом рейтинге, а не новый топ октября.
+        if (preg_match('/(?<![\p{L}])(?:они|их|них|ними|эти|этих|те\s+же|тех\s+же)(?![\p{L}])/u', $q) === 1
+            && $previous->tool === 'run_pivot_query' && ($members = $this->membersOf($arguments)) !== null) {
+            $arguments['within_top'] = $members;
+        }
 
         // Показатель. Инструменты, кроме сводной таблицы, показателя заменить не
         // дают, поэтому разговор о среднем чеке или марже после любого ответа
@@ -2797,11 +3158,13 @@ final class QueryPlanner
             ?: $this->wrap($this->planFindProduct($q))
             ?: $this->wrap($this->planEntityResolution($q))
             ?: $this->wrap($this->planUnsoldProducts($q))
-            ?: $this->wrap($this->planWorstProducts($q))
+            ?: $this->planWorstProductsBothWays($q)
             ?: $this->wrap($this->planCustomerAverageOrder($q))
             // Отбор по порогу значения («больше 8 млн», «выше 25%», «меньше 10 единиц») — раньше остальных разборов:
             // иначе условие терялось, и ответом шёл итог или список без него.
             ?: $this->wrap($this->planThreshold($q))
+            ?: $this->wrap($this->planNegativeStock($q))
+            ?: $this->wrap($this->planNegativeCount($q))
             ?: $this->wrap($this->planCustomersInEachMonth($q))
             ?: $this->wrap($this->planStockExtreme($q))
             ?: $this->planProductDepartment($q)
@@ -2966,11 +3329,17 @@ final class QueryPlanner
         }
 
         // «Сколько продали молака» — слово на месте товара, которое ничему не соответствует.
-        if (preg_match('/(?<![\p{L}])(?:сколько|какая|какой)\s+(?:было\s+)?(?:продали|продано|продан\p{L}*|купили|куплено)\s+(\p{L}{5,})(?![\p{L}\-])/u', $q, $m) === 1) {
+        if (preg_match('/(?<![\p{L}])(?:сколько|какая|какой)\s+(?:было\s+)?(?:продали|продано|продан\p{L}*|купили|куплено|закупили|закуплено|вернули|переместили|оприходовали|списали)\s+(\p{L}{5,})(?![\p{L}\-])/u', $q, $m) === 1) {
             $word = $m[1];
-            $ignored = ['всего', 'вообще', 'товаров', 'товара', 'товары', 'единиц', 'продукции', 'сегодня', 'вчера', 'позиций', 'клиентам', 'клиентов', 'магазинах', 'магазинов', 'сентябре', 'августе'];
+            $ignored = ['всего', 'вообще', 'товаров', 'товара', 'товары', 'единиц', 'продукции', 'сегодня', 'вчера', 'позиций', 'клиентам', 'клиентов', 'магазинах', 'магазинов', 'сентябре', 'августе',
+                // Слова документов поставок: «сколько вернули поставщикам», «сколько закупили продуктов».
+                'поставщику', 'поставщика', 'поставщики', 'поставщиков', 'поставщикам', 'покупатели', 'покупателей', 'покупателям',
+                'продуктов', 'продукты', 'товару', 'товарам', 'накладных', 'накладные', 'документов', 'документы', 'поставок', 'возвратов',
+                'складов', 'складами', 'магазинам', 'между', 'октябре', 'ноябре', 'декабре'];
 
+            // «Сколько списали просрочки»: обиходное слово разбора товаром не бывает, хоть в справочнике его и нет.
             if (! in_array($word, $ignored, true)
+                && $this->subjects->namesSomething($word)
                 && $this->periods->monthsNamedIn($word) === []
                 && $this->measure($word) === null
                 && $this->dimension($word) === null
@@ -3259,6 +3628,11 @@ final class QueryPlanner
             return null;
         }
 
+        // Связка не называет объект: «сколько перемещений товара было в ноябре» — «было» сказуемое, а не название товара.
+        if (preg_match('/^(?:было|была|были|будет|будут|есть|нет|стало|стали|осталось|остались|оказалось)$/iu', $name) === 1) {
+            return null;
+        }
+
         // Возвратный глагол после слова о месте не называет объект: «что на складе залежались»
         // спрашивает о товарах, а не о складе по имени «залежались». Вопрос обрывался отказом
         // «в данных нет ни товара, ни категории с названием „залежались“» до разбора остатков.
@@ -3271,7 +3645,9 @@ final class QueryPlanner
         // Оно читалось названием товара, товара с таким именем в витрине не
         // находилось, и вопрос о числе проданных единиц отвергался целиком.
         foreach ($this->structuralWords() as $structural) {
-            if (str_starts_with(mb_strtolower($name), $structural)) {
+            $lowered = mb_strtolower($name);
+
+            if (str_ends_with($structural, '$') ? $lowered === substr($structural, 0, -1) : str_starts_with($lowered, $structural)) {
                 return null;
             }
         }
@@ -4563,11 +4939,27 @@ final class QueryPlanner
      */
     private function planStockByDimension(string $q): ?QueryPlan
     {
+        $asksValue = preg_match('/стоимост\p{L}*\s+(?:\p{L}+\s+){0,2}?(?:остат|запас)|(?:остат|запас)\p{L}*\s+(?:\p{L}+\s+){0,3}?в\s+деньгах|на\s+какую\s+сумму\s+(?:\p{L}+\s+){0,2}?(?:остат|запас)/u', $q) === 1;
+
         if (! $this->hasAny($q, ['остат', 'запас'])
-            || ! $this->hasAny($q, ['по категориям', 'в разрезе категорий', 'по группам товаров', 'по категории'])
+            || ! ($this->hasAny($q, ['по категориям', 'в разрезе категорий', 'по группам товаров', 'по категории']) || ($asksValue && $this->hasAny($q, ['категори'])))
             || $this->hasAny($q, ['закан', 'дефицит', 'оборачива', 'неликвид', 'риск'])
             || $this->skuNamed($q)) {
             return null;
+        }
+
+        // Стоимость запаса по категориям — не сумма «количество × цена» по строкам остатков: в ней условный остаток 1С под собственное
+        // производство (учётный слой, а не товар на полке) тянул «Торты» и «Мясо говядина» на сотни миллионов. Считает обзор запасов,
+        // где условный остаток отделён от настоящего.
+        if ($asksValue) {
+            return new QueryPlan(
+                tool: 'inventory_analytics',
+                arguments: ['action' => 'overview', 'period' => 'last_90_days', 'include_categories' => true, 'limit' => $this->topN($q) ?? 25],
+                stage: 'Считаю стоимость запаса по категориям',
+                rationale: 'стоимость запаса по категориям считается с отделением условного остатка 1С',
+                focus: 'Назови стоимость запаса по категориям из готового перечня как есть: сумма — без условного остатка, условный указан отдельно. '
+                    .'Складывать, делить и пересчитывать суммы не нужно.',
+            );
         }
 
         return new QueryPlan(
@@ -4774,6 +5166,21 @@ final class QueryPlanner
 
         if ($dimension === null) {
             return null;
+        }
+
+        // «Сколько категорий продавалось в ноябре» — число значений с продажами за период, а не справочник за всё время.
+        $named = $this->namedPeriodArguments($q);
+
+        if ($named !== null && $this->hasAny($q, ['продава', 'продан', 'прода', 'работал', 'с продажами'])) {
+            return new QueryPlan(
+                tool: 'run_pivot_query',
+                arguments: ['measures' => ['revenue'], 'dimensions' => [$dimension], 'order_by' => 'revenue', 'order_direction' => 'desc', 'limit' => 5] + $named,
+                stage: 'Считаю значения разреза с продажами за период',
+                rationale: 'число значений разреза за период приходит готовым полем rows_in_selection',
+                focus: 'Спрошено, сколько таких значений имели продажи за период. Назови число из поля rows_in_selection; '
+                    .'показанные строки — лишь самые крупные примеры, не перечень.',
+                periodIsDeliberate: true,
+            );
         }
 
         return new QueryPlan(
@@ -5095,6 +5502,15 @@ final class QueryPlanner
 
         $arguments = ['direction' => $direction, 'limit' => 10];
 
+        // «Подорожало больше чем на 20 процентов» — число позиций сильнее порога считает инструмент.
+        $minChange = null;
+
+        if (preg_match('/(?<![\p{L}])(?:больше|более|свыше|выше)\s+(?:чем\s+)?на\s+(\d+(?:[.,]\d+)?)\s*(?:%|процент)/u', $q, $percent) === 1
+            || preg_match('/(?<![\p{L}])на\s+(?:более|больше|свыше)\s+(?:чем\s+)?(\d+(?:[.,]\d+)?)\s*(?:%|процент)/u', $q, $percent) === 1) {
+            $minChange = (float) str_replace(',', '.', $percent[1]);
+            $arguments['min_change_percent'] = $minChange;
+        }
+
         $subject = $this->resolveSubject($q, $this->structuralWords());
 
         // Категорию инструмент принимает готовым значением справочника;
@@ -5115,7 +5531,11 @@ final class QueryPlanner
             arguments: $arguments,
             stage: 'Сравниваю цены с предыдущим периодом',
             rationale: 'истории цен в справочнике нет: изменение считается по фактическим продажам',
-            focus: 'Назови позиции и обе цены из ответа инструмента вместе с процентом '
+            focus: ($minChange !== null
+                ? 'Спрошено число позиций, цена которых изменилась больше чем на заданный процент: назови его из threshold (risen_count — подорожало, fallen_count — подешевело), '
+                    .'это не общее число подорожавших. '
+                : '')
+                .'Назови позиции и обе цены из ответа инструмента вместе с процентом '
                 .'изменения — они посчитаны, вычитать ничего не нужно. Обязательно скажи, '
                 .'что это фактическая цена продажи (выручка ÷ количество), а не ценник: '
                 .'она меняется и от структуры продаж внутри позиции.',
@@ -5727,6 +6147,8 @@ final class QueryPlanner
             // средней цены каталога (202,75). Слова о продажах возвращают вопрос продажам.
             $this->hasAny($q, ['средняя цена', 'средней цены', 'среднюю цену', 'средняя стоимость', 'средней стоимости'])
             && ! $this->hasAny($q, ['продаж', 'продан', 'продава', 'выручк', 'чек', 'реализац', 'за период', 'за месяц', 'за недел', 'за год'])
+            // «Средняя цена бананов в ноябре»: у справочника нет прошлого — названный период спрашивает о цене продаж.
+            && $this->namedPeriodArguments($q) === null
         ) || (
             // «Какая у MILK-00001 цена»: артикул между словами вопроса — всё равно вопрос о цене.
             $this->skuNamed($q)
@@ -6394,6 +6816,25 @@ final class QueryPlanner
             return null;
         }
 
+        // «Сколько товаров с нулевым остатком, но с продажами в ноябре» — счёт артикулов, а не обзор запаса.
+        if ($this->hasAny($q, ['сколько', 'количество', 'число '])
+            && preg_match('/нулев\p{L}*\s+остат|остат\p{L}*\s+(?:равен\s+|равны\s+)?(?:нулю|ноль|0)(?![\d,.])|без\s+остатк|нет\s+остатк|остатк\p{L}*\s+нет/u', $q) === 1
+            && preg_match('/с\s+продаж|продава\p{L}*|продан\p{L}*|продал\p{L}*|есть\s+продаж/u', $q) === 1
+            && preg_match('/товар|артикул|позици/u', $q) === 1) {
+            $arguments = ['action' => 'overview', 'period' => $this->period($q) ?? 'last_90_days', 'zero_stock_with_sales' => true];
+            $partialMonth = $this->applyNamedMonths($arguments, $q);
+
+            return new QueryPlan(
+                tool: 'inventory_analytics',
+                arguments: $arguments,
+                stage: 'Считаю артикулы без остатка, но с продажами',
+                rationale: 'счёт артикулов, которые продавались за период, а доступного остатка у них нет',
+                focus: trim(($partialMonth ?? '').' Назови число артикулов с нулевым остатком, но с продажами (zero_stock_sold_articles), и его части: числятся в остатках с нулём и не значатся в остатках. '
+                    .'Скажи, что остаток — на момент последней выгрузки, а продажи — за названный период. Стоимость запаса не называй.'),
+                periodIsDeliberate: true,
+            );
+        }
+
         // «Сколько позиций с остатком меньше десяти» — подсчёт по порогу, а не обзор запаса.
         // Обзор отвечал «позиций с остатком меньше десяти нет» по показанным десяти строкам,
         // а в витрине их 8 111 артикулов.
@@ -6817,7 +7258,9 @@ final class QueryPlanner
         if ($audience->rankingDimension !== null
             && $this->dimension($q) === null
             && ($arguments['dimensions'] ?? null) === ['product_name']
-            && ($arguments['table'] ?? AnalyticsSchema::TABLE_SALES) === AnalyticsSchema::TABLE_SALES) {
+            && ($arguments['table'] ?? AnalyticsSchema::TABLE_SALES) === AnalyticsSchema::TABLE_SALES
+            // «Топ 10 энергетиков»: внутри названной категории рейтинг по категориям — это одна строка вместо десяти товаров.
+            && array_intersect(array_column((array) ($arguments['filters'] ?? []), 'column'), ['category', 'product_name']) === []) {
             $arguments['dimensions'] = [$audience->rankingDimension];
         }
 
@@ -6881,6 +7324,11 @@ final class QueryPlanner
      */
     private function planBasket(string $q): ?QueryPlan
     {
+        // «Сколько в среднем позиций в одном чеке» — размер чека, а не напарники по чеку: «в одном чеке» здесь не про «вместе с».
+        if (preg_match('/(?<![\p{L}])(?:сколько|какое\s+число|среднее\s+число|в\s+среднем)\s+(?:\p{L}+\s+){0,2}?(?:позиц|товар|строк|штук|наименован)\p{L}*\s+(?:\p{L}+\s+){0,2}?(?:в|на)\s+(?:среднем\s+|одном\s+)?чек/u', $q) === 1) {
+            return null;
+        }
+
         $aboutPartner = $this->hasAny($q, ['вместе с', 'с чем ', 'в одном чеке', 'в одной корзине', 'докладыва',
             // «Что докупают к молоку» — тот же вопрос о напарнике по чеку,
             // заданный другим глаголом. Без этих форм он уходил в отбор
@@ -7095,7 +7543,11 @@ final class QueryPlanner
     {
         // Два названных месяца и слово изменения («растёт быстрее всех: сентябрь к августу») — тот же вопрос, что и со словом
         // «сравни»: без этого условия такой вопрос уходил в раскладку к предыдущему окну той же длины, а не к названному месяцу.
-        if (! $this->hasAny($q, ['сравни', 'сравнить', 'сопостав', ' против ', 'по сравнению', ' хуже ', ' лучше ', ' к '])
+        // «Какие магазины в ноябре продали меньше, чем в октябре» — сравнение без слова «сравни».
+        $comparesThan = preg_match('/(?<![\p{L}])(?:меньше|больше|ниже|выше|хуже|лучше),?\s+чем\s+(?:в\s+)?\p{L}+/u', $q) === 1;
+
+        if (! $comparesThan
+            && ! $this->hasAny($q, ['сравни', 'сравнить', 'сопостав', ' против ', 'по сравнению', ' хуже ', ' лучше ', ' к '])
             && ! $this->hasAny($q, self::CHANGE_WORDS)) {
             return null;
         }
@@ -7134,24 +7586,132 @@ final class QueryPlanner
             $equalised = true;
         }
 
+        $arguments = [
+            'measure' => $measure,
+            'dimension' => $dimension,
+            'period_start' => $current['start'],
+            'period_end' => $currentEnd,
+            'baseline_start' => $baseline['start'],
+            'baseline_end' => $baselineEnd,
+            'limit' => $this->explicitTopN($q) ?? 15,
+        ];
+
+        // Рейтинг изменений — короткий верх с готовым перечнем; сравнение без рейтинга остаётся с пятнадцатью строками.
+        if ($this->changeRankingKind($q, false) !== null) {
+            unset($arguments['limit']);
+
+            if ($this->explicitTopN($q) !== null) {
+                $arguments['limit'] = $this->explicitTopN($q);
+            }
+
+            $arguments = $this->withChangeListing($arguments, $q, false);
+
+            // «Какие магазины продали меньше» — все, кто продал меньше, а не пять первых; с «сильнее всего» и числом остаётся верх рейтинга.
+            if ($this->explicitTopN($q) === null
+                && in_array($arguments['list_changes'] ?? null, ['top_down', 'top_up'], true)
+                && preg_match('/(?<![\p{L}])какие\s+(?:магазин|склад|категори|товар)\p{L}*/u', $q) === 1
+                && ! $this->hasAny($q, ['сильнее', 'больше всего', 'больше всех', 'быстрее', 'самые', 'самых', 'топ'])) {
+                $arguments['limit'] = self::CLOSED_LIST_LIMIT;
+            }
+        }
+
         return new QueryPlan(
             tool: 'explain_change',
-            arguments: [
-                'measure' => $measure,
-                'dimension' => $dimension,
-                'period_start' => $current['start'],
-                'period_end' => $currentEnd,
-                'baseline_start' => $baseline['start'],
-                'baseline_end' => $baselineEnd,
-                'limit' => 15,
-            ],
+            arguments: $arguments,
             stage: 'Сравниваю два месяца по разрезу',
             rationale: 'сравнение названных месяцев в разрезе считается разностью по каждому элементу',
-            focus: $equalised
-                ? 'Периоды взяты одинаковой длины, потому что один из месяцев загружен не целиком; скажи об этом.'
-                : null,
+            focus: $this->joinedFocus(
+                $equalised ? 'Периоды взяты одинаковой длины, потому что один из месяцев загружен не целиком; скажи об этом.' : null,
+                $this->changeRankingFocus($q, false),
+            ),
             periodIsDeliberate: true,
         );
+    }
+
+    /**
+     * Склеить части указания к ответу, пропуская пустые.
+     */
+    private function joinedFocus(?string ...$parts): ?string
+    {
+        $joined = trim(implode(' ', array_filter($parts, static fn (?string $part): bool => $part !== null && $part !== '')));
+
+        return $joined === '' ? null : $joined;
+    }
+
+    /**
+     * Какой рейтинг изменения называть в ответе: в рублях или по проценту.
+     *
+     * «Быстрее всего растёт» — это темп, то есть проценты; «сильнее всего выросло» и «больше всего» — рубли. Инструмент даёт оба
+     * рейтинга готовыми, и модель не должна собирать один из другого: так «быстрее всех» получало +171% при +450% в тех же строках.
+     */
+    private function changeRankingFocus(string $q, bool $dragging): ?string
+    {
+        $kind = $this->changeRankingKind($q, $dragging);
+
+        if ($kind === null) {
+            return null;
+        }
+
+        // Перечень рейтинга приложение допишет само (list_changes): модель называла три позиции из пяти, а в процентах путала порядок.
+        return match ($kind) {
+            'rate_up', 'rate_down' => 'Спрошен ТЕМП изменения — проценты. Полный рейтинг по проценту с порогом базы приложение допишет само: '
+                .'в тексте назови лидера рейтинга по проценту (первая строка '.($kind === 'rate_up' ? 'top_growth_rates' : 'top_decline_rates').') и порог rate_floor. '
+                .'Отдельно одной фразой назови, кто изменился больше всех в деньгах (первая строка '.($kind === 'rate_up' ? 'top_growth_drivers' : 'top_decline_drivers').'). Проценты сам не считай и рейтинг сам не собирай.',
+            'drag' => 'Спрошено, что тянет показатель вниз. Перечень позиций с изменением в деньгах приложение допишет само: назови в тексте главную из них и сравниваемые периоды; '
+                .'это падение по сравнению с предыдущим периодом, а не низкое значение показателя. Рейтинг сам не собирай и суммы не пересчитывай.',
+            default => 'Спрошен рейтинг изменений в деньгах. Перечень позиций приложение допишет само: назови в тексте лидера и его изменение. Рейтинг сам не собирай и суммы не пересчитывай.',
+        };
+    }
+
+    /**
+     * Какого рода рейтинг изменений спрошен: по проценту (rate_up, rate_down), «тянет вниз» (drag) или по сумме (money_up, money_down).
+     */
+    private function changeRankingKind(string $q, bool $dragging): ?string
+    {
+        $byRate = $this->hasAny($q, ['быстрее всего', 'быстрее всех', 'быстро растут', 'быстро падают', 'быстрее растут', 'растут быстрее', 'быстрее выросли', 'выросли быстрее', 'быстрее падают', 'темп']);
+        $ranking = $byRate || $dragging || $this->hasAny($q, ['сильнее', 'больше всего', 'больше всех', 'больше остальных', 'какие товар', 'какие категори', 'какие магазин', 'какой товар', 'какая категори', 'какой магазин']);
+
+        if (! $ranking) {
+            return null;
+        }
+
+        $growth = $this->hasAny($q, ['вырос', 'рост', 'растут', 'растёт', 'растет', 'увелич', 'подскоч'])
+            || preg_match('/(?<![\p{L}])(?:больше|выше|лучше),?\s+чем\s+(?:в\s+)?\p{L}+/u', $q) === 1;
+
+        return match (true) {
+            $dragging => 'drag',
+            $byRate && $growth => 'rate_up',
+            $byRate => 'rate_down',
+            $growth => 'money_up',
+            default => 'money_down',
+        };
+    }
+
+    /**
+     * Что дописать к ответу инструмента изменения: верх рейтинга готовым перечнем.
+     *
+     * @param  array<string, mixed>  $arguments
+     * @return array<string, mixed>
+     */
+    private function withChangeListing(array $arguments, string $q, bool $dragging): array
+    {
+        $listing = match ($this->changeRankingKind($q, $dragging)) {
+            'rate_up' => 'top_rate_up',
+            'rate_down' => 'top_rate_down',
+            'drag', 'money_down' => 'top_down',
+            'money_up' => 'top_up',
+            default => null,
+        };
+
+        if ($listing === null) {
+            return $arguments;
+        }
+
+        // Названного числа нет — короткий верх рейтинга, а не пятнадцать строк.
+        $arguments['limit'] = $arguments['limit'] ?? 5;
+        $arguments['list_changes'] = $listing;
+
+        return $arguments;
     }
 
     /**
@@ -7183,11 +7743,11 @@ final class QueryPlanner
         $asksWhatDragsItDown = $this->hasAny($q, [
             'тянет вниз', 'тянет маржу', 'тянет выручку', 'что мешает', 'что портит',
             'что съедает', 'что убивает', 'что тормозит', 'что просажива',
-        ]);
+        ]) || preg_match('/(?<![\p{L}])тян\p{L}*\s+(?:\p{L}+\s+)?вниз|(?<![\p{L}])(?:тормоз|просажива|съеда)\p{L}*\s+(?:\p{L}+\s+)?(?:маржу|выручку|продажи|прибыль)/u', $q) === 1;
 
         $namesAChange = $this->hasAny($q, self::CHANGE_WORDS) || $asksWhatDragsItDown;
 
-        if (! $namesAChange || (! $this->asksWhy($q) && ! $asksWhoMost)) {
+        if (! $namesAChange || (! $this->asksWhy($q) && ! $asksWhoMost && ! $asksWhatDragsItDown)) {
             return null;
         }
 
@@ -7216,7 +7776,19 @@ final class QueryPlanner
         // Слова изменения израсходованы вопросом и товарной группой быть
         // не могут: основа «упа» от «упала» находится в наименованиях
         // с упаковкой, и раскладка молча считалась бы по ним одним.
-        $this->applySubjectFilter($arguments, $q, self::CHANGE_WORDS);
+        // Слова степени и направления («сильнее всего», «вниз») — тоже: отбор по «сильнее» оставлял от ассортимента ничего.
+        $this->applySubjectFilter($arguments, $q, [...self::CHANGE_WORDS, 'сильнее', 'быстрее', 'тянут', 'тянет', 'тормозят', 'вниз', 'вверх']);
+
+        // «Какие 5 категорий тянут маржу вниз»: названное число — длина рейтинга.
+        $namedCount = $this->explicitTopN($q);
+
+        if ($namedCount === null && preg_match('/(?<![\p{L}\d])(?:какие|какую|каких)\s+(\d{1,2})\s+(?:\p{L}+\s+)?(?:магазин|товар|категор|позиц|склад)\p{L}*/u', $q, $count) === 1 && (int) $count[1] >= 2) {
+            $namedCount = min((int) $count[1], 50);
+        }
+
+        if ($namedCount !== null) {
+            $arguments['limit'] = $namedCount;
+        }
 
         // Названный месяц обязан попасть в запрос.
         //
@@ -7258,14 +7830,33 @@ final class QueryPlanner
             $arguments['period_start'] = $named['start'];
             $arguments['period_end'] = $named['end'];
             $warning = $this->partialMonthWarning($named);
+
+            // Целый месяц сравнивается с целым предыдущим месяцем, а не с «предыдущими 30 днями», которые начинаются со второго числа.
+            $previousMonth = (new CarbonImmutable($named['start']))->subMonthNoOverflow();
+            $loaded = $this->periods->loadedRange(AnalyticsSchema::TABLE_SALES);
+
+            if ($warning === null && $loaded !== null && $previousMonth->startOfMonth()->format('Y-m-d') >= $loaded['start']) {
+                unset($arguments['compare_to']);
+                $arguments['baseline_start'] = $previousMonth->startOfMonth()->format('Y-m-d');
+                $arguments['baseline_end'] = $previousMonth->endOfMonth()->format('Y-m-d');
+            }
         }
+
+        $arguments = $this->withChangeListing($arguments, $q, $asksWhatDragsItDown);
 
         return new QueryPlan(
             tool: 'explain_change',
             arguments: $arguments,
             stage: 'Раскладываю изменение показателя на составляющие',
             rationale: 'вопрос о причине изменения отвечается раскладкой на эффекты цены, объёма и структуры',
-            focus: $warning,
+            focus: $this->joinedFocus(
+                $warning,
+                $this->changeRankingFocus($q, $asksWhatDragsItDown),
+                $arguments['measure'] === 'revenue' && $this->asksWhy($q)
+                    ? 'Спрошена причина изменения выручки: назови общее изменение и ВСЕ пять составляющих из decomposition.breakdown_text (цена, объём, структура, новые и выбывшие позиции) — '
+                        .'не только те, что в одну сторону с итогом, — затем главных виновников из top_growth_drivers и top_decline_drivers. Суммы сам не пересчитывай.'
+                    : null,
+            ),
             // Полный месяц против полного: скользящее окно упирается
             // в неполную выгрузку и даёт ложное падение.
             periodIsDeliberate: true,
@@ -7293,6 +7884,13 @@ final class QueryPlanner
         // Причина — не величина. «Почему упала выручка» раскладывается
         // на эффекты, и перехватывать такой вопрос здесь нельзя.
         if ($this->asksWhy($q) || ! $this->asksHowMuchChanged($q)) {
+            return null;
+        }
+
+        // «Сколько процентов выручки сети дал магазин» — доля в итоге, а не изменение к прошлому периоду.
+        if ($this->asksShareOfWhole($q)
+            && ! $this->hasAny($q, self::CHANGE_WORDS)
+            && ! $this->hasAny($q, ['на сколько', 'насколько', 'по сравнению', 'сравни'])) {
             return null;
         }
 
@@ -7536,7 +8134,9 @@ final class QueryPlanner
             return [];
         }
 
-        $subject = $this->resolveSubject($q, $this->structuralWords());
+        // Название магазина — не товарная группа: «доля магазина амид 4 в выручке» искала вклад товаров «Амид»
+        // и отвечала составом чеков вместо доли магазина.
+        $subject = $this->resolveSubject($this->withoutStoreNames($q), $this->structuralWords());
 
         // Без названной группы вопрос «какой вклад» не о чем: разбор всего
         // магазина ответом на него не будет.
@@ -7575,10 +8175,56 @@ final class QueryPlanner
     }
 
     /**
+     * Вопрос без свойств, названных после «вне зависимости от», «независимо от», «без учёта».
+     *
+     * Снимается только перечень свойств сразу после оговорки («от тары упаковки, объёма в упаковке и бренда»):
+     * слово, не называющее свойство («соков»), перечень обрывает и остаётся в вопросе предметом.
+     */
+    private function withoutExcludedProperties(string $q): string
+    {
+        $marker = '/(?<![\p{L}])(?:вне\s+зависимости\s+от|независимо\s+от|не\s+зависимо\s+от|безотносительно\s+к|без\s+учёта|без\s+учета|не\s+учитывая|не\s+считая|игнорируя)(?![\p{L}])/u';
+
+        if (preg_match($marker, $q, $found, PREG_OFFSET_CAPTURE) !== 1) {
+            return $q;
+        }
+
+        $head = substr($q, 0, $found[0][1]);
+        $tail = substr($q, $found[0][1] + strlen($found[0][0]));
+        $position = 0;
+        $keepFrom = null;
+
+        while (preg_match('/\G\s*(,|[\p{L}\p{N}]+)/u', $tail, $token, PREG_OFFSET_CAPTURE, $position) === 1) {
+            $word = $token[1][0];
+            $position = $token[0][1] + strlen($token[0][0]);
+
+            if (in_array($word, [',', 'и', 'или', 'в', 'от', 'на'], true)) {
+                continue;
+            }
+
+            if ($this->attributesNamed($word)['attributes'] === []) {
+                break;
+            }
+
+            $keepFrom = $position;
+        }
+
+        if ($keepFrom === null) {
+            return $q;
+        }
+
+        return trim($head.' '.substr($tail, $keepFrom));
+    }
+
+    /**
      * «На что обращают внимание», «вкус или объём», «сделай анализ ассортимента».
      */
     private function planAttributes(string $q): ?QueryPlan
     {
+        // «Вкусы соков … вне зависимости от тары, объёма и бренда»: названные после оговорки свойства — то, чем
+        // как раз НЕ интересуются. Прежде все четыре считались спрошенными, предметом разбора становилась «тара»,
+        // вызов не проходил проверку слов вопроса (в нём «тары»), и в чате краснела стадия «Измеряю связь…».
+        $q = $this->withoutExcludedProperties($q);
+
         // Слово внутри названия в кавычках («Аромат Ветра») свойства не называет: марка с «ароматом» и «75 мл»
         // принималась за вопрос о двух свойствах, и выручка названного товара не считалась вовсе.
         ['attributes' => $attributes, 'words' => $attributeWords] = $this->attributesNamed((string) preg_replace('/«[^»]*»/u', ' ', $q));
@@ -7644,8 +8290,16 @@ final class QueryPlanner
             return null;
         }
 
+        // Показатель: названный в вопросе (выручка или штуки), иначе по смыслу слов. «Предпочитают», «чаще
+        // покупают» — это сколько раз выбирали, то есть штуки: дорогая упаковка того же вкуса не должна
+        // выдаваться за большее предпочтение. Прочее — выручка, как и прежде.
+        $named = $this->measure($q);
+        $measure = in_array($named, ['revenue', 'quantity'], true)
+            ? $named
+            : ($this->hasAny($q, ['предпочит', 'популярн', 'чаще', 'выбирают', 'разбирают']) ? 'quantity' : 'revenue');
+
         $arguments = [
-            'measure' => 'revenue',
+            'measure' => $measure,
             'period' => $this->period($q) ?? 'last_90_days',
         ];
 
@@ -7775,7 +8429,7 @@ final class QueryPlanner
      *
      * @return list<string>
      */
-    private function structuralWords(): array
+    public static function structuralWords(): array
     {
         $words = [];
 
@@ -7805,6 +8459,33 @@ final class QueryPlanner
         // «Долю каждой в общей марже»: слово «доли» принималось за начало названия товара, отбор по нему оставлял две
         // категории из тринадцати, и три лидера превращались в двух. Доля — свойство строки, а не предмет вопроса.
         array_push($words, 'доли', 'долю', 'доля', 'долей', 'долях', 'доле', 'долями', 'долею');
+
+        // «Покажи пятёрку лучших»: «пятёрку» — длина рейтинга, а не начало названия товара (отбор по «пятёрк» оставлял от выручки ничего).
+        array_push(
+            $words,
+            'пятёрка', 'пятёрку', 'пятёрки', 'пятёрке', 'пятёркой', 'пятерка', 'пятерку', 'пятерки', 'пятерке', 'пятеркой',
+            'десятка', 'десятку', 'десятки', 'десятке', 'десяткой', 'тройка', 'тройку', 'тройки', 'тройке', 'тройкой',
+            'двойка', 'двойку', 'двойки', 'двойке', 'двойкой',
+        );
+
+        // «Сколько процентов выручки сети дал магазин Амид-4»: глагол «дал» принимался за начало названия товара.
+        array_push($words, 'дал', 'принес', 'принёс');
+
+        // «Стоимость запаса по себестоимости»: слово «запаса» находило категорию «Освежитель воздуха запаска» и сужало остаток до неё.
+        array_push($words, 'запас');
+
+        // «В одном чеке», «у одного поставщика»: «одном», «одного» — числительное, а не начало названия товара.
+        array_push($words, 'одном', 'одной', 'одного', 'одному', 'одним', 'одну');
+
+        // «Молока объёмом 1 литр»: «литр» — единица фасовки, а не начало названия товара («лити» отбирало ноль строк).
+        array_push($words, 'литр');
+
+        // «Сколько перемещений товара»: «товара» — родовое слово, а не название товара (вопрос оставался без плана).
+        array_push($words, 'товара', 'товару', 'товаре', 'товаром');
+
+        // «Магазин мало принёс выручки»: «мало» — оценка, а не начало названия товара («мала…» находило семь товаров). Слово целиком
+        // (знак «$»): «малосольные» остаётся товаром.
+        array_push($words, 'мало$', 'много$', 'немного$');
 
         return array_values(array_unique($words));
     }
@@ -8206,6 +8887,43 @@ final class QueryPlanner
      * @return list<string>
      */
     private function clauses(string $query): array
+    {
+        return $this->splitIntoClauses($query);
+    }
+
+    /**
+     * «Как это изменилось по сравнению с октябрём» после «выручка в ноябре»: «это» — ноябрь из предыдущей части.
+     *
+     * Часть без собственного месяца брала периодом сам октябрь и сравнивала его с сентябрём: ответ сообщал выручку октября
+     * и «число чеков за октябрь не указано», а ноябрь с октябрём не сравнивался вовсе. Если в предыдущей части назван ровно
+     * один месяц, а в этой — другой, часть читается как «на сколько изменились выручка и маржа в <месяц предыдущей> по сравнению с <этот>».
+     */
+    private function withCarriedMonth(string $clause, ?string $previousClause): string
+    {
+        if ($previousClause === null
+            || preg_match('/(?:как|насколько|на сколько)\s+(?:это\s+|он\s+|она\s+|оно\s+|они\s+)?(?:изменил\p{L}*|менял\p{L}*|вырос\p{L}*|упал\p{L}*)/u', $clause) !== 1
+            || preg_match('/по сравнению|относительно|против/u', $clause, $compare, PREG_OFFSET_CAPTURE) !== 1) {
+            return $clause;
+        }
+
+        $own = $this->periods->monthsNamedIn($this->withoutStoreNames($clause));
+        $earlier = $this->periods->monthsNamedIn($this->withoutStoreNames($previousClause));
+
+        if (count($own) !== 1 || count($earlier) !== 1 || $own[0]['start'] === $earlier[0]['start']) {
+            return $clause;
+        }
+
+        if (preg_match('/(?<![\p{L}])(?:январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр)\p{L}*/u', $previousClause, $month) !== 1) {
+            return $clause;
+        }
+
+        return 'на сколько процентов изменились выручка и маржа в '.$month[0].' '.substr($clause, $compare[0][1]);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function splitIntoClauses(string $query): array
     {
         $normalized = $this->normalized($query);
         $parts = preg_split('/[?;!\n]+/u', $normalized, -1, PREG_SPLIT_NO_EMPTY);
@@ -8630,6 +9348,11 @@ final class QueryPlanner
      */
     private function planTrend(string $q): ?QueryPlan
     {
+        // «В какие дни недели выручка выше» — повторяющийся разрез по дням недели, а не ряд по времени.
+        if ($this->hasAny($q, ['дни недели', 'днях недели', 'дням недели', 'дней недели', 'день недели', 'дню недели'])) {
+            return null;
+        }
+
         $grain = $this->grain($q);
         $aboutDynamics = $this->hasAny($q, [
             'динамик', 'как менял', 'как измен', 'тренд', 'падени', 'рост',
@@ -8749,6 +9472,9 @@ final class QueryPlanner
         return $this->hasAny($q, [
             'отрицательн', 'ниже нуля', 'в минус', 'уходят в минус', 'уходит в минус',
             'минусов', 'с убытком', 'убыточн', 'приносят убыт', 'не окупа', 'продаются в убыт', 'продаются себе в убыт',
+            'в убыток', 'себе в убыт', 'принесли убыт', 'принесло убыт', 'принес убыт', 'принёс убыт', 'дали убыт', 'дало убыт',
+            // Дешевле, чем куплено, — это маржа ниже нуля: «ниже себестоимости» читалось названием категории.
+            'ниже себестоим', 'дешевле себестоим', 'ниже закупочн', 'дешевле закупочн',
         ]);
     }
 
@@ -9352,6 +10078,9 @@ final class QueryPlanner
     private function thresholdsIn(string $q, bool $checkAmount = false): array
     {
         $q = mb_strtolower($q);
+
+        // «Выручка больше миллиона» — число без цифры: читается как «больше 1 миллиона».
+        $q = (string) preg_replace('/(?<![\p{L}])('.self::THRESHOLD_OPERATOR.')\s+(миллион\p{L}*|миллиард\p{L}*)(?![\p{L}])/u', '$1 1 $2', $q);
         $operators = [
             'не менее' => 'gte', 'не меньше' => 'gte', 'не ниже' => 'gte', 'не дешевле' => 'gte', 'от' => 'gte',
             'не более' => 'lte', 'не больше' => 'lte', 'не выше' => 'lte', 'не дороже' => 'lte',
@@ -9359,7 +10088,8 @@ final class QueryPlanner
             'меньше' => 'lt', 'менее' => 'lt', 'ниже' => 'lt', 'дешевле' => 'lt', 'до' => 'lt',
         ];
         $pattern = '/(?<![\p{L}])('.self::THRESHOLD_OPERATOR.')'.($checkAmount ? '(?:\s+сумм[уы])?' : '')
-            .'\s+('.self::THRESHOLD_NUMBER.')\s*('.self::THRESHOLD_UNIT.($checkAmount ? '|'.self::CHECK_CURRENCY_UNIT : '').')?(?![\p{L}\d])/u';
+            // «Без продаж больше 60 дней» — срок, а не граница значения: число перед словом «дней», «недель», «месяцев» порогом не бывает.
+            .'\s+('.self::THRESHOLD_NUMBER.')(?!\s*(?:дн\p{L}*|день|недел\p{L}*|месяц\p{L}*|час\p{L}*|минут\p{L}*|лет(?![\p{L}])|год\p{L}*))\s*('.self::THRESHOLD_UNIT.($checkAmount ? '|'.self::CHECK_CURRENCY_UNIT : '').')?(?![\p{L}\d])/u';
 
         if (preg_match_all($pattern, $q, $matches, PREG_SET_ORDER) < 1) {
             return [];
@@ -9448,7 +10178,9 @@ final class QueryPlanner
     {
         $lowered = mb_strtolower($q);
 
-        if (! $this->hasAny($lowered, ['списан', 'списал', 'списыв', 'брак', 'порч', 'просроч', 'утилиз', 'недостач'])) {
+        // «Брак» и «порча» ищутся с начала слова: вхождением «абракадабра» читалась браком.
+        if (! $this->hasAny($lowered, ['списан', 'списал', 'списыв', 'просроч', 'утилиз', 'недостач'])
+            && preg_match('/(?<![\p{L}])(?:брак|забрак|порч|испорч)/u', $lowered) !== 1) {
             return null;
         }
 
@@ -9461,7 +10193,7 @@ final class QueryPlanner
         $kinds = [];
 
         foreach (self::WRITEOFF_KINDS as $word => $kind) {
-            if (str_contains($lowered, $word)) {
+            if (preg_match('/(?<![\p{L}])(?:за)?'.$word.'/u', $lowered) === 1) {
                 $kinds[] = $kind;
             }
         }
@@ -9604,9 +10336,15 @@ final class QueryPlanner
             return null;
         }
 
+        $bookkeeping = $this->bookkeepingTableFor($t);
+
+        if ($bookkeeping !== null) {
+            return $bookkeeping;
+        }
+
         $toOrFromWarehouse = $this->hasAny($t, ['склад', 'магазин', 'центральн', 'рц ']);
 
-        if ($this->hasAny($t, ['перемещен', 'переброск']) || ($toOrFromWarehouse && $this->hasAny($t, ['отправлен', 'отправил']))) {
+        if ($this->hasAny($t, ['перемещ', 'перемест', 'переброск']) || ($toOrFromWarehouse && $this->hasAny($t, ['отправлен', 'отправил']))) {
             return AnalyticsSchema::TABLE_TRANSFERS;
         }
 
@@ -9625,7 +10363,7 @@ final class QueryPlanner
             return AnalyticsSchema::TABLE_RECOUNTS;
         }
 
-        if ($this->hasAny($t, ['оприходован']) || ($this->hasAny($t, ['излишк']) && ! $this->hasAny($t, ['недостач']))) {
+        if ($this->hasAny($t, ['оприходова']) || ($this->hasAny($t, ['излишк']) && ! $this->hasAny($t, ['недостач']))) {
             return AnalyticsSchema::TABLE_STOCK_SURPLUSES;
         }
 
@@ -9638,7 +10376,7 @@ final class QueryPlanner
             return AnalyticsSchema::TABLE_RECEIPTS;
         }
 
-        if ($aboutSupplier || $this->hasAny($t, ['закупил', 'закупк', 'закупали', 'закупаем', 'закупаю', 'закуплен', 'закупается', 'закупаются', 'закупает'])) {
+        if ($aboutSupplier || $this->hasAny($t, ['закупил', 'закупк', 'закупок', 'закупали', 'закупаем', 'закупаю', 'закуплен', 'закупается', 'закупаются', 'закупает'])) {
             return AnalyticsSchema::TABLE_PURCHASES;
         }
 
@@ -9653,6 +10391,7 @@ final class QueryPlanner
     private const SUPPLIER_NAME_STOP_WORDS = [
         'за', 'в', 'во', 'по', 'на', 'с', 'со', 'и', 'а', 'у', 'к', 'от', 'до', 'из', 'для', 'при', 'про', 'о', 'об',
         'сколько', 'какие', 'какой', 'какая', 'какое', 'каких', 'кто', 'что', 'чем', 'чаще', 'больше', 'меньше', 'всего', 'самый', 'самые',
+        'самая', 'самое', 'самого', 'самой', 'самым', 'крупнейший', 'крупнейшая', 'наибольшая', 'наибольший',
         'был', 'была', 'были', 'было', 'есть', 'будет', 'нам', 'мы', 'нас', 'ещё', 'еще', 'тоже', 'топ', 'каждый', 'каждого',
         'закупили', 'закупали', 'закупаем', 'закупаю', 'привез', 'привезли', 'привозит', 'привозят', 'поставил', 'поставили', 'поставляет',
         'вернули', 'возвращали', 'погасили', 'начислено', 'оплатили', 'заплатили', 'покажи', 'покажите', 'назови', 'дай',
@@ -9662,6 +10401,7 @@ final class QueryPlanner
         'три', 'трех', 'сегодня', 'вчера', 'неделю', 'неделе', 'всё', 'все', 'время',
         'входят', 'входит', 'входил', 'входила', 'входили', 'находятся', 'находится', 'являются', 'является', 'попадают', 'попадает',
         'стоят', 'занимают', 'занимает', 'идут', 'которые', 'которых', 'какова', 'каков', 'каково',
+        'срок', 'срока', 'сроки', 'оплаты', 'оплата', 'оплат', 'платежей', 'платежи', 'договор', 'договору', 'договорам', 'счета', 'счёта', 'расчетного', 'расчётного', 'расчетный', 'расчётный',
     ];
 
     /**
@@ -9961,7 +10701,17 @@ final class QueryPlanner
         // «Поставщиков по названию Туркуаз» называет того же поставщика, что и «поставщик Туркуаз».
         $t = (string) preg_replace('/(?<![\p{L}])(?:по|с)\s+(?:названи\p{L}*|имен\p{L}*)\s+/u', '', $t);
 
-        if (preg_match('/постав[щш]ик\p{L}*\s+(?:«|")?([^?.,!;:]+)/u', $t, $match) !== 1) {
+        if (preg_match('/(?:постав[щш]ик|контрагент)\p{L}*\s+(?:«|")?([^?.,!;:]+)/u', $t, $match) !== 1) {
+            return null;
+        }
+
+        // «У какого поставщика самая большая доля»: после «какого поставщика» идёт вопрос, а не имя.
+        if (preg_match('/(?<![\p{L}])(?:какой|какого|какому|каким|каком|какие|каких|какая)\s+(?:\d+\s+)?(?:постав[щш]ик|контрагент)/u', $t) === 1) {
+            return null;
+        }
+
+        // «Вернули поставщикам бананы»: после «поставщикам» стоит товар, а не имя поставщика.
+        if (preg_match('/^(?:постав[щш]ик|контрагент)(?:ам|ами)(?![\p{L}])/u', $match[0]) === 1) {
             return null;
         }
 
@@ -9982,6 +10732,33 @@ final class QueryPlanner
         }
 
         return $words === [] ? null : implode(' ', $words);
+    }
+
+    /**
+     * Вопрос о бухгалтерских таблицах из двух половин, которые читаются только вместе: оплаты рядом с закупками и договоры рядом с числом контрагентов.
+     *
+     * Остальные вопросы о таких таблицах делятся на части обычным путём.
+     *
+     * @return list<QueryPlan>
+     */
+    private function planBookkeepingTogether(string $q): array
+    {
+        $t = str_replace('ё', 'е', mb_strtolower($q));
+        $table = $this->bookkeepingTableFor($t);
+
+        if (! in_array($table, [AnalyticsSchema::TABLE_SUPPLIER_PAYMENTS, AnalyticsSchema::TABLE_CONTRACTS], true)) {
+            return [];
+        }
+
+        $plans = $this->planSupplyDocuments($q);
+        $tables = array_map(static fn (QueryPlan $plan): string => (string) ($plan->arguments['table'] ?? ''), $plans);
+
+        $paymentsNextToPurchases = $tables === [AnalyticsSchema::TABLE_SUPPLIER_PAYMENTS, AnalyticsSchema::TABLE_PURCHASES];
+        $contractsNextToContractors = $tables === [AnalyticsSchema::TABLE_CONTRACTS]
+            && in_array('contracts_count', (array) ($plans[0]->arguments['measures'] ?? []), true)
+            && in_array('suppliers_count', (array) ($plans[0]->arguments['measures'] ?? []), true);
+
+        return $paymentsNextToPurchases || $contractsNextToContractors ? $plans : [];
     }
 
     /**
@@ -10007,6 +10784,58 @@ final class QueryPlanner
             return [];
         }
 
+        if ($table === AnalyticsSchema::TABLE_LEDGER) {
+            return $this->ledgerPlans($q, $t);
+        }
+
+        // «Какая доля возвратов в выручке»: возвраты покупателей и выручка за один период, долю считает инструмент.
+        // В таблице продаж возвратов нет — это два разных источника, и каждое число берётся из своего.
+        // «Какой процент возвратов» без названного знаменателя — тоже доля возвратов в выручке: проценты от суммы возвратов не бывают.
+        $shareWithoutDenominator = $table === AnalyticsSchema::TABLE_CUSTOMER_RETURNS
+            && ! $this->hasAny($t, ['выручк', 'продаж'])
+            && preg_match('/(?<![\p{L}])(?:доля|долю|долей|процент\p{L}*)\s+возврат\p{L}*(?![\p{L}])/u', $t) === 1;
+
+        if ($shareWithoutDenominator || ($table === AnalyticsSchema::TABLE_CUSTOMER_RETURNS && $this->hasAny($t, ['выручк', 'продаж'])
+            && preg_match('/(?:доля|долю|долей|процент\p{L}*)\s+(?:\p{L}+\s+){0,3}возврат|возврат\p{L}*\s+(?:\p{L}+\s+){0,3}(?:в|от)\s+(?:\p{L}+\s+)?(?:выручк|продаж)/u', $t) === 1)) {
+            $returns = $this->supplyPlan($q, $t, $table, false);
+            $periodKeys = array_intersect_key($returns->arguments, array_flip(['period', 'period_start', 'period_end']));
+
+            return [
+                $returns,
+                new QueryPlan(
+                    tool: 'run_pivot_query',
+                    arguments: ['table' => AnalyticsSchema::TABLE_SALES, 'measures' => ['revenue'], ...$periodKeys],
+                    stage: 'Смотрю выручку за тот же период',
+                    rationale: 'вопрос о доле возвратов в выручке — рядом выручка за тот же период',
+                    focus: 'Это выручка по чекам за тот же период. Возвраты покупателей лежат в отдельной таблице и в ней не вычитаются: это два источника. '
+                        .'Долю возвратов в выручке уже посчитал инструмент (calculate): назови её как есть, рядом сумму возвратов и выручку, и не считай сам.'
+                        .($shareWithoutDenominator ? ' В вопросе не названо, от чего считать процент: доля взята от выручки по чекам, скажи об этом одной фразой.' : ''),
+                    periodIsDeliberate: true,
+                ),
+            ];
+        }
+
+        // «Сколько заплатили поставщикам и сколько это от закупок»: оплаты и закупки за один период, долю считает инструмент.
+        if ($table === AnalyticsSchema::TABLE_SUPPLIER_PAYMENTS
+            && $this->hasAny($t, ['закуп'])
+            && preg_match('/сколько\s+(?:это|составля)|какую\s+долю|какая\s+доля|какой\s+процент|в\s+процентах|процент\p{L}*\s+от|(?<![\p{L}])от\s+(?:\p{L}+\s+){0,2}закуп|относительно\s+закуп|покрыва/u', $t) === 1) {
+            $payments = $this->bookkeepingPlan($q, $t, $table);
+            $periodKeys = array_intersect_key($payments->arguments, array_flip(['period', 'period_start', 'period_end']));
+
+            return [
+                $payments,
+                new QueryPlan(
+                    tool: 'run_pivot_query',
+                    arguments: ['table' => AnalyticsSchema::TABLE_PURCHASES, 'measures' => ['purchase_amount'], ...$periodKeys],
+                    stage: 'Смотрю закупки за тот же период',
+                    rationale: 'вопрос о доле оплат в закупках — рядом сумма закупок за тот же период',
+                    focus: 'Это закупки у поставщиков по регистру «Закупки» розничной базы (товар пришёл в магазин), а не оплаты: оплаты идут с расчётного счёта по бухгалтерской базе. '
+                        .'Это два разных учёта, и их периоды не обязаны совпадать по дням: назови оба числа с источниками. Долю оплат в закупках уже посчитал инструмент (calculate): назови её как есть и не считай сам.',
+                    periodIsDeliberate: true,
+                ),
+            ];
+        }
+
         // «Сравни закупки и поступления»: два источника рядом, по одному запросу на каждый.
         if ($table !== AnalyticsSchema::TABLE_PURCHASES
             && $this->hasAny($t, ['закуп']) && $this->hasAny($t, ['сравни', 'разниц', 'расхожд', 'отлича', 'против', 'сопостав'])
@@ -10021,10 +10850,43 @@ final class QueryPlanner
     }
 
     /**
+     * Товар, названный в вопросе о поставках: «закупили шампуня», «вернули бананы».
+     *
+     * Без этого отбора «сколько закупили лобстеров» отвечалось суммой всех закупок сети. Слова самих документов
+     * («закупки», «возвраты», «поставщики») и имя поставщика товаром не считаются.
+     *
+     * @return array{column: string, operator: string, value: mixed}|null
+     */
+    private function supplyGoods(string $t, ?string $supplier): ?array
+    {
+        $text = $this->withoutStoreNames($t);
+
+        if ($supplier !== null) {
+            $text = str_replace($supplier, ' ', $text);
+        }
+
+        $text = (string) preg_replace(
+            '/(?<![\p{L}])(?:закуп|постав|поступ|возврат|возвращ|вернул|перемещ|перемест|переброс|отправ|получ|пересч|инвентар|оприход|излиш|недостач|накладн|начисл|погаш|погас|оплат|заплат|плати|платеж|выплат|взаиморасч|расчет|документ|покупател|центральн|склад|приход|привез|привоз|долг|чаще|часто|крупн|разниц|расхожд|сравн|сопостав|отлича|регистр|учет|факт|одного|одному|одним|одном)\p{L}*/u',
+            ' ',
+            $text,
+        );
+
+        $subject = $this->resolveSubject($text, $this->structuralWords());
+
+        return $subject === null
+            ? null
+            : ['column' => $subject->filterColumn(), 'operator' => $subject->filterOperator(), 'value' => $subject->filterValue()];
+    }
+
+    /**
      * Показатели, разрезы, отбор и период одного плана по таблице поставок.
      */
     private function supplyPlan(string $q, string $t, string $table, bool $comparison): QueryPlan
     {
+        if (in_array($table, [AnalyticsSchema::TABLE_SUPPLIER_PAYMENTS, AnalyticsSchema::TABLE_CONTRACTS, AnalyticsSchema::TABLE_CASH_SHIFTS], true)) {
+            return $this->bookkeepingPlan($q, $t, $table);
+        }
+
         $schema = new AnalyticsSchema;
         $definition = $schema->table($table);
         $hasSupplier = $schema->hasColumn($table, 'supplier');
@@ -10088,6 +10950,11 @@ final class QueryPlanner
 
         $isCount = $asksSuppliersCount || $asksSkuCount || $asksDocumentsCount;
 
+        // «Сколько перемещений и на какую сумму»: число документов и их сумма — две части одного вопроса, вторая не теряется.
+        if ($asksDocumentsCount && $this->hasAny($t, ['на какую сумму', 'на сумму', 'какая сумма', 'какую сумму', ' и сумм', ' и стоимост'])) {
+            $measures = ['documents_count', $mainMeasure];
+        }
+
         // Разрез.
         $isTransfer = $table === AnalyticsSchema::TABLE_TRANSFERS;
         $warehouseColumn = $isTransfer
@@ -10100,12 +10967,12 @@ final class QueryPlanner
             $dimension = match (true) {
                 $this->hasAny($t, ['какие товар', 'какой товар', 'каких товар', 'по товар', 'у какого товар', 'топ товар', 'какого товар', 'какому товар', 'какие позиц', 'какая позиц', 'что чаще', 'какие артикул']) => 'product_name',
                 $this->hasAny($t, ['по категор', 'какая категор', 'какие категор', 'какую категор', 'какой категор', 'каким категор', 'категория']) => 'category',
-                $this->hasAny($t, ['по магазин', 'по склад', 'в каком магазин', 'какой магазин', 'какие магазин', 'каком складе', 'какой склад', 'какие склады', 'в какой магазин', 'по точк', 'куда ']) => $warehouseColumn,
+                $this->hasAny($t, ['по магазин', 'по склад', 'в каком магазин', 'какой магазин', 'какие магазин', 'каком складе', 'какой склад', 'какие склады', 'в какой магазин', 'по точк', 'куда ', 'каких магазин', 'каким магазин', 'каких склад', 'каким склад']) => $warehouseColumn,
                 $hasSupplier && $supplier === null && $this->hasAny($t, [
                     'по поставщик', 'каким поставщик', 'какие поставщик', 'какой поставщик', 'каком поставщик', 'у каких поставщик',
                     'кто из поставщик', 'кому из поставщик', 'кого из поставщик', 'крупнейш', 'самый крупн', 'самым крупн', 'рейтинг', 'кто поставл',
-                    'топ',
-                ]) => 'supplier',
+                    'топ', 'самая крупн', 'самое крупн', 'самые крупн', 'самой крупн', 'у одного поставщик', 'какого поставщик', 'какому поставщик',
+                ]) || preg_match('/(?<![\p{L}])(?:какие|каких|каким)\s+\d+\s+поставщик/u', $t) === 1 => 'supplier',
                 default => null,
             };
 
@@ -10116,25 +10983,7 @@ final class QueryPlanner
             }
         }
 
-        $arguments = ['table' => $table, 'measures' => $measures];
-
-        // Период не назван — вопрос обо всём загруженном окне (три месяца).
-        if ($this->period($q) === null
-            && $this->periods->monthsNamedIn($this->withoutStoreNames($q)) === []
-            && $this->periods->explicitSpansIn($q) === []
-            || $this->hasAny($t, ['три месяц', '3 месяц', 'за все время', 'за всё время'])) {
-            // Границы самой таблицы: окно продаж на день короче с обеих сторон и молча отрезало бы крайние дни.
-            $range = $this->periods->loadedRange($table);
-
-            if ($range !== null) {
-                $arguments['period_start'] = $range['start'];
-                $arguments['period_end'] = $range['end'];
-            } else {
-                $arguments['period'] = 'all_time';
-            }
-        } else {
-            $arguments['period'] = $this->period($q) ?? 'last_30_days';
-        }
+        $arguments = [...['table' => $table, 'measures' => $measures], ...$this->supplyPeriodArguments($q, $t, $table)];
 
         if ($dimension !== null) {
             $arguments['dimensions'] = [$dimension];
@@ -10152,6 +11001,12 @@ final class QueryPlanner
             $filters[] = ['column' => 'supplier', 'operator' => 'eq', 'value' => $supplier];
         }
 
+        $goods = $this->supplyGoods($t, $supplier);
+
+        if ($goods !== null && $schema->hasColumn($table, $goods['column'])) {
+            $filters[] = $goods;
+        }
+
         // Склад-отправитель и склад-получатель перемещения не называются «warehouse»: общий отбор по складу здесь не работает.
         if ($isTransfer) {
             $named = $this->hasAny($t, ['центральн']) ? ['Центральный склад'] : ($this->warehouses?->namedIn($q) ?? []);
@@ -10159,6 +11014,21 @@ final class QueryPlanner
             if ($named !== []) {
                 $filters[] = ['column' => $warehouseColumn, 'operator' => count($named) > 1 ? 'in' : 'eq', 'value' => count($named) > 1 ? $named : $named[0]];
             }
+
+            // «В магазины» — не в РЦ и не на склады: без этого отбора в сумму входили перемещения в РЦС1.
+            if (preg_match('/(?<![\p{L}])(?:в|по|на)\s+магазины(?![\p{L}])/u', $t) === 1) {
+                $filters[] = ['column' => 'to_warehouse', 'operator' => 'starts_with', 'value' => 'Магазин'];
+            }
+        }
+
+        // «В каких магазинах недостача» — это магазины, а не склады: Центральный склад в рейтинг и итог не входит.
+        if (
+            $dimension === 'warehouse'
+            && in_array($table, [AnalyticsSchema::TABLE_RECOUNTS, AnalyticsSchema::TABLE_INVENTORY_COUNTS], true)
+            && $this->hasAny($t, ['магазин'])
+            && ! $this->hasAny($t, ['склад'])
+        ) {
+            $filters[] = ['column' => 'warehouse', 'operator' => 'starts_with', 'value' => 'Магазин'];
         }
 
         if ($filters !== []) {
@@ -10197,6 +11067,287 @@ final class QueryPlanner
             rationale: 'вопрос о поставках — таблица «'.$definition['label'].'»'
                 .($dimension === null ? '' : ", в разрезе {$dimension}")
                 .($supplier === null ? '' : ", поставщик «{$supplier}»"),
+            focus: implode(' ', array_filter($focus)),
+            periodIsDeliberate: true,
+        );
+    }
+
+    /**
+     * Бухгалтерские таблицы: главная книга, оплаты с расчётного счёта, договоры, кассовые смены.
+     *
+     * Они лежат в бухгалтерской базе 1С и отвечают на вопросы, которых нет в чеках: проводки, безналичные оплаты контрагентам,
+     * сроки оплаты по договорам, смены касс. Раньше такой вопрос («по главной книге», «с расчётного счёта») отдавался в продажи
+     * и искал товар «главная книга» среди детских энциклопедий.
+     */
+    private function bookkeepingTableFor(string $t): ?string
+    {
+        if (preg_match('/главн\p{L}*\s+книг|проводк|план\p{L}*\s+счетов|(?<![\p{L}])дебет|(?<![\p{L}])кредит\p{L}*\s+счет|оборот\p{L}*\s+по\s+счет|сальдо|(?<![\p{L}])счет\p{L}*\s+(?:90|91|62|60|50|51|57|41|44|68|76|79)(?!\d)/u', $t) === 1) {
+            return AnalyticsSchema::TABLE_LEDGER;
+        }
+
+        // «Поступления по бухгалтерии» — документы поступления, а не проводки.
+        if (preg_match('/(?:по|в)\s+бухгалтери|бухгалтерск\p{L}*\s+(?:учет|данн|оборот|выручк|себестоимост|прибыл|баланс)/u', $t) === 1
+            && ! $this->hasAny($t, ['накладн', 'поступлен', 'закуп', 'постав', 'возврат', 'перемещ', 'инвентар', 'пересчет', 'оприход'])) {
+            return AnalyticsSchema::TABLE_LEDGER;
+        }
+
+        // «Срок оплаты по договору» — свойство договора, а не платёж: слово «оплаты» в нём оплатой не считается.
+        $withoutTerm = (string) preg_replace('/(?:срок|отсрочк)\p{L}*\s+(?:платеж\p{L}*|оплат\p{L}*)/u', ' ', $t);
+        $paymentVerb = $this->hasAny($withoutTerm, ['заплат', 'оплат', 'платил', 'платеж', 'перечисл', 'выплат', 'списан', 'списал']);
+
+        if (preg_match('/расчетн\p{L}*\s+счет|платежн\p{L}*\s+(?:поручен|документ)|безналичн/u', $withoutTerm) === 1
+            || ($paymentVerb && $this->hasAny($withoutTerm, ['контрагент', 'договор']))) {
+            return AnalyticsSchema::TABLE_SUPPLIER_PAYMENTS;
+        }
+
+        if ($this->hasAny($t, ['договор', 'срок оплат', 'сроки оплат', 'сроков оплат', 'сроку оплат', 'отсрочк'])) {
+            return AnalyticsSchema::TABLE_CONTRACTS;
+        }
+
+        if (preg_match('/кассов\p{L}*\s+смен|смен\p{L}*\s+(?:на\s+)?касс|(?:открыт|закрыт)\p{L}*\s+смен|смен\p{L}*\s+(?:открыт|закрыт)|длительност\p{L}*\s+смен|продолжительност\p{L}*\s+смен/u', $t) === 1) {
+            return AnalyticsSchema::TABLE_CASH_SHIFTS;
+        }
+
+        return null;
+    }
+
+    /**
+     * Период таблицы поставок: не назван — вся загруженная часть, назван — как названо.
+     *
+     * @return array<string, string>
+     */
+    private function supplyPeriodArguments(string $q, string $t, string $table): array
+    {
+        // Период не назван — вопрос обо всём загруженном окне (три месяца).
+        if ($this->period($q) === null
+            && $this->periods->monthsNamedIn($this->withoutStoreNames($q)) === []
+            && $this->periods->explicitSpansIn($q) === []
+            || $this->hasAny($t, ['три месяц', '3 месяц', 'за все время', 'за всё время'])) {
+            // Границы самой таблицы: окно продаж на день короче с обеих сторон и молча отрезало бы крайние дни.
+            $range = $this->periods->loadedRange($table);
+
+            return $range !== null
+                ? ['period_start' => $range['start'], 'period_end' => $range['end']]
+                : ['period' => 'all_time'];
+        }
+
+        return ['period' => $this->period($q) ?? 'last_30_days'];
+    }
+
+    /**
+     * Главная книга: один план по всему вопросу или по одному на сторону счёта; вместе с ним — выручка по чекам, если спрошено различие.
+     *
+     * «Оборот по счёту 62» без «дебет» и «кредит» — это две разные суммы, и каждая получает свой план: одну из них
+     * выдавать за оборот счёта нельзя.
+     *
+     * @return list<QueryPlan>
+     */
+    private function ledgerPlans(string $q, string $t): array
+    {
+        $account = preg_match('/(?<![\p{L}\d])счет\p{L}*\s+(\d{2}(?:\.\d{1,2})?)(?!\d)/u', $t, $match) === 1 ? $match[1] : null;
+        $againstChecks = $this->hasAny($t, ['выручк']) && $this->hasAny($t, ['по чек', 'от чек', 'с чек', 'по кассов', 'по продаж'])
+            && $this->hasAny($t, ['отлича', 'разниц', 'расхожд', 'сравн', 'сопостав', 'против']);
+
+        if ($account === null) {
+            $plans = [$this->bookkeepingPlan($q, $t, AnalyticsSchema::TABLE_LEDGER, null, $againstChecks)];
+        } else {
+            $sides = match (true) {
+                $this->hasAny($t, ['дебет']) => ['debit_account'],
+                $this->hasAny($t, ['кредит']) => ['credit_account'],
+                default => ['debit_account', 'credit_account'],
+            };
+
+            $plans = array_map(
+                fn (string $column): QueryPlan => $this->bookkeepingPlan($q, $t, AnalyticsSchema::TABLE_LEDGER, ['column' => $column, 'value' => $account], false),
+                $sides,
+            );
+        }
+
+        if ($againstChecks) {
+            $periodKeys = array_intersect_key($plans[0]->arguments, array_flip(['period', 'period_start', 'period_end']));
+
+            $plans[] = new QueryPlan(
+                tool: 'run_pivot_query',
+                arguments: ['table' => AnalyticsSchema::TABLE_SALES, 'measures' => ['revenue'], ...$periodKeys],
+                stage: 'Смотрю выручку по чекам',
+                rationale: 'сравнение главной книги с чеками — рядом выручка по чекам за тот же период',
+                focus: 'Это выручка по чекам (кассовые продажи, возвраты вычтены) — другой учёт, чем главная книга. Не смешивай два числа в одно: назови оба и их источники.',
+                periodIsDeliberate: true,
+            );
+        }
+
+        return $plans;
+    }
+
+    /**
+     * Оплаты с расчётного счёта, договоры, кассовые смены и главная книга: показатели, разрезы, отбор и период одного плана.
+     *
+     * @param  array{column: string, value: string}|null  $account  отбор по счёту главной книги: колонка стороны и код счёта
+     */
+    private function bookkeepingPlan(string $q, string $t, string $table, ?array $account = null, bool $againstChecks = false): QueryPlan
+    {
+        $schema = new AnalyticsSchema;
+        $definition = $schema->table($table);
+        $supplier = $schema->hasColumn($table, 'supplier') ? $this->namedSupplier($t) : null;
+        $countOf = static fn (string $nouns): bool => preg_match('/(?:сколько|число|количество)\s+(?:\p{L}+\s+){0,2}(?:'.$nouns.')/u', $t) === 1;
+        // «Сколько контрагентов мы оплатили» — счёт контрагентов; «сколько мы заплатили контрагентам» — сумма.
+        $asksContractorsCount = preg_match('/(?:сколько|число|количество)\s+(?:(?:разных|различных|уникальных|всего|у\s+нас|нас|мы|нам|есть|было|имеется|активных|наших)\s+){0,3}контрагент/u', $t) === 1;
+        $rankingWords = ['у каких', 'каких контрагент', 'каким контрагент', 'какие контрагент', 'кто ', 'кому ', 'кого ', 'топ', 'крупн', 'рейтинг', 'самый', 'самые', 'самым', 'больше всего'];
+        // «Самый крупный платёж и кому»: один документ с получателем, а не сумма всех оплат за период.
+        $asksLargestPayment = $table === AnalyticsSchema::TABLE_SUPPLIER_PAYMENTS
+            && preg_match('/(?:самы[йеа]|самая|наибольш\p{L}*|максимальн\p{L}*|крупнейш\p{L}*|крупн\p{L}*)\s+(?:\p{L}+\s+){0,2}(?:платеж\p{L}*|платежк\p{L}*|оплат\p{L}*|перевод\p{L}*|поручен\p{L}*)/u', $t) === 1;
+
+        $dimensions = [];
+        $filters = [];
+        $accountPair = ['debit_account_name', 'credit_account_name'];
+
+        switch ($table) {
+            case AnalyticsSchema::TABLE_LEDGER:
+                $asksRevenue = $this->hasAny($t, ['выручк']);
+                $asksCost = $this->hasAny($t, ['себестоимост']);
+
+                $measures = match (true) {
+                    $this->hasAny($t, ['прибыл', 'маржа', 'маржин', 'рентабельн']) => ['ledger_gross_profit', 'ledger_revenue', 'ledger_cost_of_sales'],
+                    $asksRevenue && $asksCost => ['ledger_revenue', 'ledger_cost_of_sales'],
+                    $asksRevenue => ['ledger_revenue'],
+                    $asksCost => ['ledger_cost_of_sales'],
+                    $countOf('проводок') => ['ledger_entries', 'ledger_amount'],
+                    default => ['ledger_amount', 'ledger_entries'],
+                };
+
+                $byRevenueLines = $asksRevenue || $asksCost || $this->hasAny($t, ['прибыл', 'маржа', 'маржин', 'рентабельн']);
+
+                $dimensions = match (true) {
+                    $this->hasAny($t, ['по организац', 'по юрлиц', 'по юридическ', 'каким организац', 'какие организац', 'какой организац']) => ['organization'],
+                    ! $byRevenueLines && ($account !== null || $this->hasAny($t, ['по счет', 'по пара', 'крупн', 'топ', 'какие счет', 'каким счет', 'какой счет', 'самые больш', 'самый больш', 'больше всего'])) => $accountPair,
+                    default => [],
+                };
+
+                if ($account !== null) {
+                    $filters[] = ['column' => $account['column'], 'operator' => 'starts_with', 'value' => $account['value']];
+                }
+
+                break;
+
+            case AnalyticsSchema::TABLE_SUPPLIER_PAYMENTS:
+                $measures = match (true) {
+                    $asksLargestPayment => ['paid_amount'],
+                    $this->hasAny($t, ['ндс']) => ['paid_vat', 'paid_amount'],
+                    $asksContractorsCount => ['suppliers_count'],
+                    $countOf('платеж|платежк|документ|поручен') => ['documents_count', 'paid_amount'],
+                    default => ['paid_amount', 'documents_count'],
+                };
+
+                $dimensions = match (true) {
+                    $asksLargestPayment => ['document_id', 'supplier', 'date'],
+                    $this->hasAny($t, ['по договор', 'каким договор', 'какие договор', 'какому договор']) => ['contract'],
+                    $supplier === null && ! $asksContractorsCount && ($this->hasAny($t, ['по контрагент', 'каким контрагент', 'какие контрагент', 'какому контрагент', 'кому ', 'топ', 'крупнейш', 'рейтинг', 'кого ', 'самым крупн', 'самые крупн'])
+                        || preg_match('/(?<![\p{L}])кому(?![\p{L}])/u', $t) === 1) => ['supplier'],
+                    default => [],
+                };
+
+                break;
+
+            case AnalyticsSchema::TABLE_CONTRACTS:
+                $asksTerm = $this->hasAny($t, ['срок', 'отсрочк']);
+
+                $measures = match (true) {
+                    $countOf('договор') && $asksContractorsCount => ['contracts_count', 'suppliers_count'],
+                    $countOf('договор') => ['contracts_count'],
+                    $asksContractorsCount => ['suppliers_count'],
+                    $asksTerm => ['avg_payment_term_days', 'terms_set_count', 'contracts_count'],
+                    $this->hasAny($t, ['сумм']) => ['contracts_amount', 'contracts_count'],
+                    default => ['contracts_count', 'terms_set_count', 'avg_payment_term_days'],
+                };
+
+                $dimensions = $supplier === null && ! $asksContractorsCount && $this->hasAny($t, [...$rankingWords, 'по контрагент', 'длинн', 'коротк', 'максимальн', 'минимальн', 'наибольш', 'наименьш']) ? ['supplier'] : [];
+
+                // Срок оплаты у части договоров не установлен — без этого отбора они шли бы в рейтинг нулём дней.
+                if ($dimensions !== [] && $measures[0] === 'avg_payment_term_days') {
+                    $filters[] = ['column' => 'payment_term_set', 'operator' => 'eq', 'value' => 1];
+                }
+
+                if ($this->hasAny($t, ['действующ', 'незакрыт', 'не закрыт'])) {
+                    $filters[] = ['column' => 'closed', 'operator' => 'eq', 'value' => 0];
+                } elseif ($this->hasAny($t, ['закрыт'])) {
+                    $filters[] = ['column' => 'closed', 'operator' => 'eq', 'value' => 1];
+                }
+
+                break;
+
+            default:
+                $measures = $this->hasAny($t, ['длительн', 'продолжительн', 'сколько часов', 'средн']) ? ['avg_shift_hours', 'shifts_count'] : ['shifts_count'];
+                $dimensions = $this->hasAny($t, ['по магазин', 'каждом магазин', 'какой магазин', 'какие магазин', 'в каком магазин', 'по точк']) ? ['warehouse'] : [];
+        }
+
+        if ($dimensions === [] && $schema->dateColumn($table) !== null && ! $asksContractorsCount) {
+            $grain = $this->grain($q);
+
+            if ($grain !== null) {
+                $dimensions = [$grain];
+            }
+        }
+
+        $arguments = ['table' => $table, 'measures' => $measures];
+
+        if ($schema->dateColumn($table) !== null) {
+            $arguments = [...$arguments, ...$this->supplyPeriodArguments($q, $t, $table)];
+        }
+
+        if ($dimensions !== []) {
+            $arguments['dimensions'] = $dimensions;
+
+            $timeAxis = count($dimensions) === 1 && in_array($dimensions[0], ['day', 'week', 'month', 'quarter', 'year'], true);
+
+            $arguments['order_by'] = $timeAxis ? $dimensions[0] : $measures[0];
+            $arguments['order_direction'] = $timeAxis ? 'asc' : ($asksLargestPayment ? 'desc' : $this->orderDirection($q));
+            $arguments['limit'] = $timeAxis ? self::CLOSED_LIST_LIMIT : ($this->explicitTopN($q) ?? ($asksLargestPayment ? 5 : 10));
+        }
+
+        if ($supplier !== null) {
+            $filters[] = ['column' => 'supplier', 'operator' => 'eq', 'value' => $supplier];
+        }
+
+        if ($filters !== []) {
+            $arguments['filters'] = $filters;
+        }
+
+        if ($schema->dateColumn($table) !== null) {
+            $this->applyNamedMonths($arguments, $t);
+        }
+
+        $sideNote = $account === null ? null : sprintf(
+            'Спрошен оборот счёта %s по %s: это только одна сторона счёта, вторая сторона — отдельная сумма.',
+            $account['value'],
+            $account['column'] === 'debit_account' ? 'ДЕБЕТУ' : 'КРЕДИТУ',
+        );
+
+        $focus = [
+            sprintf('Источник — таблица «%s» (бухгалтерская база 1С).', $definition['label']),
+            match ($table) {
+                AnalyticsSchema::TABLE_LEDGER => 'Это учёт бухгалтера, а не чеки: суммы из главной книги не смешивай с выручкой из продаж. Счета называй по названию из данных. '
+                    .'Выручка — оборот по кредиту счёта 90.01 за вычетом сторно, себестоимость — по дебету 90.02; общую сумму проводок за выручку не выдавай. '
+                    .'Содержания проводок (кому, по какому документу) в данных нет — так и скажи, если спросят.'
+                    .($dimensions === $accountPair ? ' Каждую названную сумму называй вместе с парой счетов: счёт дебета и счёт кредита, по названиям из данных.' : '')
+                    .($againstChecks ? ' Рядом дана выручка по чекам из продаж: объясни, что это два разных учёта, и назови оба числа с источниками.' : ''),
+                AnalyticsSchema::TABLE_SUPPLIER_PAYMENTS => 'Это безналичные оплаты контрагентам с расчётного счёта; наличные расчёты и взаиморасчёты розницы сюда не входят. '
+                    .'Бухгалтерская база заполняется с отставанием: если за запрошенные дни данных нет, так и скажи — это не нулевые оплаты.'
+                    .($asksLargestPayment ? ' Спрошен самый крупный платёж: назови первую строку — сумму, контрагента, дату и номер платёжного документа; остальные строки — ближайшие по размеру.' : ''),
+                AnalyticsSchema::TABLE_CONTRACTS => 'Это справочник договоров на последнюю выгрузку, не оборот за период. Срок оплаты считается только по договорам, где он установлен: '
+                    .'число таких договоров — terms_set_count, назови его. Если оно равно нулю (или результат при отборе по установленному сроку пуст), скажи прямо: '
+                    .'в базе срок оплаты по договорам не заполнен, среднего срока и рейтинга по нему нет. Договор без срока — не «ноль дней».',
+                default => 'Число чеков за смену и фискальные документы в базе не заполнены: на такие вопросы отвечай по продажам. Кассы по названиям в данных нет.',
+            },
+            $sideNote,
+        ];
+
+        return new QueryPlan(
+            tool: 'run_pivot_query',
+            arguments: $arguments,
+            stage: 'Смотрю '.mb_strtolower($definition['label']),
+            rationale: 'вопрос из бухгалтерского учёта — таблица «'.$definition['label'].'»'
+                .($dimensions === [] ? '' : ', в разрезе '.implode(', ', $dimensions))
+                .($supplier === null ? '' : ", контрагент «{$supplier}»"),
             focus: implode(' ', array_filter($focus)),
             periodIsDeliberate: true,
         );
@@ -10343,6 +11494,13 @@ final class QueryPlanner
             ? 'date'
             : $this->dimension($q);
 
+        // «Рентабельность ниже 10 процентов» без разреза — это «у кого»: иначе отвечал общий процент по сети,
+        // а порог пропадал. Разрез по категориям, а названный в ответе разрез виден сразу.
+        if ($dimension === null && $conditions !== [] && $conditions[0]['kind'] === 'percent'
+            && $this->hasAny($q, ['рентабельн', 'маржинальн', 'наценк'])) {
+            $dimension = 'category';
+        }
+
         if (! in_array($dimension, ['warehouse', 'category', 'product_name', 'date', 'sku'], true)) {
             return null;
         }
@@ -10381,13 +11539,43 @@ final class QueryPlanner
 
         $below = $conditions !== [] && in_array($conditions[0]['op'], ['lt', 'lte'], true);
 
+        $measures = [$measure];
+        $materiality = [$threshold];
+
+        // «Маржинальность выше 40 процентов при выручке больше миллиона» — два порога на два разных показателя.
+        $bothKinds = $relative === null
+            && in_array('percent', array_column($conditions, 'kind'), true)
+            && in_array('money', array_column($conditions, 'kind'), true);
+
+        if ($bothKinds) {
+            $ratioMeasure = $this->hasAny($q, ['наценк']) ? 'markup_percent' : 'margin_percent';
+            $moneyMeasure = ! $this->hasAny($q, ['выручк', 'продаж', 'оборот']) && $this->hasAny($q, ['прибыл', 'маржи', 'марже', 'маржу']) ? 'margin' : 'revenue';
+            $measures = [$ratioMeasure, $moneyMeasure];
+            $materiality = [];
+
+            foreach (['percent' => $ratioMeasure, 'money' => $moneyMeasure] as $kind => $thresholdMeasure) {
+                $entry = ['measure' => $thresholdMeasure];
+
+                foreach ($conditions as $condition) {
+                    if ($condition['kind'] === $kind) {
+                        $entry[$this->thresholdKey($condition['op'])] = $condition['value'];
+                    }
+                }
+
+                $materiality[] = $entry;
+            }
+
+            $measure = $ratioMeasure;
+            $below = in_array($conditions[0]['op'], ['lt', 'lte'], true);
+        }
+
         $arguments = [
-            'measures' => [$measure],
+            'measures' => $measures,
             'dimensions' => [$dimension],
             'order_by' => $measure,
             'order_direction' => $below ? 'asc' : 'desc',
             'limit' => in_array($dimension, ['warehouse', 'category'], true) ? self::CLOSED_LIST_LIMIT : ($dimension === 'date' ? 100 : 30),
-            'materiality' => [$threshold],
+            'materiality' => $materiality,
             'period' => $this->period($q) ?? 'last_30_days',
         ];
 
@@ -10417,6 +11605,99 @@ final class QueryPlanner
                 ),
             ]))),
         );
+    }
+
+    /**
+     * «Сколько товаров принесли убыток», «сколько категорий с отрицательной маржой»: счёт строк с показателем ниже нуля.
+     *
+     * Без этого такой вопрос отвечался итогом маржи по сети: число строк под признаком не считалось вовсе. Признак накладывает запрос
+     * к витрине (показатель ниже нуля), а число подошедших позиций приходит готовым полем rows_matching_threshold.
+     */
+    private function planNegativeCount(string $q): ?QueryPlan
+    {
+        $lowered = mb_strtolower($q);
+
+        if (! $this->asksForNegative($lowered)
+            || preg_match('/(?<![\p{L}])сколько\s+(?:\p{L}+\s+){0,2}?(товар|позици|артикул|категори|магазин)\p{L}*/u', $lowered, $noun) !== 1) {
+            return null;
+        }
+
+        $dimension = match ($noun[1]) {
+            'категори' => 'category',
+            'магазин' => 'warehouse',
+            default => 'product_name',
+        };
+
+        $measure = $this->measure($lowered);
+        $measure = in_array($measure, ['margin', 'revenue'], true) ? $measure : 'margin';
+
+        $arguments = [
+            'measures' => [$measure],
+            // Товар — артикул вместе с названием: так же, как считает «сколько разных товаров» показатель «Артикулов».
+            'dimensions' => $dimension === 'product_name' ? ['sku', 'product_name'] : [$dimension],
+            'order_by' => $measure,
+            'order_direction' => 'asc',
+            'limit' => in_array($dimension, ['warehouse', 'category'], true) ? self::CLOSED_LIST_LIMIT : 20,
+            'period' => $this->period($lowered) ?? 'last_30_days',
+        ];
+
+        $this->applyMateriality($arguments, $measure, $lowered);
+
+        $blocked = false;
+        $subject = $this->applySubjectFilter($arguments, $lowered, ['убыт', 'принесл', 'принес', 'отрицательн', 'минус'], $blocked);
+
+        if ($blocked) {
+            return null;
+        }
+
+        $partialMonth = $this->applyNamedMonths($arguments, $lowered);
+
+        return new QueryPlan(
+            tool: 'run_pivot_query',
+            arguments: $arguments,
+            stage: 'Считаю позиции с убытком',
+            rationale: "счёт строк разреза {$dimension}, где показатель {$measure} ниже нуля",
+            focus: trim(implode(' ', array_filter([
+                $partialMonth,
+                $this->subjectFocus($subject),
+                'В результате только строки, где показатель ниже нуля (отбор сделал запрос по всей выборке). Число таких позиций — rows_matching_threshold: назови его как ответ на «сколько». '
+                    .'Показаны лишь первые строки (самые большие убытки): перечислять их как весь список нельзя. Если rows_matching_threshold равно нулю — убыточных позиций за период нет.',
+            ]))),
+        );
+    }
+
+    /**
+     * «Сколько разных товаров продавалось в ноябре и сколько из них принесли убыток»: общий счёт и счёт убыточных — два плана.
+     *
+     * @return list<QueryPlan>
+     */
+    private function planCountWithLosses(string $query): array
+    {
+        $lowered = str_replace('ё', 'е', mb_strtolower($query));
+
+        if (preg_match('/^(.*?(?<![\p{L}])сколько\s+(?:\p{L}+\s+){0,2}?(?:товар|позици|артикул|категори|магазин)\p{L}*.*?)[\s,]+и\s+сколько\s+из\s+них\s+(?:\p{L}+\s+){0,2}(?:принесл\p{L}*|принес\p{L}*|дал\p{L}*|работа\p{L}*|продава\p{L}*|с\s+убытк\p{L}*|убыточн\p{L}*|с\s+отрицательн\p{L}*)/u', $lowered, $parts) !== 1) {
+            return [];
+        }
+
+        $first = trim($parts[1]);
+
+        // «…и сколько из них дали выручку больше миллиона» — вторая часть с порогом, а не с убытком.
+        if (preg_match('/[\s,]+и\s+сколько\s+из\s+них\s+(.+)$/u', $lowered, $tail) === 1 && $this->thresholdsIn($tail[1]) !== []) {
+            $withThreshold = $this->planThreshold((string) preg_replace('/(?<![\p{L}])разных\s+/u', '', $first).' '.$tail[1]);
+            $counts = $this->planClause($first);
+
+            return $withThreshold === null || $counts === [] ? [] : [...array_slice($counts, 0, 1), $withThreshold];
+        }
+
+        $losses = $this->planNegativeCount((string) preg_replace('/(?<![\p{L}])разных\s+/u', '', $first).' с убытком');
+
+        if ($losses === null) {
+            return [];
+        }
+
+        $counts = $this->planClause($first);
+
+        return $counts === [] ? [] : [...array_slice($counts, 0, 1), $losses];
     }
 
     private function thresholdKey(string $op): string
@@ -10502,6 +11783,24 @@ final class QueryPlanner
     }
 
     /**
+     * «Назови товары с отрицательным остатком», «сколько товаров с минусовым остатком»: остаток артикула ниже нуля.
+     *
+     * Прежде такой вопрос шёл общим обзором остатков («отрицательных не указано») или читался убытком по марже.
+     */
+    private function planNegativeStock(string $q): ?QueryPlan
+    {
+        $t = mb_strtolower($q);
+
+        if (preg_match('/(?<![\p{L}])(?:отрицательн|минусов|меньше\s+нуля|ниже\s+нуля|в\s+минус)/u', $t) !== 1
+            || ! $this->hasAny($t, ['остат', 'на складе', 'на складах'])
+            || $this->hasAny($t, ['выручк', 'продаж', 'марж', 'убыт'])) {
+            return null;
+        }
+
+        return $this->planStockThreshold($t, [['op' => 'lt', 'value' => 0.0, 'kind' => 'units']], $this->hasAny($t, ['сколько', 'количество', 'число ']));
+    }
+
+    /**
      * Остатки: «сколько наименований с остатком меньше 10 единиц», «где остаток больше 1000».
      *
      * @param  list<array{op: string, value: float, kind: string}>  $conditions
@@ -10573,6 +11872,273 @@ final class QueryPlanner
     }
 
     /**
+     * «Напитки», «соки», «фрукты» — это набор категорий, а не слово в названии товара.
+     *
+     * Прежде на «напитки» отбиралась категория «Лёд для напитков», на «соки» — «Напитки, соки для здорового
+     * питания», на «фрукты» — товары со словом «фруктовый».
+     */
+    private function withProductGroup(QueryPlan $plan, string $query): QueryPlan
+    {
+        $arguments = $plan->arguments;
+        $fromAttributes = $plan->tool === 'analyze_product_attributes'
+            && array_diff((array) ($arguments['attributes'] ?? ['kind']), ['pack', 'volume']) === [];
+
+        // «Остатки напитков»: обзор остатков знает одну категорию и брал «Лёд для напитков».
+        $fromStockOverview = $plan->tool === 'inventory_analytics' && ($arguments['action'] ?? null) === 'overview' && ! empty($arguments['category']);
+
+        if (! $fromAttributes && ! $fromStockOverview && ! in_array($plan->tool, ['run_pivot_query', 'analyze_trend', 'explain_change'], true)) {
+            return $plan;
+        }
+
+        $table = (string) ($arguments['table'] ?? AnalyticsSchema::TABLE_SALES);
+
+        // Цена из справочника отбирается по названию товара, как и прежде.
+        if ($table === AnalyticsSchema::TABLE_NOMENCLATURE || ! $this->schema->hasColumn($table, 'category') || ! empty($arguments['absent_in'])) {
+            return $plan;
+        }
+
+        $q = $this->normalized($query);
+        $groups = ProductGroups::namedIn($q);
+
+        if ($groups === []) {
+            return $plan;
+        }
+
+        $filters = array_values((array) ($arguments['filters'] ?? []));
+        $mentions = static function (array $filter, array $stems): bool {
+            foreach ((array) ($filter['value'] ?? []) as $value) {
+                foreach ($stems as $stem) {
+                    if (is_string($value) && str_contains(mb_strtolower($value), $stem)) {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        };
+        $subjectFilter = static fn (array $filter): bool => in_array($filter['column'] ?? null, ['category', 'product_name'], true);
+        $group = $groups[0];
+
+        // У сравнения двух групп планов два: каждому достаётся та, по чьему слову он построен.
+        foreach ($groups as $candidate) {
+            if (array_filter($filters, static fn (array $filter): bool => $subjectFilter($filter) && $mentions($filter, $candidate['stems'])) !== []) {
+                $group = $candidate;
+
+                break;
+            }
+        }
+
+        $categories = array_values(array_intersect($this->subjects->categories(), $group['categories']));
+
+        if ($categories === []) {
+            return $plan;
+        }
+
+        if ($fromStockOverview) {
+            // Одна названная категория внутри группы («энергетики») обзору по силам.
+            if (in_array($arguments['category'], $categories, true) || $this->namesEveryWord($q, (string) $arguments['category'])) {
+                return $plan;
+            }
+
+            $arguments = ['table' => AnalyticsSchema::TABLE_STOCK, 'measures' => ['quantity', 'reserved', 'available'], 'dimensions' => ['category']];
+            $table = AnalyticsSchema::TABLE_STOCK;
+            $filters = [];
+        }
+
+        // Названная целиком категория («минеральная вода», «чайные напитки») точнее группы.
+        foreach ($filters as $filter) {
+            foreach (($filter['column'] ?? null) === 'category' ? (array) ($filter['value'] ?? []) : [] as $value) {
+                if ($this->namesEveryWord($q, (string) $value)) {
+                    return $plan;
+                }
+            }
+        }
+
+        $kept = array_values(array_filter($filters, static fn (array $filter): bool => ! $subjectFilter($filter)
+            || (! $mentions($filter, $group['stems']) && ! (($filter['column'] ?? null) === 'category' && array_diff((array) ($filter['value'] ?? []), $categories) === []))));
+
+        // Рядом осталась другая категория: вместе с набором отбор вышел бы пустым.
+        if (array_filter($kept, static fn (array $filter): bool => ($filter['column'] ?? null) === 'category') !== []) {
+            return $plan;
+        }
+
+        // Объём жидкости названа в вопросе («молока 1 литр»): отбор по концу наименования терял «1л» и «1 л п/б» и давал ноль,
+        // поэтому считается весь набор, а нужную фасовку называет разбор по объёмам (package_rows).
+        $namedSize = $group['kind'] === 'liquid' && $table === AnalyticsSchema::TABLE_SALES ? PackagingSize::fromQuestion($q) : null;
+
+        if ($namedSize !== null) {
+            $kept = array_values(array_filter($kept, static fn (array $filter): bool => ! (($filter['column'] ?? null) === 'product_name' && ($filter['operator'] ?? null) === 'ends_with')));
+        }
+
+        $packaging = $group['kind'] === 'liquid' && $table === AnalyticsSchema::TABLE_SALES ? ProductGroups::packagingNamedIn($q) : null;
+
+        if ($packaging !== null) {
+            $kept = array_values(array_filter($kept, static fn (array $filter): bool => ($filter['column'] ?? null) !== 'product_name'
+                || ! $mentions($filter, ['стекл', 'картон', 'асепт', 'пластик', 'банк', 'бутыл', 'упаков', 'тетра'])));
+            $kept[] = ['column' => 'packaging', 'operator' => 'eq', 'value' => $packaging];
+        }
+
+        $kept[] = count($categories) === 1
+            ? ['column' => 'category', 'operator' => 'eq', 'value' => $categories[0]]
+            : ['column' => 'category', 'operator' => 'in', 'value' => $categories];
+
+        // Проверка опечаток принимает «продали» за «продажи», поэтому такие слова перед ней убираются.
+        $typo = $this->measureDespiteATypo((string) preg_replace('/(?<![\p{L}])прода\p{L}*/u', ' ', $q));
+        // Показатели «количество и выручка» есть только у продаж: у остатков, закупок и списаний свои.
+        $asksAmount = $table === AnalyticsSchema::TABLE_SALES && preg_match('/(?<![\p{L}])(?:сколько(?!\s+стоит)|литр\p{L}*|килограм\p{L}*|кг|штук\p{L}*)/u', $q) === 1
+            // «Сколько чеков», «сколько прибыли принесли», «сколько раз покупали» спрашивают не количество товара.
+            && preg_match('/выручк|сумм|денег|деньг|сомон|марж|прибыл|доход|заработ|принес|принёс|чек|покуп|скидк|себестоим|наценк|рентабел|средн|возврат|списа|(?<![\p{L}])раз(?![\p{L}])/u', $q) !== 1
+            && in_array($typo, [null, 'quantity'], true);
+        $asksItems = preg_match('/(?<![\p{L}])(?:топ|какой|какая|какие|каких|самы\p{L}*|лучш\p{L}*|хуже|рейтинг|сорт\p{L}*|товар\p{L}*|позиц\p{L}*)/u', $q) === 1;
+
+        if ($fromAttributes) {
+            $period = array_intersect_key($arguments, ['period' => 0, 'period_start' => 0, 'period_end' => 0]);
+
+            foreach (['warehouse', 'warehouses'] as $key) {
+                if (! empty($arguments[$key])) {
+                    $kept[] = ['column' => 'warehouse', 'operator' => 'in', 'value' => array_values((array) $arguments[$key])];
+                }
+            }
+
+            $arguments = ['measures' => ['quantity', 'revenue'], 'dimensions' => $asksItems ? ['product_name'] : ['category']] + $period;
+        }
+
+        $arguments['filters'] = $kept;
+
+        if ($fromStockOverview) {
+            $arguments += ['order_by' => 'quantity', 'order_direction' => 'desc', 'limit' => 100];
+        } elseif ($plan->tool === 'run_pivot_query' || $fromAttributes) {
+            if ($asksAmount) {
+                $arguments['measures'] = ['quantity', 'revenue'];
+            }
+
+            $dimensions = array_values((array) ($arguments['dimensions'] ?? []));
+            $severalKinds = count($categories) > 1;
+
+            // «Какие овощи» спрашивает виды овощей, а не артикулы; «сколько напитков» — итог с разбивкой по видам.
+            if ($severalKinds && ($group['kind'] === 'produce'
+                ? in_array($dimensions, [[], ['product_name']], true) && preg_match('/сорт|товар|позиц|наименован/u', $q) !== 1
+                : ($dimensions === [] || ($dimensions === ['product_name'] && ! $asksItems))
+                    || (count($groups) > 1 && preg_match('/(?<![\p{L}])(?:или|сравни\p{L}*)(?![\p{L}])/u', $q) === 1))) {
+                $dimensions = ['category'];
+            }
+
+            // «Средняя цена молока в октябре и в ноябре» — цена группы по месяцам, а не ряд по каждому артикулу.
+            if ($severalKinds && in_array('product_name', $dimensions, true) && array_intersect($dimensions, ['day', 'week', 'month', 'quarter', 'year']) !== []
+                && preg_match('/по\s+(?:товар|позиц|артикул|сорт)|кажд\p{L}*\s+(?:товар|позиц|артикул|сорт)|(?<![\p{L}])топ|самы\p{L}*\s+(?:дорог|дешев)/u', $q) !== 1) {
+                $dimensions = array_values(array_diff($dimensions, ['product_name']));
+            }
+
+            $arguments['dimensions'] = $dimensions;
+
+            if ($dimensions !== [] && array_intersect($dimensions, ['date', 'day', 'week', 'month', 'quarter', 'year']) === []) {
+                $arguments['order_by'] = $asksAmount || $fromAttributes ? 'quantity' : ($arguments['order_by'] ?? $arguments['measures'][0] ?? 'revenue');
+                $arguments['order_direction'] ??= 'desc';
+                $arguments['limit'] ??= $dimensions === ['product_name'] ? 10 : 100;
+            }
+        } elseif ($asksAmount) {
+            $arguments['measure'] = 'quantity';
+        }
+
+        return new QueryPlan(
+            tool: $fromAttributes || $fromStockOverview ? 'run_pivot_query' : $plan->tool,
+            arguments: $arguments,
+            stage: 'Считаю по группе товаров',
+            rationale: $plan->rationale.', группа «'.$group['title'].'»',
+            focus: 'Спрошено о группе «'.$group['title'].'»: расчёт по категориям «'.implode('», «', $categories).'». '
+                .'Первой строкой назови группу и период, затем скажи, какие категории в неё вошли.'
+                .($packaging === null ? '' : ' Отбор по упаковке: '.$packaging.' — по пометке в названии товара.')
+                .($namedSize === null ? '' : ' Названа фасовка «'.$namedSize->spoken.'»: назови количество именно этой фасовки из package_rows, остальные объёмы упомяни одной фразой.')
+                .match ($group['kind']) {
+                    'liquid' => ' Это жидкие или молочные товары: у каждого названного товара говори его мл или литры и упаковку (package_summary, package_rows). Общий литраж называй, только если спрашивали литры. Чего в названии нет, не додумывай.',
+                    'produce' => ' Это весовые товары: количество называй в килограммах (weight_summary), штучные позиции — отдельно в штуках.',
+                    default => ' Количество и выручку называй по каждому виду (category_summary); единицы разных видов не складывай.',
+                },
+            periodIsDeliberate: $plan->periodIsDeliberate,
+        );
+    }
+
+    /**
+     * Названы ли в вопросе все слова названия категории, в любом падеже.
+     */
+    private function namesEveryWord(string $q, string $category): bool
+    {
+        $words = array_filter(
+            preg_split('/[^\p{L}]+/u', str_replace('ё', 'е', mb_strtolower($category))) ?: [],
+            static fn (string $word): bool => mb_strlen($word) >= 3,
+        );
+        $text = str_replace('ё', 'е', $q);
+
+        // Однословные названия («Банан», «картофель») набором не уточняются: набор из них же и состоит.
+        return count($words) > 1 && array_filter($words, static fn (string $word): bool => ! str_contains($text, mb_substr($word, 0, max(3, mb_strlen($word) - 2)))) === [];
+    }
+
+    /**
+     * Спрашивают долю выбранного в продажах каждого магазина: «яблоки в соотношении с товарооборотом»,
+     * «доля яблок в продажах этого же магазина».
+     */
+    private function asksShareWithinStore(string $q): bool
+    {
+        if (preg_match('/магазин|филиал|торгов\p{L}*\s+точ/u', $q) !== 1) {
+            return false;
+        }
+
+        return preg_match('/(?<![\p{L}])(?:соотношени\p{L}*|пропорци\p{L}*|относительно|по\s+отношению)\s+(?:\p{L}+\s+){0,3}?(?:товарооборот\p{L}*|оборот\p{L}*|общ\p{L}*\s+(?:продаж|выручк)\p{L}*|кажд\p{L}*\s+(?:\p{L}+\s+)?(?:магазин|филиал)\p{L}*)/u', $q) === 1
+            || preg_match('/(?<![\p{L}])дол[яюеи]\p{L}*.{0,80}?(?<![\p{L}])(?:кажд\p{L}*|своего|своих|этого\s+же|того\s+же)\s+(?:\p{L}+\s+)?(?:магазин|филиал)\p{L}*/u', $q) === 1;
+    }
+
+    /**
+     * Доля товара или категории в продажах каждого магазина: числитель и знаменатель считает инструмент.
+     *
+     * Прежде на «яблоки в соотношении с товарооборотом» приходила доля магазина в продажах яблок по сети, а на
+     * уточнение — «общих продаж магазинов нет», хотя это обычная сумма по магазину.
+     */
+    private function shareWithinStore(QueryPlan $plan, string $query): ?QueryPlan
+    {
+        $q = $this->normalized($query);
+
+        $filters = array_values((array) ($plan->arguments['filters'] ?? []));
+        $columns = array_column($filters, 'column');
+        // «Доля яблок в выручке амид 4»: доля внутри названного магазина, а не сто процентов отобранного по яблокам.
+        $namedStoreAndGoods = $this->asksShareOfWhole($q) && in_array('warehouse', $columns, true)
+            && array_intersect($columns, ['category', 'product_name', 'sku']) !== [];
+
+        if (! in_array($plan->tool, ['run_pivot_query', 'analyze_trend'], true)
+            || isset($plan->arguments['table']) || (! $this->asksShareWithinStore($q) && ! $namedStoreAndGoods)) {
+            return null;
+        }
+
+        // Без отбора по товару или категории делить нечего: доля всех продаж магазина в них самих — сто процентов.
+        if (array_filter($filters, static fn (array $filter): bool => ($filter['column'] ?? null) !== 'warehouse') === []) {
+            return null;
+        }
+
+        $measure = preg_match('/(?<![\p{L}])(?:количеств|штук|единиц|килограм)\p{L}*/u', $q) === 1 ? 'quantity' : 'revenue';
+        $lowestFirst = preg_match('/меньше\s+(?:всего|всех)|хуже\s+(?:всего|всех)|наименьш|самая\s+низк/u', $q) === 1;
+
+        return new QueryPlan(
+            tool: 'run_pivot_query',
+            arguments: [
+                'measures' => [$measure],
+                'dimensions' => ['warehouse'],
+                'filters' => $filters,
+                'share_of_whole' => true,
+                'order_by_share' => true,
+                'order_by' => $measure,
+                'order_direction' => $lowestFirst ? 'asc' : 'desc',
+                'limit' => 100,
+            ] + array_intersect_key($plan->arguments, ['period' => 0, 'period_start' => 0, 'period_end' => 0]),
+            stage: 'Считаю долю в продажах каждого магазина',
+            rationale: $plan->rationale.', доля в продажах каждого магазина',
+            focus: 'Спрошено, какую долю выбранное занимает в продажах КАЖДОГО магазина. share_of_whole_percent в строке — доля выбранного во всех '
+                .'продажах этого же магазина за период (числитель и знаменатель — в whole_by_row), строки уже отсортированы по этой доле. Назови период, '
+                .'магазины с самой высокой и самой низкой долей, долю по всей сети (network_share_percent) и сравни с ней остальные. '
+                .'Не пиши, что общих продаж магазинов нет: они в расчёте.',
+            periodIsDeliberate: $plan->periodIsDeliberate,
+        );
+    }
+
+    /**
      * Спрашивают долю выбранного в общем итоге: «какая доля выручки сети приходится на Москву», «как изменилась доля алкоголя».
      */
     private function asksShareOfWhole(string $q): bool
@@ -10592,6 +12158,12 @@ final class QueryPlanner
      */
     private function withShareOfWhole(QueryPlan $plan, string $query): QueryPlan
     {
+        $within = $this->shareWithinStore($plan, $query);
+
+        if ($within !== null) {
+            return $within;
+        }
+
         if (! $this->asksShareOfWhole($query) || empty($plan->arguments['filters'])) {
             return $plan;
         }
@@ -10612,6 +12184,11 @@ final class QueryPlanner
             ] + $period;
         } elseif ($plan->tool === 'run_pivot_query'
             && array_intersect($arguments['dimensions'] ?? [], ['category', 'warehouse', 'product_name', 'sku']) === []) {
+            $arguments['share_of_whole'] = true;
+        } elseif ($plan->tool === 'run_pivot_query' && ($arguments['dimensions'] ?? []) === ['warehouse']
+            && array_unique(array_column($arguments['filters'], 'column')) === ['warehouse']) {
+            // «Доля магазина амид 4 в выручке сети»: разрез по самому магазину убирается — он оставлял ответ без знаменателя.
+            unset($arguments['dimensions'], $arguments['limit'], $arguments['order_by'], $arguments['order_direction']);
             $arguments['share_of_whole'] = true;
         } else {
             return $plan;
@@ -10805,6 +12382,77 @@ final class QueryPlanner
     }
 
     /**
+     * «Мало продаётся», «плохо продаются», «слабо идут»: оценка продаж словами, а не названный показатель.
+     */
+    public static function asksWhatSellsLittle(string $q): bool
+    {
+        if (preg_match('/(?<![\p{L}])(?:почему|отчего|зачем|из-за\s+чего)(?![\p{L}])/u', $q) === 1) {
+            return false;
+        }
+
+        return preg_match('/(?<![\p{L}])(?:мало|плохо|слабо)\s+(?:продают\p{L}*|продаёт\p{L}*|продает\p{L}*|идут|идёт)|(?<![\p{L}])продают\p{L}*\s+(?:мало|плохо|слабо)/u', $q) === 1;
+    }
+
+    /**
+     * Товары с малыми продажами — двумя способами сразу, если вопрос не назвал показатель.
+     *
+     * «Мало» не определено: по штукам и по выручке это разные списки (дорогая позиция продаётся редко, но даёт деньги; дешёвая
+     * уходит десятками штук на копейки). Показатель не назван — считаются оба, и ответ обязан сказать, как понято «мало».
+     * Названа выручка, маржа или штуки — остаётся один список по названному.
+     *
+     * @return list<QueryPlan>
+     */
+    private function planWorstProductsBothWays(string $q): array
+    {
+        $units = $this->planWorstProducts($q);
+
+        if ($units === null) {
+            return [];
+        }
+
+        $named = $this->hasAny($q, ['выручк', 'оборот', 'марж', 'прибыл', 'штук', 'единиц', 'количеств']);
+
+        if ($named || ! self::asksWhatSellsLittle($q)) {
+            return [$units];
+        }
+
+        $revenue = $this->planWorstProducts($q, 'revenue');
+
+        if ($revenue === null) {
+            return [$units];
+        }
+
+        $disclosure = 'Слово «мало» вопрос не определил, поэтому посчитано двумя способами, и в ответе это нужно сказать прямо в начале: '
+            .'«мало продаётся» понято (1) как наименьшее число проданных штук и (2) как наименьшая выручка. Это два разных списка, '
+            .'не склеивай их и не выдавай один за другой: товар может продаваться редко и давать заметную выручку (дорогой) '
+            .'или уходить штуками на копейки. В оба списка входят только товары, у которых в периоде были продажи; период назови. '
+            .'Предложи уточнить, какой из двух способов нужен, или задать порог. ';
+
+        return [
+            new QueryPlan(
+                tool: $units->tool,
+                arguments: $units->arguments,
+                stage: $units->stage,
+                rationale: $units->rationale,
+                focus: $disclosure.'Первый список — по штукам. '.$units->focus,
+                focusRow: $units->focusRow,
+                focusRows: $units->focusRows,
+                periodIsDeliberate: $units->periodIsDeliberate,
+            ),
+            new QueryPlan(
+                tool: $revenue->tool,
+                arguments: $revenue->arguments,
+                stage: 'Ищу товары с наименьшей выручкой',
+                rationale: $revenue->rationale,
+                focus: 'Второй список — по выручке: '.$revenue->focus,
+                focusRow: $revenue->focusRow,
+                focusRows: $revenue->focusRows,
+                periodIsDeliberate: $revenue->periodIsDeliberate,
+            ),
+        ];
+    }
+
+    /**
      * «Каких товаров меньше всего продаётся», «какие товары хуже всего продаются в магазине», «самые непопулярные».
      *
      * Прогон 120 вопросов: «каких товаров в Гипермаркет Мытищи Северный меньше всего» отвечался итогом выручки магазина
@@ -10815,18 +12463,18 @@ final class QueryPlanner
      * В списке только товары, у которых в периоде были продажи: строки без продаж в таблице продаж не существует,
      * и приложение говорит об этом прямо, а не называет такие товары «наименее продаваемыми».
      */
-    private function planWorstProducts(string $q): ?QueryPlan
+    private function planWorstProducts(string $q, ?string $forcedOrderBy = null): ?QueryPlan
     {
         $asksBottom = $this->hasAny($q, [
             'меньше всего', 'хуже всего', 'хуже всех', 'меньше всех', 'реже всего', 'наименее', 'самые слабые',
             'самые непопулярные', 'самый непопулярный', 'непопулярн', 'худшие товар', 'аутсайдер',
-        ]);
+        ]) || self::asksWhatSellsLittle($q);
 
         if (! $asksBottom) {
             return null;
         }
 
-        $aboutProducts = preg_match('/(?<![\p{L}])(?:товар|позици|артикул|наименован)\p{L}*/u', $q) === 1
+        $aboutProducts = preg_match('/(?<![\p{L}])(?:товар|позици|артикул|наименован|продукт)\p{L}*/u', $q) === 1
             || $this->hasAny($q, ['продаётся', 'продаются', 'продается', 'продаваем', 'непопулярн']);
 
         // Остаток, цена и запас — другие вопросы с другими ветками; категории, магазины и склады — другой разрез.
@@ -10836,7 +12484,7 @@ final class QueryPlanner
             return null;
         }
 
-        $orderBy = match (true) {
+        $orderBy = $forcedOrderBy ?? match (true) {
             $this->hasAny($q, ['выручк', 'оборот']) => 'revenue',
             $this->hasAny($q, ['марж', 'прибыл']) => 'margin',
             default => 'quantity',
@@ -11117,7 +12765,11 @@ final class QueryPlanner
     {
         $q = $this->normalized($query);
 
-        if (! $this->hasAny($q, ['сравни', 'сопостав', 'что лучше', 'какой лучше', 'что больше', 'что продаётся', 'что продается', 'чем отличается', 'разница между', ' против ', ' vs '])) {
+        // «Выручка по молоку и хлебу» — два товара и без слова «сравни»: прежде считался только один из них. Только когда
+        // показатель стоит прямо перед парой: «чипсы сметана и лук» — это один товар.
+        $pair = preg_match('/(?<![\p{L}])(?:продажи|продаж|выручка|выручку|маржа|маржу|остатки|остаток|продали|прибыль)\s+(?:по\s+)?\p{L}{3,}\s+и\s+(?:по\s+)?\p{L}{3,}(?=\s+(?:за|в|во)\s|[\s?.!]*$)/u', $q) === 1;
+
+        if (! $pair && ! $this->hasAny($q, ['сравни', 'сопостав', 'что лучше', 'какой лучше', 'что больше', 'что продаётся', 'что продается', 'чем отличается', 'разница между', ' против ', ' vs '])) {
             return [];
         }
 
@@ -11359,6 +13011,12 @@ final class QueryPlanner
         // противоречил самому себе.
         if (preg_match('/(?:по|в|на)\s+количеств|количеств[а-я]*\s+(?:продаж|проданн)|по\s+числу\s+проданн|штук[а-я]*\s+продан/u', $q) === 1) {
             return 'quantity';
+        }
+
+        // «Топ 10 категорий по марже и их рентабельность»: порядок задаёт показатель после «по», а не тот, что
+        // стоит раньше в словаре. Иначе десять первых шли по рентабельности и это был другой список.
+        if (preg_match('/(?<![\p{L}])по\s+(?:(?:сумме|размеру|величине)\s+)?(марж|прибыл|выручк|оборот|рентабельн)\p{L}*/u', $q, $ranked) === 1) {
+            return ['марж' => 'margin', 'прибыл' => 'margin', 'выручк' => 'revenue', 'оборот' => 'revenue', 'рентабельн' => 'margin_percent'][$ranked[1]];
         }
 
         foreach (self::MEASURES as $word => $measure) {
@@ -11873,6 +13531,20 @@ final class QueryPlanner
         $names = $this->warehouses->namedIn($query);
         $place = null;
 
+        // В главной книге, оплатах и договорах магазина как колонки нет: отбор по нему сломал бы запрос, а молчание выдало бы итог по всем за итог магазина.
+        if (in_array($plan->arguments['table'] ?? null, [AnalyticsSchema::TABLE_LEDGER, AnalyticsSchema::TABLE_SUPPLIER_PAYMENTS, AnalyticsSchema::TABLE_CONTRACTS], true)) {
+            return $names === [] ? $plan : new QueryPlan(
+                tool: $plan->tool,
+                arguments: $plan->arguments,
+                stage: $plan->stage,
+                rationale: $plan->rationale,
+                focus: trim(($plan->focus ?? '').' В вопросе назван магазин, но в этих данных магазина нет: итог относится ко всей компании. Скажи об этом прямо и не выдавай его за итог магазина.'),
+                focusRow: $plan->focusRow,
+                focusRows: $plan->focusRows,
+                periodIsDeliberate: $plan->periodIsDeliberate,
+            );
+        }
+
         if ($names === []) {
             // Город или формат вместо названия магазина: «выручка в Москве».
             // Справочник магазинов даёт перечень складов этого города; отбор по
@@ -12385,13 +14057,24 @@ final class QueryPlanner
             return max(1, min((int) $m[1], 50));
         }
 
+        // «Покажи пятёрку лучших», «десятка худших»: число названо существительным.
+        if (preg_match('/(?<![\p{L}])(пят[её]рк|десятк|тройк)\p{L}*\s+(?:самых\s+)?(?:лучших|худших|слабых|лидеров|аутсайдеров|магазинов|товаров|категорий)/u', $q, $noun) === 1) {
+            return match ($noun[1]) {
+                'десятк' => 10,
+                'тройк' => 3,
+                default => 5,
+            };
+        }
+
         // «Назови пять магазинов с наибольшей выручкой», «покажи 3 категории с наибольшей маржой»:
         // число названо словом или цифрой перед предметом рейтинга. Без него отдавался перечень всех
         // магазинов, а в ответе из него оставались три.
         $words = ['два' => 2, 'две' => 2, 'три' => 3, 'четыре' => 4, 'пять' => 5, 'шесть' => 6, 'семь' => 7, 'восемь' => 8, 'девять' => 9, 'десять' => 10, 'пятнадцать' => 15, 'двадцать' => 20];
-        $ranks = $this->hasAny($q, ['назови', 'перечисли', 'покажи', 'выведи', 'наибольш', 'наименьш', 'больше всего', 'меньше всего', 'самых', 'лучших', 'худших', 'хуже всего', 'хуже всех', 'слабых', 'непопулярн']);
+        $ranks = $this->hasAny($q, ['назови', 'перечисли', 'покажи', 'выведи', 'наибольш', 'наименьш', 'больше всего', 'меньше всего', 'самых', 'лучших', 'худших', 'хуже всего', 'хуже всех', 'слабых', 'непопулярн'])
+            // «Какие 5 поставщиков чаще всего…» — число после «какие» тоже длина рейтинга.
+            || preg_match('/(?<![\p{L}])(?:какие|каких)\s+(?:\d{1,2}|'.implode('|', array_keys($words)).')\s/u', $q) === 1;
 
-        if ($ranks && preg_match('/(?<![\p{L}\d])(\d{1,2}|'.implode('|', array_keys($words)).')\s+(?:\p{L}+\s+){0,2}(?:магазин|товар|категор|позиц|склад|клиент|бренд|марк|отдел)\p{L}*/u', $q, $m) === 1) {
+        if ($ranks && preg_match('/(?<![\p{L}\d])(\d{1,2}|'.implode('|', array_keys($words)).')\s+(?:\p{L}+\s+){0,2}(?:магазин|товар|категор|позиц|склад|клиент|бренд|марк|отдел|поставщик)\p{L}*/u', $q, $m) === 1) {
             $n = $words[$m[1]] ?? (int) $m[1];
 
             if ($n >= 2) {

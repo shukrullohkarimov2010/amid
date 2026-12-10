@@ -46,6 +46,9 @@ return [
      */
     'product_phrase_audit' => (bool) env('AGENT_PRODUCT_PHRASE_AUDIT', true),
 
+    // «Такого товара нет», когда слово вопроса есть только в названиях других товаров («зарядник для айфона»).
+    'absent_product_check' => (bool) env('AGENT_ABSENT_PRODUCT_CHECK', true),
+
     /*
     |--------------------------------------------------------------------------
     | Повтор формулировки ответа

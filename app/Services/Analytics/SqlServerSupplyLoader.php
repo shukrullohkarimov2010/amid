@@ -44,6 +44,26 @@ final class SqlServerSupplyLoader
         'discount_card_sales',
         'card_payments',
         'pending_surplus_shortage',
+        'cash_shifts',
+        'cash_movements',
+        'cash_register_money',
+        'bonus_points',
+        'assortment',
+        'assortment_quotas',
+        'product_segments',
+        'current_prices',
+        'barcodes',
+        'packaging',
+        'assembly',
+        'transfer_orders',
+        'warehouse_orders',
+        'store_schedules',
+        'supplier_payments',
+        'contracts',
+        'accounting_writeoffs',
+        'vat_sales_book',
+        'accounting_returns',
+        'ledger',
     ];
 
     /** Допуск сверки сумм: ошибка округления при сложении дробных чисел. */
@@ -71,6 +91,8 @@ final class SqlServerSupplyLoader
         'xsrc_suppliers' => ['ref', 'code', 'name', 'is_group', 'is_deleted'],
         'xsrc_acc_warehouses' => ['ref', 'name'],
         'xsrc_warehouses' => ['ref', 'name', 'store_ref'],
+        'xsrc_names' => ['ref', 'name'],
+        'xsrc_accounts' => ['ref', 'code', 'name'],
     ];
 
     /** @var callable(string): void */
@@ -209,6 +231,10 @@ final class SqlServerSupplyLoader
         $a = $this->accounting();
         $day = static fn (string $column): string => "CONVERT(varchar(10), DATEADD(year, -2000, {$column}), 23)";
         $ref = static fn (string $column): string => "CONVERT(varchar(36), CONVERT(uniqueidentifier, {$column}))";
+        // Пустая дата 1С — 01.01.0001, то есть 01.01.2001 после сдвига; такие значения отдаются пустой строкой.
+        $stamp = static fn (string $column): string => "CASE WHEN {$column} >= '2001-01-02' THEN CONVERT(varchar(19), DATEADD(year, -2000, {$column}), 120) ELSE '' END";
+        $dateOrEmpty = static fn (string $column): string => "CASE WHEN {$column} >= '2001-01-02' THEN CONVERT(varchar(10), DATEADD(year, -2000, {$column}), 23) ELSE '' END";
+        $nameJoin = static fn (string $alias, string $column): string => "LEFT JOIN {$db}.xsrc_names AS {$alias} ON {$alias}.ref = x.{$column}";
 
         $store = "coalesce(nullIf(st.name, ''), '')";
         $storeJoin = "LEFT JOIN {$this->storeNames()} AS st ON st.ref_key = x.store_ref";
@@ -528,6 +554,366 @@ final class SqlServerSupplyLoader
                 'keys' => ['sku', 'warehouse'],
                 'virtual' => ['to_acts', 'to_orders'],
             ],
+
+            // ---- Остальные данные розничной и бухгалтерской баз 1С. Только чтение; окно — как у остальных наборов. ----
+
+            // Кассовые смены: сколько чеков и фискальных документов прошло за смену, не осталось ли непереданных в ОФД.
+            'cash_shifts' => [
+                'columns' => 'date Date, warehouse String, cash_register String, shift_number Float64, opened_at Nullable(DateTime), closed_at Nullable(DateTime), receipts Float64, fiscal_documents Float64, unsent_documents Float64',
+                'storage' => $byMonth,
+                'stage' => 'd Date, store_ref String, desk_ref String, shift_no Float64, opened String, closed String, receipts Float64, fiscal_docs Float64, unsent_docs Float64',
+                'stage_columns' => ['d', 'store_ref', 'desk_ref', 'shift_no', 'opened', 'closed', 'receipts', 'fiscal_docs', 'unsent_docs'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('d._Date_Time')} AS d, {$ref('d._Fld7028RRef')} AS store_ref, {$ref('d._Fld7011RRef')} AS desk_ref, "
+                    ."d._Fld7018 AS shift_no, {$stamp('d._Fld7016')} AS opened, {$stamp('d._Fld7019')} AS closed, d._Fld7014 AS receipts, "
+                    ."d._Fld7013 AS fiscal_docs, d._Fld7012 AS unsent_docs FROM {$r}_Document353 AS d "
+                    .'WHERE d._Marked = 0x00 AND '.$period('d._Date_Time', $from, $to),
+                'build' => "INSERT INTO {$db}.cash_shifts_new (date, warehouse, cash_register, shift_number, opened_at, closed_at, receipts, fiscal_documents, unsent_documents) "
+                    ."SELECT x.d, {$store}, ifNull(k.name, ''), x.shift_no, toDateTimeOrNull(x.opened), toDateTimeOrNull(x.closed), x.receipts, x.fiscal_docs, x.unsent_docs "
+                    ."FROM {$db}.xsrc_cash_shifts AS x {$storeJoin} {$nameJoin('k', 'desk_ref')}",
+                'checks' => [['строки', 'count()', 'count()'], ['чеки', 'sum(receipts)', 'sum(receipts)'], ['фискальные документы', 'sum(fiscal_docs)', 'sum(fiscal_documents)'], ['непереданные', 'sum(unsent_docs)', 'sum(unsent_documents)']],
+                'keys' => ['warehouse'],
+            ],
+
+            // Наличные по кассам магазинов: приход и расход с названием статьи движения денег.
+            'cash_movements' => [
+                'columns' => 'date Date, warehouse String, cash_desk String, movement String, cash_flow_item String, amount Float64',
+                'storage' => $byMonth,
+                'stage' => 'd Date, store_ref String, desk_ref String, kind UInt8, item_ref String, amount Float64',
+                'stage_columns' => ['d', 'store_ref', 'desk_ref', 'kind', 'item_ref', 'amount'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('_Period')} AS d, {$ref('_Fld17862RRef')} AS store_ref, {$ref('_Fld17863RRef')} AS desk_ref, "
+                    ."_RecordKind AS kind, {$ref('_Fld17866RRef')} AS item_ref, _Fld17865 AS amount FROM {$r}_AccumRg17860 WHERE _Active = 0x01 AND ".$period('_Period', $from, $to),
+                'build' => "INSERT INTO {$db}.cash_movements_new (date, warehouse, cash_desk, movement, cash_flow_item, amount) "
+                    ."SELECT x.d, {$store}, ifNull(k.name, ''), if(x.kind = 0, 'Приход', 'Расход'), ifNull(i.name, ''), x.amount "
+                    ."FROM {$db}.xsrc_cash_movements AS x {$storeJoin} {$nameJoin('k', 'desk_ref')} {$nameJoin('i', 'item_ref')}",
+                'checks' => [['строки', 'count()', 'count()'], ['сумма', 'sum(amount)', 'sum(amount)']],
+                'keys' => ['warehouse'],
+            ],
+
+            // Деньги в кассах ККМ (фискальных регистраторах): приход и расход по кассам.
+            'cash_register_money' => [
+                'columns' => 'date Date, cash_register String, movement String, amount Float64',
+                'storage' => 'ENGINE = MergeTree PARTITION BY toYYYYMM(date) ORDER BY (date, cash_register)',
+                'stage' => 'd Date, desk_ref String, kind UInt8, amount Float64',
+                'stage_columns' => ['d', 'desk_ref', 'kind', 'amount'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('_Period')} AS d, {$ref('_Fld17847RRef')} AS desk_ref, _RecordKind AS kind, _Fld17849 AS amount "
+                    ."FROM {$r}_AccumRg17846 WHERE _Active = 0x01 AND ".$period('_Period', $from, $to),
+                'build' => "INSERT INTO {$db}.cash_register_money_new (date, cash_register, movement, amount) "
+                    ."SELECT x.d, ifNull(k.name, ''), if(x.kind = 0, 'Приход', 'Расход'), x.amount FROM {$db}.xsrc_cash_register_money AS x {$nameJoin('k', 'desk_ref')}",
+                'checks' => [['строки', 'count()', 'count()'], ['сумма', 'sum(amount)', 'sum(amount)']],
+                'keys' => [],
+            ],
+
+            // Бонусные баллы по дням: сколько начислено и к списанию; номера карт не выгружаются, только их число.
+            'bonus_points' => [
+                'columns' => 'date Date, movement String, accrued Float64, to_deduct Float64, cards UInt32, records UInt32',
+                'storage' => 'ENGINE = MergeTree PARTITION BY toYYYYMM(date) ORDER BY date',
+                'stage' => 'd Date, kind UInt8, accrued Float64, to_deduct Float64, cards UInt32, records UInt32',
+                'stage_columns' => ['d', 'kind', 'accrued', 'to_deduct', 'cards', 'records'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('_Period')} AS d, _RecordKind AS kind, SUM(_Fld17801) AS accrued, SUM(_Fld17802) AS to_deduct, "
+                    ."COUNT(DISTINCT _Fld17799RRef) AS cards, COUNT(*) AS records FROM {$r}_AccumRg17798 WHERE _Active = 0x01 AND ".$period('_Period', $from, $to)
+                    ." GROUP BY {$day('_Period')}, _RecordKind",
+                'build' => "INSERT INTO {$db}.bonus_points_new (date, movement, accrued, to_deduct, cards, records) "
+                    ."SELECT x.d, if(x.kind = 0, 'Приход', 'Расход'), x.accrued, x.to_deduct, x.cards, x.records FROM {$db}.xsrc_bonus_points AS x",
+                'checks' => [['строки', 'count()', 'count()'], ['начислено', 'sum(accrued)', 'sum(accrued)'], ['к списанию', 'sum(to_deduct)', 'sum(to_deduct)'], ['записей регистра', 'sum(records)', 'sum(records)']],
+                'keys' => [],
+            ],
+
+            // Ассортимент: какой товар разрешён к закупке и продаже в каком магазине. Регистр периодический — в нём вся история решений;
+            // в витрину попадает последнее решение по каждой паре «объект — товар» с датой его начала.
+            'assortment' => [
+                'columns' => "date Date, warehouse String, {$goodsMart}, purchases_allowed UInt8, sales_allowed UInt8, price_type String",
+                'storage' => 'ENGINE = MergeTree PARTITION BY toYYYYMM(date) ORDER BY (warehouse, sku, date)',
+                'stage' => 'd Date, object_ref String, nom_ref String, buy UInt8, sell UInt8, price_type_ref String',
+                'stage_columns' => ['d', 'object_ref', 'nom_ref', 'buy', 'sell', 'price_type_ref'],
+                'chunk' => 'once',
+                'windowed' => false,
+                'date_column' => null,
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('_Period')} AS d, {$ref('_Fld12516RRef')} AS object_ref, {$ref('_Fld12515RRef')} AS nom_ref, "
+                    ."CASE WHEN _Fld12518 = 0x01 THEN 1 ELSE 0 END AS buy, CASE WHEN _Fld12519 = 0x01 THEN 1 ELSE 0 END AS sell, {$ref('_Fld12520RRef')} AS price_type_ref "
+                    ."FROM {$r}_InfoRg12514 WHERE _Active = 0x01",
+                'build' => "INSERT INTO {$db}.assortment_new (date, warehouse, sku, product_name, category, purchases_allowed, sales_allowed, price_type) "
+                    ."SELECT max(x.d), coalesce(nullIf(any(st.name), ''), nullIf(any(o.name), ''), ''), ifNull(any(n.sku), ''), ifNull(any(n.name), ''), ifNull(any(n.category), ''), "
+                    ."argMax(x.buy, x.d), argMax(x.sell, x.d), ifNull(argMax(p.name, x.d), '') FROM {$db}.xsrc_assortment AS x "
+                    ."LEFT JOIN {$this->storeNames()} AS st ON st.ref_key = x.object_ref {$nameJoin('o', 'object_ref')} {$nameJoin('p', 'price_type_ref')} {$goodsJoin} "
+                    .'GROUP BY x.object_ref, x.nom_ref',
+                'checks' => [['пары объект — товар', 'uniqExact(object_ref, nom_ref)', 'count()']],
+                'keys' => ['sku', 'warehouse'],
+            ],
+
+            // Квоты ассортимента: сколько позиций категории (и марки) положено магазину.
+            'assortment_quotas' => [
+                'columns' => 'date Date, warehouse String, category String, brand String, quota Float64, deviation_percent Float64',
+                'storage' => 'ENGINE = MergeTree ORDER BY (warehouse, category, date)',
+                'stage' => 'd Date, object_ref String, category_ref String, brand_ref String, quota Float64, deviation Float64',
+                'stage_columns' => ['d', 'object_ref', 'category_ref', 'brand_ref', 'quota', 'deviation'],
+                'chunk' => 'once',
+                'windowed' => false,
+                'date_column' => null,
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('_Period')} AS d, {$ref('_Fld13642RRef')} AS object_ref, {$ref('_Fld13641RRef')} AS category_ref, "
+                    ."{$ref('_Fld13643RRef')} AS brand_ref, _Fld13644 AS quota, _Fld13645 AS deviation FROM {$r}_InfoRg13640 WHERE _Active = 0x01",
+                'build' => "INSERT INTO {$db}.assortment_quotas_new (date, warehouse, category, brand, quota, deviation_percent) "
+                    ."SELECT x.d, coalesce(nullIf(st.name, ''), nullIf(o.name, ''), ''), ifNull(c.name, ''), ifNull(b.name, ''), x.quota, x.deviation FROM {$db}.xsrc_assortment_quotas AS x "
+                    ."LEFT JOIN {$this->storeNames()} AS st ON st.ref_key = x.object_ref {$nameJoin('o', 'object_ref')} {$nameJoin('c', 'category_ref')} {$nameJoin('b', 'brand_ref')}",
+                'checks' => [['строки', 'count()', 'count()'], ['квота', 'sum(quota)', 'sum(quota)']],
+                'keys' => ['warehouse'],
+            ],
+
+            // Сегменты номенклатуры: какой товар в какой подборке.
+            'product_segments' => [
+                'columns' => "segment String, {$goodsMart}",
+                'storage' => 'ENGINE = MergeTree ORDER BY (segment, sku)',
+                'stage' => 'seg_ref String, nom_ref String',
+                'stage_columns' => ['seg_ref', 'nom_ref'],
+                'chunk' => 'once',
+                'windowed' => false,
+                'date_column' => null,
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$ref('_Fld14653RRef')} AS seg_ref, {$ref('_Fld14654RRef')} AS nom_ref FROM {$r}_InfoRg14652",
+                'build' => "INSERT INTO {$db}.product_segments_new (segment, sku, product_name, category) "
+                    ."SELECT ifNull(sg.name, ''), {$goods} FROM {$db}.xsrc_product_segments AS x {$nameJoin('sg', 'seg_ref')} {$goodsJoin}",
+                'checks' => [['строки', 'count()', 'count()']],
+                'keys' => ['sku'],
+            ],
+
+            // Действующие цены номенклатуры: цена, дата начала действия и объект ценообразования (магазин или вид цены).
+            'current_prices' => [
+                'columns' => "date Date, pricing_object String, {$goodsMart}, price Float64",
+                'storage' => 'ENGINE = MergeTree ORDER BY (sku, pricing_object, date)',
+                'stage' => 'd Date, object_ref String, nom_ref String, price Float64',
+                'stage_columns' => ['d', 'object_ref', 'nom_ref', 'price'],
+                'chunk' => 'once',
+                'windowed' => false,
+                'date_column' => null,
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('_Period')} AS d, {$ref('_Fld12908RRef')} AS object_ref, {$ref('_Fld12909RRef')} AS nom_ref, _Fld12911 AS price "
+                    ."FROM {$r}_InfoRg12907 WHERE _Active = 0x01",
+                'build' => "INSERT INTO {$db}.current_prices_new (date, pricing_object, sku, product_name, category, price) "
+                    ."SELECT x.d, coalesce(nullIf(st.name, ''), nullIf(o.name, ''), ''), {$goods}, x.price FROM {$db}.xsrc_current_prices AS x "
+                    ."LEFT JOIN {$this->storeNames()} AS st ON st.ref_key = x.object_ref {$nameJoin('o', 'object_ref')} {$goodsJoin}",
+                'checks' => [['строки', 'count()', 'count()'], ['цена', 'sum(price)', 'sum(price)']],
+                'keys' => ['sku'],
+            ],
+
+            // Штрихкоды товаров.
+            'barcodes' => [
+                'columns' => "barcode String, {$goodsMart}",
+                'storage' => 'ENGINE = MergeTree ORDER BY (barcode, sku)',
+                'stage' => 'barcode String, nom_ref String',
+                'stage_columns' => ['barcode', 'nom_ref'],
+                'chunk' => 'once',
+                'windowed' => false,
+                'date_column' => null,
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT _Fld17734 AS barcode, {$ref('_Fld17735_RRRef')} AS nom_ref FROM {$r}_InfoRg17733",
+                'build' => "INSERT INTO {$db}.barcodes_new (barcode, sku, product_name, category) SELECT x.barcode, {$goods} FROM {$db}.xsrc_barcodes AS x {$goodsJoin}",
+                'checks' => [['строки', 'count()', 'count()']],
+                'keys' => ['sku'],
+            ],
+
+            // Упаковки номенклатуры: вес, объём и сколько единиц в упаковке.
+            'packaging' => [
+                'columns' => "package String, {$goodsMart}, weight Float64, coefficient Float64, volume Float64",
+                'storage' => 'ENGINE = MergeTree ORDER BY (sku, package)',
+                'stage' => 'name String, nom_ref String, weight Float64, coefficient Float64, volume Float64',
+                'stage_columns' => ['name', 'nom_ref', 'weight', 'coefficient', 'volume'],
+                'chunk' => 'once',
+                'windowed' => false,
+                'date_column' => null,
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT _Description AS name, {$ref('_OwnerID_RRRef')} AS nom_ref, _Fld5126 AS weight, _Fld5128 AS coefficient, _Fld5129 AS volume "
+                    ."FROM {$r}_Reference284 WHERE _Marked = 0x00",
+                'build' => "INSERT INTO {$db}.packaging_new (package, sku, product_name, category, weight, coefficient, volume) "
+                    ."SELECT x.name, {$goods}, x.weight, x.coefficient, x.volume FROM {$db}.xsrc_packaging AS x {$goodsJoin}",
+                'checks' => [['строки', 'count()', 'count()'], ['вес', 'sum(weight)', 'sum(weight)']],
+                'keys' => ['sku'],
+            ],
+
+            // Сборка товаров: что и в каком количестве собрано и из каких составляющих.
+            'assembly' => [
+                'columns' => 'date Date, document_id String, warehouse String, sku String, product_name String, produced_quantity Float64, component_sku String, component_name String, component_quantity Float64',
+                'storage' => $byMonth,
+                'stage' => 'd Date, doc String, store_ref String, nom_ref String, produced Float64, comp_ref String, comp_quantity Float64',
+                'stage_columns' => ['d', 'doc', 'store_ref', 'nom_ref', 'produced', 'comp_ref', 'comp_quantity'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('d._Date_Time')} AS d, d._Number AS doc, {$ref('d._Fld9145RRef')} AS store_ref, {$ref('d._Fld9147RRef')} AS nom_ref, "
+                    ."d._Fld9149 AS produced, {$ref('t._Fld9158RRef')} AS comp_ref, t._Fld9160 AS comp_quantity FROM "
+                    .$documentTable($r, 'Document407', 'Document407_VT9156')
+                    .' WHERE d._Posted = 0x01 AND d._Marked = 0x00 AND '.$period('d._Date_Time', $from, $to),
+                'build' => "INSERT INTO {$db}.assembly_new (date, document_id, warehouse, sku, product_name, produced_quantity, component_sku, component_name, component_quantity) "
+                    ."SELECT x.d, x.doc, {$store}, ifNull(n.sku, ''), ifNull(n.name, ''), x.produced, ifNull(c.sku, ''), ifNull(c.name, ''), x.comp_quantity FROM {$db}.xsrc_assembly AS x "
+                    ."{$storeJoin} {$goodsJoin} LEFT JOIN {$this->goods()} AS c ON c.ref_key = x.comp_ref",
+                'checks' => [['строки', 'count()', 'count()'], ['документы', 'uniqExact(doc)', 'uniqExact(document_id)'], ['количество составляющих', 'sum(comp_quantity)', 'sum(component_quantity)']],
+                'keys' => ['sku', 'warehouse'],
+            ],
+
+            // Заказы на перемещение между магазинами: что и сколько заказано.
+            'transfer_orders' => [
+                'columns' => "date Date, document_id String, from_warehouse String, to_warehouse String, {$goodsMart}, quantity Float64",
+                'storage' => 'ENGINE = MergeTree PARTITION BY toYYYYMM(date) ORDER BY (date, from_warehouse, to_warehouse)',
+                'stage' => 'd Date, doc String, from_store String, to_store String, nom_ref String, quantity Float64',
+                'stage_columns' => ['d', 'doc', 'from_store', 'to_store', 'nom_ref', 'quantity'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('d._Date_Time')} AS d, d._Number AS doc, {$ref('d._Fld6328RRef')} AS from_store, {$ref('d._Fld6325RRef')} AS to_store, "
+                    ."{$ref('t._Fld6334RRef')} AS nom_ref, t._Fld6336 AS quantity FROM "
+                    .$documentTable($r, 'Document334', 'Document334_VT6332')
+                    .' WHERE d._Posted = 0x01 AND d._Marked = 0x00 AND '.$period('d._Date_Time', $from, $to),
+                'build' => "INSERT INTO {$db}.transfer_orders_new (date, document_id, from_warehouse, to_warehouse, sku, product_name, category, quantity) "
+                    ."SELECT x.d, x.doc, ifNull(fs.name, ''), ifNull(ts.name, ''), {$goods}, x.quantity FROM {$db}.xsrc_transfer_orders AS x "
+                    ."LEFT JOIN {$this->storeNames()} AS fs ON fs.ref_key = x.from_store LEFT JOIN {$this->storeNames()} AS ts ON ts.ref_key = x.to_store {$goodsJoin}",
+                'checks' => [['строки', 'count()', 'count()'], ['документы', 'uniqExact(doc)', 'uniqExact(document_id)'], ['количество', 'sum(quantity)', 'sum(quantity)']],
+                'keys' => ['sku'],
+            ],
+
+            // Ордера на перемещение товаров: по складам-отправителям и получателям, с ценой и суммой.
+            'warehouse_orders' => [
+                'columns' => "date Date, document_id String, warehouse String, from_warehouse String, to_warehouse String, {$goodsMart}, quantity Float64, price Float64, amount Float64",
+                'storage' => 'ENGINE = MergeTree PARTITION BY toYYYYMM(date) ORDER BY (date, warehouse)',
+                'stage' => 'd Date, doc String, store_ref String, from_wh String, to_wh String, nom_ref String, quantity Float64, price Float64, amount Float64',
+                'stage_columns' => ['d', 'doc', 'store_ref', 'from_wh', 'to_wh', 'nom_ref', 'quantity', 'price', 'amount'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('d._Date_Time')} AS d, d._Number AS doc, {$ref('d._Fld7497RRef')} AS store_ref, {$ref('d._Fld7500RRef')} AS from_wh, "
+                    ."{$ref('d._Fld7501RRef')} AS to_wh, {$ref('t._Fld7511RRef')} AS nom_ref, t._Fld7509 AS quantity, t._Fld7516 AS price, t._Fld7517 AS amount FROM "
+                    .$documentTable($r, 'Document367', 'Document367_VT7507')
+                    .' WHERE d._Posted = 0x01 AND d._Marked = 0x00 AND '.$period('d._Date_Time', $from, $to),
+                'build' => "INSERT INTO {$db}.warehouse_orders_new (date, document_id, warehouse, from_warehouse, to_warehouse, sku, product_name, category, quantity, price, amount) "
+                    ."SELECT x.d, x.doc, {$store}, ifNull(fw.name, ''), ifNull(tw.name, ''), {$goods}, x.quantity, x.price, x.amount FROM {$db}.xsrc_warehouse_orders AS x "
+                    ."{$storeJoin} LEFT JOIN {$db}.xsrc_warehouses AS fw ON fw.ref = x.from_wh LEFT JOIN {$db}.xsrc_warehouses AS tw ON tw.ref = x.to_wh {$goodsJoin}",
+                'checks' => [['строки', 'count()', 'count()'], ['документы', 'uniqExact(doc)', 'uniqExact(document_id)'], ['количество', 'sum(quantity)', 'sum(quantity)'], ['сумма', 'sum(amount)', 'sum(amount)']],
+                'keys' => ['sku', 'warehouse'],
+            ],
+
+            // Графики работы магазинов: рабочий ли день у магазина.
+            'store_schedules' => [
+                'columns' => 'date Date, warehouse String, working_day UInt8',
+                'storage' => $byMonth,
+                'stage' => 'd Date, store_ref String, working Float64',
+                'stage_columns' => ['d', 'store_ref', 'working'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('_Fld12717')} AS d, {$ref('_Fld12715RRef')} AS store_ref, _Fld12722 AS working FROM {$r}_InfoRg12714 WHERE ".$period('_Fld12717', $from, $to),
+                'build' => "INSERT INTO {$db}.store_schedules_new (date, warehouse, working_day) SELECT x.d, {$store}, if(x.working > 0, 1, 0) FROM {$db}.xsrc_store_schedules AS x {$storeJoin}",
+                'checks' => [['строки', 'count()', 'count()'], ['рабочие дни', 'sum(working > 0)', 'sum(working_day)']],
+                'keys' => ['warehouse'],
+            ],
+
+            // Оплаты контрагентам с расчётного счёта (бухгалтерская база): платёжные документы со строками по договорам.
+            'supplier_payments' => [
+                'columns' => 'date Date, document_id String, supplier String, contract String, payment_amount Float64, settlement_amount Float64, vat Float64, purpose String',
+                'storage' => 'ENGINE = MergeTree PARTITION BY toYYYYMM(date) ORDER BY (date, supplier)',
+                'stage' => 'd Date, doc String, sup_ref String, contract_ref String, payment Float64, settlement Float64, vat Float64, purpose String',
+                'stage_columns' => ['d', 'doc', 'sup_ref', 'contract_ref', 'payment', 'settlement', 'vat', 'purpose'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('d._Date_Time')} AS d, d._Number AS doc, {$ref('d._Fld32442_RRRef')} AS sup_ref, {$ref('t._Fld32487RRef')} AS contract_ref, "
+                    .'t._Fld32490 AS payment, t._Fld32492 AS settlement, t._Fld32494 AS vat, d._Fld32452 AS purpose FROM '
+                    .$documentTable($a, 'Document1046', 'Document1046_VT32485')
+                    .' WHERE d._Posted = 0x01 AND d._Marked = 0x00 AND '.$period('d._Date_Time', $from, $to),
+                'build' => "INSERT INTO {$db}.supplier_payments_new (date, document_id, supplier, contract, payment_amount, settlement_amount, vat, purpose) "
+                    ."SELECT x.d, x.doc, ifNull(sp.name, ''), ifNull(k.name, ''), x.payment, x.settlement, x.vat, x.purpose FROM {$db}.xsrc_supplier_payments AS x "
+                    ."{$supplierJoin} {$nameJoin('k', 'contract_ref')}",
+                'checks' => [['строки', 'count()', 'count()'], ['документы', 'uniqExact(doc)', 'uniqExact(document_id)'], ['сумма платежей', 'sum(payment)', 'sum(payment_amount)'], ['сумма взаиморасчётов', 'sum(settlement)', 'sum(settlement_amount)'], ['НДС', 'sum(vat)', 'sum(vat)']],
+                'keys' => ['supplier'],
+            ],
+
+            // Договоры с контрагентами: срок оплаты, срок действия, сумма, закрыт ли.
+            'contracts' => [
+                'columns' => 'ref_key String, supplier String, name String, number String, contract_date Nullable(Date), valid_until Nullable(Date), payment_term_set UInt8, payment_term_days Float64, closed UInt8, amount Float64',
+                'storage' => 'ENGINE = MergeTree ORDER BY (supplier, ref_key)',
+                'stage' => 'ref String, sup_ref String, name String, number String, contract_date String, valid_until String, term_set UInt8, term_days Float64, closed UInt8, amount Float64',
+                'stage_columns' => ['ref', 'sup_ref', 'name', 'number', 'contract_date', 'valid_until', 'term_set', 'term_days', 'closed', 'amount'],
+                'chunk' => 'once',
+                'windowed' => false,
+                'date_column' => null,
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$ref('_IDRRef')} AS ref, {$ref('_OwnerIDRRef')} AS sup_ref, _Description AS name, _Fld4336 AS number, "
+                    ."{$dateOrEmpty('_Fld4335')} AS contract_date, {$dateOrEmpty('_Fld4337')} AS valid_until, CASE WHEN _Fld4338 = 0x01 THEN 1 ELSE 0 END AS term_set, "
+                    ."_Fld4339 AS term_days, CASE WHEN _Fld4383 = 0x01 THEN 1 ELSE 0 END AS closed, _Fld4379 AS amount FROM {$a}_Reference159 WHERE _Marked = 0x00",
+                'build' => "INSERT INTO {$db}.contracts_new (ref_key, supplier, name, number, contract_date, valid_until, payment_term_set, payment_term_days, closed, amount) "
+                    ."SELECT x.ref, ifNull(sp.name, ''), x.name, x.number, toDateOrNull(x.contract_date), toDateOrNull(x.valid_until), x.term_set, x.term_days, x.closed, x.amount "
+                    ."FROM {$db}.xsrc_contracts AS x {$supplierJoin}",
+                'checks' => [['строки', 'count()', 'count()'], ['срок оплаты', 'sum(term_days)', 'sum(payment_term_days)'], ['сумма', 'sum(amount)', 'sum(amount)']],
+                'keys' => ['supplier'],
+            ],
+
+            // Списания товаров по бухгалтерской базе: документ, склад, товар, количество и сумма.
+            'accounting_writeoffs' => [
+                'columns' => "date Date, document_id String, warehouse String, reason String, {$goodsMart}, quantity Float64, price Float64, amount Float64, cost Float64",
+                'storage' => $byMonth,
+                'stage' => 'd Date, doc String, wh_ref String, reason String, nom_ref String, quantity Float64, price Float64, amount Float64, cost Float64',
+                'stage_columns' => ['d', 'doc', 'wh_ref', 'reason', 'nom_ref', 'quantity', 'price', 'amount', 'cost'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('d._Date_Time')} AS d, d._Number AS doc, {$ref('d._Fld32549RRef')} AS wh_ref, d._Fld32552 AS reason, "
+                    ."{$ref('t._Fld32565RRef')} AS nom_ref, t._Fld32569 AS quantity, t._Fld32570 AS price, t._Fld32571 AS amount, t._Fld32578 AS cost "
+                    ."FROM {$a}_Document1047_VT32563X1 AS t JOIN {$a}_Document1047X1 AS d ON d._IDRRef = t._Document1047_IDRRef "
+                    .'WHERE d._Posted = 0x01 AND d._Marked = 0x00 AND '.$period('d._Date_Time', $from, $to),
+                'build' => "INSERT INTO {$db}.accounting_writeoffs_new (date, document_id, warehouse, reason, sku, product_name, category, quantity, price, amount, cost) "
+                    ."SELECT x.d, x.doc, ifNull(aw.name, ''), x.reason, {$goods}, x.quantity, x.price, x.amount, x.cost FROM {$db}.xsrc_accounting_writeoffs AS x "
+                    ."{$accWhJoin} {$goodsJoin}",
+                'checks' => [['строки', 'count()', 'count()'], ['документы', 'uniqExact(doc)', 'uniqExact(document_id)'], ['количество', 'sum(quantity)', 'sum(quantity)'], ['сумма', 'sum(amount)', 'sum(amount)'], ['себестоимость', 'sum(cost)', 'sum(cost)']],
+                'keys' => ['sku', 'warehouse'],
+                'virtual' => ['quantity', 'amount'],
+            ],
+
+            // Книга продаж НДС: покупатель, вид операции, сумма без НДС и налог.
+            'vat_sales_book' => [
+                'columns' => 'date Date, buyer String, operation_code String, amount_without_vat Float64, vat Float64',
+                'storage' => 'ENGINE = MergeTree PARTITION BY toYYYYMM(date) ORDER BY (date, buyer)',
+                'stage' => 'd Date, buyer_ref String, op_code String, amount Float64, vat Float64',
+                'stage_columns' => ['d', 'buyer_ref', 'op_code', 'amount', 'vat'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('_Period')} AS d, {$ref('_Fld54775RRef')} AS buyer_ref, _Fld54792 AS op_code, _Fld54788 AS amount, _Fld54789 AS vat "
+                    ."FROM {$a}_AccumRg54773 WHERE ".$period('_Period', $from, $to),
+                'build' => "INSERT INTO {$db}.vat_sales_book_new (date, buyer, operation_code, amount_without_vat, vat) "
+                    ."SELECT x.d, ifNull(b.name, ''), x.op_code, x.amount, x.vat FROM {$db}.xsrc_vat_sales_book AS x LEFT JOIN {$db}.xsrc_suppliers AS b ON b.ref = x.buyer_ref",
+                'checks' => [['строки', 'count()', 'count()'], ['сумма без НДС', 'sum(amount)', 'sum(amount_without_vat)'], ['НДС', 'sum(vat)', 'sum(vat)']],
+                'keys' => [],
+            ],
+
+            // Возвраты товаров по бухгалтерскому регистру: товар и количество по датам.
+            'accounting_returns' => [
+                'columns' => "date Date, movement String, {$goodsMart}, quantity Float64",
+                'storage' => $byMonth,
+                'stage' => 'd Date, kind UInt8, nom_ref String, quantity Float64',
+                'stage_columns' => ['d', 'kind', 'nom_ref', 'quantity'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('_Period')} AS d, _RecordKind AS kind, {$ref('_Fld53966RRef')} AS nom_ref, _Fld53970 AS quantity "
+                    ."FROM {$a}_AccumRg53964 WHERE ".$period('_Period', $from, $to),
+                'build' => "INSERT INTO {$db}.accounting_returns_new (date, movement, sku, product_name, category, quantity) "
+                    ."SELECT x.d, if(x.kind = 0, 'Приход', 'Расход'), {$goods}, x.quantity FROM {$db}.xsrc_accounting_returns AS x {$goodsJoin}",
+                'checks' => [['строки', 'count()', 'count()'], ['количество', 'sum(quantity)', 'sum(quantity)']],
+                'keys' => ['sku'],
+            ],
+
+            // Главная книга (хозрасчётный регистр бухгалтерской базы, физическая таблица _AccRg38156X1): обороты по парам счетов
+            // за день, по организациям и подразделениям — сумма и число проводок. Строк в регистре за месяц около восьми миллионов,
+            // поэтому суммируется на стороне 1С. Содержание проводок и субконто не выгружаются: в них встречаются имена людей и номера документов.
+            'ledger' => [
+                'columns' => 'date Date, debit_account String, debit_account_name String, credit_account String, credit_account_name String, organization String, department String, amount Float64, quantity_debit Float64, quantity_credit Float64, entries UInt32',
+                'storage' => 'ENGINE = MergeTree PARTITION BY toYYYYMM(date) ORDER BY (date, debit_account, credit_account)',
+                'stage' => 'd Date, dt_ref String, ct_ref String, org_ref String, dept_ref String, amount Float64, qty_dt Float64, qty_ct Float64, entries UInt32',
+                'stage_columns' => ['d', 'dt_ref', 'ct_ref', 'org_ref', 'dept_ref', 'amount', 'qty_dt', 'qty_ct', 'entries'],
+                'chunk' => 'month',
+                'date_column' => 'd',
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('_Period')} AS d, {$ref('_AccountDtRRef')} AS dt_ref, {$ref('_AccountCtRRef')} AS ct_ref, {$ref('_Fld38157RRef')} AS org_ref, "
+                    ."{$ref('_Fld38159DtRRef')} AS dept_ref, SUM(_Fld38160) AS amount, SUM(_Fld38162Dt) AS qty_dt, SUM(_Fld38162Ct) AS qty_ct, COUNT(*) AS entries "
+                    ."FROM {$a}_AccRg38156X1 WHERE _Active = 0x01 AND ".$period('_Period', $from, $to)
+                    ." GROUP BY {$day('_Period')}, _AccountDtRRef, _AccountCtRRef, _Fld38157RRef, _Fld38159DtRRef",
+                'build' => "INSERT INTO {$db}.ledger_new (date, debit_account, debit_account_name, credit_account, credit_account_name, organization, department, amount, quantity_debit, quantity_credit, entries) "
+                    ."SELECT x.d, ifNull(da.code, ''), trim(concat(ifNull(da.code, ''), ' ', ifNull(da.name, ''))), ifNull(ca.code, ''), trim(concat(ifNull(ca.code, ''), ' ', ifNull(ca.name, ''))), ifNull(o.name, ''), ifNull(dp.name, ''), x.amount, x.qty_dt, x.qty_ct, x.entries "
+                    ."FROM {$db}.xsrc_ledger AS x LEFT JOIN {$db}.xsrc_accounts AS da ON da.ref = x.dt_ref LEFT JOIN {$db}.xsrc_accounts AS ca ON ca.ref = x.ct_ref "
+                    ."{$nameJoin('o', 'org_ref')} {$nameJoin('dp', 'dept_ref')}",
+                'checks' => [['строки', 'count()', 'count()'], ['проводок', 'sum(entries)', 'sum(entries)'], ['сумма', 'sum(amount)', 'sum(amount)'], ['количество по дебету', 'sum(qty_dt)', 'sum(quantity_debit)'], ['количество по кредиту', 'sum(qty_ct)', 'sum(quantity_credit)']],
+                'keys' => [],
+            ],
         ];
     }
 
@@ -595,8 +981,28 @@ final class SqlServerSupplyLoader
                 'SELECT CONVERT(varchar(36), Ссылка) AS ref, Наименование AS name, CONVERT(varchar(36), Магазин_Ссылка) AS store_ref FROM %s.Справочник_Склады',
                 $this->schema(),
             ),
+            // Названия из справочников обеих баз одним списком: ссылки уникальны между справочниками.
+            'xsrc_names' => $this->namesQuery(),
+            'xsrc_accounts' => 'SELECT CONVERT(varchar(36), Ссылка) AS ref, Код AS code, Наименование AS name FROM raw_buh.ПланСчетов_Хозрасчетный',
             default => throw new InvalidArgumentException("Нет справочника «{$table}»."),
         };
+    }
+
+    /**
+     * Названия кассовых столов, статей движения денег, сегментов, видов цен, категорий, марок, организаций и договоров.
+     */
+    private function namesQuery(): string
+    {
+        $ref = static fn (string $column): string => "CONVERT(varchar(36), CONVERT(uniqueidentifier, {$column}))";
+        $parts = [];
+
+        foreach ([[$this->retail(), [124, 259, 242, 88, 268, 267, 151, 302, 294]], [$this->accounting(), [378, 462, 159]]] as [$prefix, $tables]) {
+            foreach ($tables as $number) {
+                $parts[] = "SELECT {$ref('_IDRRef')} AS ref, _Description AS name FROM {$prefix}_Reference{$number}";
+            }
+        }
+
+        return implode(' UNION ALL ', $parts);
     }
 
     /**
@@ -814,6 +1220,8 @@ final class SqlServerSupplyLoader
         $this->clickHouse->command("CREATE TABLE {$db}.xsrc_suppliers (ref String, code String, name String, is_group UInt8, is_deleted UInt8) ENGINE = MergeTree ORDER BY ref");
         $this->clickHouse->command("CREATE TABLE {$db}.xsrc_acc_warehouses (ref String, name String) ENGINE = MergeTree ORDER BY ref");
         $this->clickHouse->command("CREATE TABLE {$db}.xsrc_warehouses (ref String, name String, store_ref String) ENGINE = MergeTree ORDER BY ref");
+        $this->clickHouse->command("CREATE TABLE {$db}.xsrc_names (ref String, name String) ENGINE = MergeTree ORDER BY ref");
+        $this->clickHouse->command("CREATE TABLE {$db}.xsrc_accounts (ref String, code String, name String) ENGINE = MergeTree ORDER BY ref");
     }
 
     private function createEntityStage(string $entity, string $columns): void

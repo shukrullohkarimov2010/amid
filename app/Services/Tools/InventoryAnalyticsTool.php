@@ -89,6 +89,16 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
                             .'когда спрашивают, ГДЕ запас лежит хуже: иначе ответ раздувается сравнением '
                             .'одиннадцати площадок там, где спросили одну цифру.',
                     ],
+                    'zero_stock_with_sales' => [
+                        'type' => 'boolean',
+                        'description' => 'Посчитать артикулы, которые продавались за период, а доступного остатка у них нет: «сколько товаров с нулевым остатком, '
+                            .'но с продажами в ноябре». Возвращает только этот счёт, без обзора запаса.',
+                    ],
+                    'include_categories' => [
+                        'type' => 'boolean',
+                        'description' => 'Разложить стоимость запаса по категориям (action overview): «стоимость остатков по категориям», '
+                            .'«топ категорий по стоимости остатков». Условный остаток 1С в категориях отделён от настоящего.',
+                    ],
                     'limit' => [
                         'type' => 'integer',
                         'description' => 'Сколько позиций вернуть (по умолчанию 25, максимум '.self::MAX_ITEMS.').',
@@ -167,6 +177,12 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
                 ['category' => 'category', 'warehouse' => 'warehouse', 'warehouses' => 'warehouse'],
                 fn (): array => ['action' => $action, 'items' => []] + $this->sourceMeta($period),
             );
+
+            // «Сколько товаров с нулевым остатком, но с продажами»: счёт артикулов, а не обзор запаса. Обзор смешивал пары «товар — магазин»
+            // с позициями и дописывал к ответу стоимость запаса, о которой не спрашивали.
+            if (($arguments['zero_stock_with_sales'] ?? false) === true) {
+                return $this->success($this->zeroStockWithSales($arguments, $period) + $this->sourceMeta($period), 'Артикулы без остатка, но с продажами посчитаны');
+            }
 
             $items = $this->collect($arguments, $period, $action);
 
@@ -250,12 +266,79 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
                 $presented['conclusion'] .= $this->virtualStock()->sentence($virtualExcluded);
             }
 
+            $byCategory = ($arguments['include_categories'] ?? false) === true;
+
+            if ($action === 'overview' && ((float) ($totals['stock_virtual_value'] ?? 0) > 0 || $byCategory)) {
+                $presented['answer_appendix'] = $this->stockValueBreakdown($arguments, $acrossStores && ! $byCategory, $byCategory, $limit);
+                $presented['appendix_title'] = 'Стоимость запаса';
+                $presented['answer_guidance'] = trim(((string) ($presented['answer_guidance'] ?? '')).' '.$this->stockValueGuidance($totals, $byCategory));
+            }
+
             if ($this->scopeIsNarrowed($arguments)) {
                 $presented['conclusion'] = $this->scopeNote($arguments).$presented['conclusion'];
             }
 
             return $this->success($presented + $this->sourceMeta($period), 'Аналитика запасов рассчитана');
         });
+    }
+
+    /**
+     * Артикулы, которые продавались за период, а доступного остатка у них нет.
+     *
+     * Остаток — снимок на момент выгрузки, продажи — за период: артикул считается без остатка, если по всем складам отбора доступное
+     * количество (остаток минус резерв) не больше нуля или записи об остатке нет вовсе. Эти две группы названы порознь.
+     *
+     * @param  array<string, mixed>  $arguments
+     * @param  array{start: string, end: string, days: int}  $period
+     * @return array<string, mixed>
+     */
+    private function zeroStockWithSales(array $arguments, array $period): array
+    {
+        $category = $this->stringOrNull($arguments['category'] ?? null);
+        $query = $this->stringOrNull($arguments['query'] ?? null);
+
+        $stockWhere = $this->scopeConditions($this->warehouseScope($arguments), $category, [], $query);
+        $salesWhere = $this->scopeConditions($this->warehouseScope($arguments), $category, [
+            "date >= '".SqlEscaper::date($period['start'])."'",
+            "date <= '".SqlEscaper::date($period['end'])."'",
+        ], $query);
+
+        $stock = $this->schema->qualifiedName(AnalyticsSchema::TABLE_STOCK);
+        $row = $this->fetch(sprintf(
+            'SELECT count() AS sold, '
+                .'countIf(sku IN (SELECT sku FROM %1$s WHERE %2$s GROUP BY sku HAVING sum(quantity) - sum(reserved) <= 0)) AS with_zero_record, '
+                .'countIf(sku NOT IN (SELECT sku FROM %1$s WHERE %2$s)) AS without_record '
+                .'FROM (SELECT sku FROM %3$s WHERE %4$s GROUP BY sku HAVING sum(quantity) > 0)',
+            $stock,
+            $stockWhere,
+            $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES),
+            $salesWhere,
+        ))[0] ?? [];
+
+        $sold = (int) $this->floatOrZero($row['sold'] ?? null);
+        $withRecord = (int) $this->floatOrZero($row['with_zero_record'] ?? null);
+        $withoutRecord = (int) $this->floatOrZero($row['without_record'] ?? null);
+
+        return [
+            'action' => 'zero_stock_with_sales',
+            'totals' => [
+                'sold_articles' => $sold,
+                'zero_stock_sold_articles' => $withRecord + $withoutRecord,
+                'zero_stock_with_record' => $withRecord,
+                'zero_stock_without_record' => $withoutRecord,
+            ],
+            'conclusion' => $this->scopeNote($arguments).sprintf(
+                'Продавалось за период %s — %s артикулов: %d. Доступного остатка сейчас нет у %d из них: %d числятся в остатках с нулём или минусом, '
+                    .'ещё %d в остатках не значатся вовсе. Остаток — на момент последней выгрузки, а не на конец периода. '
+                    .'Это счёт артикулов, а не пар «товар — магазин»; стоимость запаса здесь не нужна, о ней не пиши.',
+                $period['start'],
+                $period['end'],
+                $sold,
+                $withRecord + $withoutRecord,
+                $withRecord,
+                $withoutRecord,
+            ),
+        ];
     }
 
     private function virtualStock(): VirtualStockRule
@@ -1150,6 +1233,7 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
                 .'sum(st.stock_available) AS stock_available, '
                 .'sum(st.stock_value) AS stock_value, '
                 .'sum(st.stock_real_value) AS stock_real_cost, '
+                .'sum(st.stock_virtual_value) AS stock_virtual_value, '
                 // Залежавшееся считается по настоящему остатку: условный слой 1С из него вычтен (VirtualStockRule).
                 .'countIf(st.stock_real_available > 0 AND ifNull(sl.sold_quantity, 0) = 0) AS dead_positions, '
                 .'sumIf(st.stock_real_value, st.stock_real_available > 0 AND ifNull(sl.sold_quantity, 0) = 0) AS dead_value, '
@@ -1161,7 +1245,8 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
                 .'sum(quantity) - sum(reserved) AS stock_available, '
                 .'sum(quantity * price) AS stock_value, '
                 .'sumIf(quantity - reserved, %7$s) AS stock_real_available, '
-                .'sumIf(quantity * unit_cost, %7$s) AS stock_real_value '
+                .'sumIf(quantity * unit_cost, %7$s) AS stock_real_value, '
+                .'sumIf(quantity * price, %8$s) AS stock_virtual_value '
                 .'FROM %1$s WHERE %2$s GROUP BY sku) AS st '
                 .'LEFT JOIN (SELECT sku, sum(quantity) AS sold_quantity, sum(revenue) AS sold_revenue '
                 .'FROM %3$s WHERE %4$s GROUP BY sku) AS sl USING (sku)',
@@ -1172,6 +1257,7 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
             $days,
             SqlEscaper::number(self::STOCKOUT_DAYS_THRESHOLD),
             $this->realRowCondition(),
+            $this->virtualRowCondition(),
         );
 
         $row = $this->fetch($sql)[0] ?? [];
@@ -1212,6 +1298,9 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
             'stock_quantity' => Metrics::round($this->floatOrZero($row['stock_quantity'] ?? null), 2),
             'stock_available' => Metrics::round($this->floatOrZero($row['stock_available'] ?? null), 2),
             'stock_value' => Metrics::round($stockValue, 2),
+            // Часть стоимости, приходящаяся на условный остаток 1С, и остаток без неё по себестоимости.
+            'stock_virtual_value' => Metrics::round($this->floatOrZero($row['stock_virtual_value'] ?? null), 2),
+            'stock_real_cost' => Metrics::round($this->floatOrZero($row['stock_real_cost'] ?? null), 2),
             'dead_stock_positions' => $deadPositions,
             'dead_stock_quantity' => Metrics::round($this->floatOrZero($row['dead_quantity'] ?? null), 2),
             'dead_stock_value' => Metrics::round($deadValue, 2),
@@ -1227,6 +1316,90 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
             'sold_out_pairs' => $soldOutPairs,
             'stock_split' => $this->stockSplit($stockWhere, $salesWhere, $days),
         ];
+    }
+
+    /**
+     * Как модели называть стоимость запаса: без этого первая фраза повторяла сумму вместе с условным остатком как стоимость товара.
+     *
+     * @param  array<string, mixed>  $totals
+     */
+    private function stockValueGuidance(array $totals, bool $byCategory = false): string
+    {
+        $money = static fn (float $value): string => number_format($value, 2, ',', ' ');
+
+        return sprintf(
+            'Если спросили о стоимости запаса, первым предложением скажи: без условного остатка 1С запас стоит %s по цене продажи (%s по себестоимости); '
+                .'вместе с условным — %s, из них условных %s. Суммы по %s из других полей содержат условный остаток — не приводи их: '
+                .'разбивку по %s приложение допишет само.',
+            $money((float) $totals['stock_value'] - (float) $totals['stock_virtual_value']),
+            $money((float) ($totals['stock_real_cost'] ?? 0)),
+            $money((float) $totals['stock_value']),
+            $money((float) $totals['stock_virtual_value']),
+            $byCategory ? 'категориям' : 'магазинам',
+            $byCategory ? 'категориям' : 'магазинам',
+        );
+    }
+
+    /**
+     * Стоимость запаса рядом с условным остатком 1С и без него — по складам, если спрошено по магазинам.
+     *
+     * Живой случай: «стоимость остатков по магазинам» — 126,9 млн по одному магазину, из них 118,1 млн условный остаток
+     * под собственное производство. Цифра совпадала с витриной и всё равно не была стоимостью товара.
+     *
+     * @param  array<string, mixed>  $arguments
+     */
+    private function stockValueBreakdown(array $arguments, bool $byStore, bool $byCategory = false, int $limit = 10): string
+    {
+        $virtual = $this->virtualRowCondition();
+
+        $rows = $this->fetch(sprintf(
+            'SELECT %1$s AS place, sum(quantity * price) AS shown, sumIf(quantity * price, %2$s) AS conditional, '
+                .'sumIf(quantity * unit_cost, NOT %2$s) AS at_cost FROM %3$s WHERE %4$s GROUP BY place ORDER BY shown - conditional DESC, place',
+            $byStore ? 'warehouse' : ($byCategory ? 'category' : "''"),
+            $virtual,
+            $this->schema->qualifiedName(AnalyticsSchema::TABLE_STOCK),
+            $this->scopeConditions($this->warehouseScope($arguments), $this->stringOrNull($arguments['category'] ?? null), []),
+        ));
+
+        $money = static fn (float $value): string => number_format($value, 2, ',', ' ');
+        // Строки не округляются до копеек перед сложением: тысяча категорий с ошибкой в полкопейки давала итог на двадцать копеек мимо.
+        $exact = static fn (mixed $value): float => is_numeric($value) ? (float) $value : 0.0;
+        $shown = $conditional = $atCost = 0.0;
+        $lines = [];
+
+        foreach ($rows as $row) {
+            $rowShown = $exact($row['shown'] ?? null);
+            $rowConditional = $exact($row['conditional'] ?? null);
+            $rowCost = $exact($row['at_cost'] ?? null);
+            $shown += $rowShown;
+            $conditional += $rowConditional;
+            $atCost += $rowCost;
+
+            if ($byStore || ($byCategory && count($lines) < $limit)) {
+                $lines[] = sprintf(
+                    '• %s — %s по цене продажи, %s по себестоимости%s',
+                    (string) ($row['place'] ?? '') === '' ? ($byCategory ? 'Категория не указана' : 'Склад не указан') : (string) $row['place'],
+                    $money($rowShown - $rowConditional),
+                    $money($rowCost),
+                    $rowConditional > 0 ? sprintf(' (ещё %s условного остатка)', $money($rowConditional)) : '',
+                );
+            }
+        }
+
+        if ($byCategory) {
+            $lines[] = sprintf('Показаны %d категорий из %d по стоимости без условного остатка.', count($lines), count($rows));
+        }
+
+        $summary = sprintf(
+            '*Стоимость запаса без условного остатка 1С:* %s по цене последней продажи, %s по себестоимости. '
+                .'С условным остатком — %s, из них условных %s: это не товар на полке, а учётный слой под собственное производство.',
+            $money($shown - $conditional),
+            $money($atCost),
+            $money($shown),
+            $money($conditional),
+        );
+
+        return $byStore || $byCategory ? $summary."\n".implode("\n", $lines) : $summary;
     }
 
     /**
@@ -1343,6 +1516,17 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
             number_format((float) $totals['stock_value'], 2, ',', ' '),
             number_format((float) ($totals['sold_revenue'] ?? 0), 2, ',', ' '),
         )];
+
+        if ((float) ($totals['stock_virtual_value'] ?? 0) > 0) {
+            $parts[] = sprintf(
+                'ВАЖНО: стоимость запаса посчитана по цене последней продажи, и %s ₽ из неё — условный остаток 1С по собственному '
+                    .'производству, а не товар на полке. Без него запас стоит %s ₽ по цене продажи и %s ₽ по себестоимости. '
+                    .'Называя стоимость запаса, скажи это в ответе.',
+                number_format((float) $totals['stock_virtual_value'], 2, ',', ' '),
+                number_format((float) $totals['stock_value'] - (float) $totals['stock_virtual_value'], 2, ',', ' '),
+                number_format((float) ($totals['stock_real_cost'] ?? 0), 2, ',', ' '),
+            );
+        }
 
         $split = $totals['stock_split'] ?? null;
 
@@ -1499,6 +1683,14 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
 
         return 'SELECT DISTINCT warehouse FROM '.$this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES)
             .($scope === '' ? '' : ' WHERE '.$scope);
+    }
+
+    /**
+     * Условие «строка остатка условная» (VirtualStockRule) с ограничением по категориям — парное к realRowCondition().
+     */
+    private function virtualRowCondition(): string
+    {
+        return $this->withScopedSalesSubselect($this->virtualStock()->virtualRowCondition());
     }
 
     /**

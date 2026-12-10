@@ -100,7 +100,7 @@ final class SubjectResolver
      * Сколько наименований должна найти основа, чтобы считаться названием
      * товарной группы. Одно случайное совпадение группой не является.
      */
-    private const MIN_PRODUCT_MATCHES = 3;
+    public const MIN_PRODUCT_MATCHES = 3;
 
     /**
      * Сколько уточняющих слов принимается сверх главного.
@@ -146,6 +146,9 @@ final class SubjectResolver
         'максимальн', 'минимальн', 'наибольш', 'наименьш',
         'купи', 'покуп', 'выбор', 'выбир', 'выбра', 'внимани',
         'обраща', 'смотр', 'важн', 'влия', 'значен', 'период', 'месяц',
+        // «Какие вкусы йогуртов популярнее»: слово о том, как ранжировать, а не товар. Оно оказывалось предметом
+        // («популярн» есть в наименованиях), и вместо йогуртов разбирался пустой срез — «данные не найдены».
+        'популярн', 'предпочит', 'предпочт', 'востребован',
         'недел', 'квартал', 'сегодня', 'вчера', 'прошл', 'последн', 'текущ',
 
         // Ниже — слова денег и счёта. В отличие от остального списка, эти
@@ -352,7 +355,46 @@ final class SubjectResolver
         // товаром не бывают; целым словом, чтобы корм «Полкан» находился по своему названию.
         'полка', 'полку', 'полке', 'полки', 'полкой', 'полок', 'выкладка', 'выкладки', 'выкладку', 'выкладке', 'выкладкой',
         'упущения', 'упущений', 'упущение', 'упущениях', 'причине', 'причина', 'причину', 'причины',
+
+        // Сравнение, порядок и частота: «ниже 10 процентов», «ежедневные продажи», «первых 10», «на основе данных»,
+        // «выставить счёт», «активные позиции». Эти слова стоят в названиях категорий и наименованиях, но товара не называют.
+        'ниже', 'выше', 'ежедневно', 'ежедневные', 'ежедневный', 'ежедневная', 'ежедневное', 'ежедневных', 'ежедневной',
+        'дневные', 'дневных', 'дневной', 'дневная', 'первых', 'первые', 'разные', 'разных', 'вокруг', 'части', 'частей',
+        'основе', 'основа', 'основу', 'основании', 'счет', 'счёт', 'счета', 'активные', 'активных', 'активный', 'активная',
+        'файла', 'файле', 'файлу', 'файлом', 'файлах',
+
+        // Числа порога: «магазины с выручкой ниже 3 миллионов» отбирались по товару «миллион». Целыми словами:
+        // основой «тысяч» пропал бы чай из тысячелистника.
+        'тысяч', 'тысяча', 'тысячи', 'тысячу', 'тысячам', 'тысячами', 'тыс', 'млн', 'млрд', 'миллион', 'миллиона', 'миллионов',
+        'миллионы', 'миллионам', 'миллионами', 'миллиард', 'миллиарда', 'миллиардов', 'процент', 'процента', 'процентов', 'проценты',
+        // «В какой день торгуем лучше»: глагол уходил в отбор по «торг» («Мираторг», «Восторг»).
+        'торгуем', 'торгуют', 'торгует', 'торгуешь', 'торгуете', 'торгую', 'торговали', 'торговала', 'торговал', 'торгуется', 'торговать',
+        // «У меня нет данных»: отрицание становилось отбором по товару «нет».
+        'нет', 'нету',
+        // «На каком месте Туркуаз»: «месте» уходило в отбор по «мест» («щётка для труднодоступных мест»).
+        'месте', 'место',
     ];
+
+    /**
+     * Слово с окончанием прилагательного: само по себе товар оно не называет, только свойство.
+     */
+    private const ADJECTIVE_ENDING = '/(?<=\p{L}{3})(?:ого|его|ому|ему|ыми|ими|ый|ий|ой|ая|яя|ое|ее|ые|ие|ых|их|ым|им|ую|юю)$/u';
+
+    /**
+     * Существительные из названий категорий, которые без остального названия товаром не бывают.
+     *
+     * Список снят с настоящего справочника (1135 категорий): каждое слово из него в одиночку уводило вопрос
+     * в постороннюю категорию — «ниже» в каймак, «филе» в рыбу, «курицы» в желудки, «автомат» в освежитель.
+     */
+    private const NOT_A_CATEGORY_ALONE = [
+        'ниже', 'нижн', 'части', 'филе', 'стейк', 'тушка', 'масса', 'смесь', 'сет', 'брикет', 'мини', 'мега', 'корн',
+        'оби', 'коса', 'декор', 'запаска', 'автомат', 'метр', 'метал', 'блюдо', 'блюда', 'пики', 'фуд', 'нонфуд',
+        'франшиз', 'конс', 'консерв', 'пластик', 'стекло', 'курицы', 'пекарня', 'имитация', 'предметов', 'приборов',
+        'записей', 'оборудования', 'колечки', 'детс', 'женс', 'исп', 'свч', 'длит', 'штрих', 'лист', 'текстиль', 'яйца', 'яйцо',
+    ];
+
+    /** Слова названий категорий, которые сами категорию не уточняют. */
+    private const GENERIC_TITLE_WORDS = ['производства', 'производство', 'товары', 'товаров', 'продукты', 'изделия', 'изделий', 'продукция', 'прочие', 'другие', 'для'];
 
     /**
      * Названия месяцев во всех падежах: это период, а не товар.
@@ -500,11 +542,12 @@ final class SubjectResolver
     /**
      * Слова вопроса, которые могут называть товар, — без служебных и коротких.
      *
+     * @param  list<string>  $exclude  начала слов, которые тоже служебные
      * @return list<string>
      */
-    public function questionWords(string $question): array
+    public function questionWords(string $question, array $exclude = []): array
     {
-        return $this->candidates($question, []);
+        return $this->candidates($question, $exclude);
     }
 
     /**
@@ -589,9 +632,10 @@ final class SubjectResolver
 
         $best = null;
         $matches = [];
+        $tokens = $this->tokensOf($question);
 
         foreach ($candidates as $word) {
-            foreach ($this->matchesFor($word, $stems[$word], $categories, $counts) as $match) {
+            foreach ($this->matchesFor($word, $stems[$word], $categories, $counts, $tokens) as $match) {
                 $matches[] = $match;
 
                 if ($best === null || $this->isBetter($match, $best)) {
@@ -601,7 +645,7 @@ final class SubjectResolver
         }
 
         if ($best === null) {
-            return null;
+            return $this->onlyInCategoryTitle($candidates, $stems, $categories);
         }
 
         // Слово марки совпало с названием категории: «Чистящее средство «Гигиена Плюс» 500 мл» читалось
@@ -617,6 +661,40 @@ final class SubjectResolver
         }
 
         return $this->bestAnchored($best['subject'], $matches, $candidates, $stems, $counts, $question);
+    }
+
+    /**
+     * Запасной путь: слово не называет ни товара, ни категории само, но стоит в названии одной категории.
+     *
+     * «Продажи смартфонов»: товаров со словом «смартфон» нет, есть только «Кабели для смартфонов». Без предмета вопрос
+     * отвечался бы итогом по всей сети, а это хуже всего. Категория возвращается, и проверка наличия объясняет, что
+     * самого товара нет. Отглагольные слова («изготовления», «снятия») товара не называют и сюда не попадают.
+     *
+     * @param  list<string>  $candidates
+     * @param  array<string, list<string>>  $stems
+     * @param  list<string>  $categories
+     */
+    private function onlyInCategoryTitle(array $candidates, array $stems, array $categories): ?ResolvedSubject
+    {
+        foreach ($candidates as $word) {
+            if (in_array($word, self::NOT_A_CATEGORY_ALONE, true) || preg_match('/(?:ния|ние|ний|нию|нием)$/u', $word) === 1) {
+                continue;
+            }
+
+            foreach ($stems[$word] as $stem) {
+                $matched = $this->categoriesMatching($stem, $categories);
+
+                if (count($matched) > 1) {
+                    break;
+                }
+
+                if ($matched !== [] && str_starts_with($word, $stem)) {
+                    return new ResolvedSubject(term: $matched[0], source: ResolvedSubject::IN_CATEGORY, word: $word);
+                }
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -978,23 +1056,13 @@ final class SubjectResolver
         }
 
         $found = [];
+        $tokens = $this->tokensOf($question);
 
         foreach ($candidates as $word) {
-            foreach ($this->stems($word) as $stem) {
-                $category = $this->categoryFor($stem, $categories, self::WIDE_ENDING);
+            $named = $this->categoryNamedByWord($word, $this->stems($word), $categories, $tokens, self::WIDE_ENDING);
 
-                if ($category === null) {
-                    continue;
-                }
-
-                if (! in_array($category, $found, true)) {
-                    $found[] = $category;
-                }
-
-                // Длинные основы идут первыми: найдя категорию по самой
-                // длинной, короткие того же слова не проверяем — они дали бы
-                // ту же категорию либо, обрезав слово до неузнаваемости, чужую.
-                break;
+            if ($named !== null && ! in_array($named['category'], $found, true)) {
+                $found[] = $named['category'];
             }
         }
 
@@ -1077,6 +1145,20 @@ final class SubjectResolver
     public function startsWithCategoryName(string $text): bool
     {
         return $this->categoryAtStartOf($text) !== null;
+    }
+
+    /**
+     * Категории витрины; пусто, если витрина не ответила.
+     *
+     * @return list<string>
+     */
+    public function categories(): array
+    {
+        try {
+            return array_values($this->assortment->categories());
+        } catch (DataSourceUnavailableException) {
+            return [];
+        }
     }
 
     /**
@@ -1215,21 +1297,22 @@ final class SubjectResolver
      * @param  list<string>  $stems
      * @param  list<string>  $categories
      * @param  array<string, int>  $counts
+     * @param  list<string>  $tokens  все слова вопроса
      * @return list<array{subject: ResolvedSubject, trim: int}>
      */
-    private function matchesFor(string $word, array $stems, array $categories, array $counts): array
+    private function matchesFor(string $word, array $stems, array $categories, array $counts, array $tokens): array
     {
         $matches = [];
         $length = mb_strlen($word);
+        $named = $this->categoryNamedByWord($word, $stems, $categories, $tokens);
 
         foreach ($stems as $stem) {
             $trim = $length - mb_strlen($stem);
 
-            if (! isset($matches['category'])
-                && ($category = $this->categoryFor($stem, $categories)) !== null) {
+            if ($named !== null && $named['stem'] === $stem && ! isset($matches['category'])) {
                 $matches['category'] = [
                     'subject' => new ResolvedSubject(
-                        term: $category,
+                        term: $named['category'],
                         source: ResolvedSubject::IN_CATEGORY,
                         word: $word,
                     ),
@@ -1256,14 +1339,186 @@ final class SubjectResolver
     }
 
     /**
-     * Точное название категории, содержащей основу.
+     * Категория, которую называет одно слово вопроса, — по всем основам слова разом.
+     *
+     * Прежде основы пробовались по одной, и слово, подошедшее сразу нескольким категориям, всё равно находило одну
+     * следующей формой: «куры» стоит в трёх мясных категориях, а форма «кура» привела к «Кураге»; «соль» — к «Соли
+     * для ванн», «яйцо» — к «Яйцам-сюрпризам». Теперь на первой неоднозначной основе поиск категории кончается.
+     *
+     * @param  list<string>  $stems  основы слова от длинной к короткой
+     * @param  list<string>  $categories
+     * @param  list<string>  $tokens  все слова вопроса
+     * @return array{category: string, stem: string}|null
+     */
+    private function categoryNamedByWord(string $word, array $stems, array $categories, array $tokens, int $ending = self::TIGHT_ENDING): ?array
+    {
+        $own = $this->nominativeOfShortNoun($word) ?? $word;
+
+        foreach ($stems as $stem) {
+            // Форма с другим окончанием («казы» → «каза») берётся только целым словом: иначе это «Казан».
+            $variant = ! str_starts_with($own, $stem);
+            $matched = $this->categoriesMatching($stem, $categories, $variant ? 0 : $ending);
+
+            if (count($matched) > 1) {
+                return null;
+            }
+
+            $category = $matched[0] ?? null;
+
+            if ($category === null) {
+                $alias = $variant ? null : $this->categoryByAlias($stem, $categories);
+
+                if ($alias === null) {
+                    continue;
+                }
+
+                return ['category' => $alias, 'stem' => $stem];
+            }
+
+            if ($this->wordNamesCategory($word, $stem, $category, $categories, $tokens)) {
+                return ['category' => $category, 'stem' => $stem];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Называет ли это слово саму категорию, а не только встречается в её названии.
+     *
+     * Живой случай 2026-12-09: «рентабельность ниже 10 процентов» считалась по одной категории «Каймак жирность
+     * 25%-20% и ниже». Тем же путём «ежедневные продажи» уходили в прокладки, «первых 10» — в приправы, «женские
+     * товары» — в картриджи для бритв, «собственного производства» — в один хлеб. Поэтому прилагательное, а также слово
+     * после предлога («для ног»), в скобках или после дефиса («Авто-Шампунь») называет категорию только вместе
+     * с другим словом её названия: «молоко пастеризованное» — да, «пастеризованные соки» — нет.
+     *
+     * @param  list<string>  $categories
+     * @param  list<string>  $tokens
+     */
+    private function wordNamesCategory(string $word, string $stem, string $category, array $categories, array $tokens): bool
+    {
+        $title = str_replace('ё', 'е', mb_strtolower($category));
+        preg_match_all('/\p{L}+/u', $title, $found, PREG_OFFSET_CAPTURE);
+        $parts = $found[0];
+
+        if (count($parts) < 2) {
+            return true;
+        }
+
+        $needle = str_replace('ё', 'е', $stem);
+        $position = null;
+
+        foreach ($parts as $index => [$part]) {
+            if (str_starts_with($part, $needle)) {
+                $position = $index;
+
+                break;
+            }
+        }
+
+        // Совпадения в названии нет — категорию дало разговорное имя из списка.
+        if ($position === null) {
+            return true;
+        }
+
+        $companion = $this->namedWithCompanion($word, $parts, $position, $tokens);
+
+        if (preg_match(self::ADJECTIVE_ENDING, $word) === 1) {
+            if ($companion) {
+                return true;
+            }
+
+            // Прилагательное во главе названия («Восточные сладости») годится, только если оно одно такое.
+            $base = (string) preg_replace(self::ADJECTIVE_ENDING, '', $word);
+
+            return $position === 0 && count($this->categoriesMatching($base, $categories, 3)) < 2;
+        }
+
+        $alone = in_array($word, self::NOT_A_CATEGORY_ALONE, true);
+
+        if ($position === 0) {
+            return $companion || ! $alone;
+        }
+
+        if ($companion) {
+            return true;
+        }
+
+        $before = substr($title, 0, $parts[$position][1]);
+        $qualifier = preg_match('/(?<![\p{L}])(?:для|от|к|под|в|без|с|из|по|за|на|до)(?![\p{L}])/u', $before) === 1
+            || substr_count($before, '(') > substr_count($before, ')')
+            || str_ends_with($before, '-');
+
+        if ($alone || $qualifier) {
+            return false;
+        }
+
+        // «Соки» и «хлеба» стоят в хвосте чужого названия, а своих категорий у них несколько.
+        for ($length = mb_strlen($stem) - 1; $length >= self::MIN_STEM_LENGTH_FOR_SHORT_WORD; $length--) {
+            $shorter = mb_substr($stem, 0, $length);
+            $heads = array_filter(
+                $categories,
+                static fn (string $other): bool => preg_match('/^'.preg_quote($shorter, '/').'\p{L}{0,2}(?![\p{L}])/iu', $other) === 1,
+            );
+
+            if (count($heads) > 1) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Назван ли вместе со словом другое слово того же названия категории.
+     *
+     * @param  list<array{0: string, 1: int}>  $parts  слова названия
+     * @param  list<string>  $tokens
+     */
+    private function namedWithCompanion(string $word, array $parts, int $position, array $tokens): bool
+    {
+        foreach ($parts as $index => [$part]) {
+            // «Производства» стоит в «Хлеб Собственного Производства», но без «хлеб» эту категорию не называет.
+            if ($index === $position || mb_strlen($part) < 3 || ($position > 0 && in_array($part, self::GENERIC_TITLE_WORDS, true))) {
+                continue;
+            }
+
+            foreach ($tokens as $token) {
+                if ($token === $word) {
+                    continue;
+                }
+
+                $token = str_replace('ё', 'е', $token);
+                $limit = min(mb_strlen($part), mb_strlen($token));
+                $common = 0;
+
+                while ($common < $limit && mb_substr($part, $common, 1) === mb_substr($token, $common, 1)) {
+                    $common++;
+                }
+
+                if ($common >= 3 && $common >= mb_strlen($part) - 2) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Названия категорий, содержащие основу.
      *
      * Возвращается написание из витрины, а не слово пользователя: фильтр
      * по категории требует совпадения целиком.
      *
+     * Слово, подходящее сразу нескольким категориям, категорию не называет.
+     * «Товаров в отделе свежие продукты» давало основу «продукт», а она стоит и в «Замороженные продукты», и в
+     * «Молочные продукты»: первая попавшаяся давала ответ уверенный, с настоящими числами и не о том.
+     *
      * @param  list<string>  $categories
+     * @return list<string>
      */
-    private function categoryFor(string $stem, array $categories, int $ending = self::TIGHT_ENDING): ?string
+    private function categoriesMatching(string $stem, array $categories, int $ending = self::TIGHT_ENDING): array
     {
         // Основа ищется с начала слова и почти до его конца — то же правило,
         // что и для наименований в ClickHouseAssortment. Слева: поиск куда
@@ -1284,19 +1539,19 @@ final class SubjectResolver
             }
         }
 
-        // Слово, подходящее сразу нескольким категориям, категорию не называет.
-        //
-        // «Товаров в отделе свежие продукты» давало основу «продукт», а она
-        // стоит и в «Замороженные продукты», и в «Молочные продукты». Прежний
-        // разбор возвращал первую попавшуюся, и ответ приходил про замороженные
-        // — уверенный, с настоящими числами и не о том, о чём спросили.
-        // Отдела «свежие продукты» в витрине нет вовсе, и правильный исход —
-        // сказать об этом, а не выбрать похожее за пользователя.
-        if (count($matched) === 1) {
-            return $matched[0];
-        }
+        return $matched;
+    }
 
-        return $matched === [] ? $this->categoryByAlias($stem, $categories) : null;
+    /**
+     * Все слова вопроса, как они написаны, в нижнем регистре.
+     *
+     * @return list<string>
+     */
+    private function tokensOf(string $question): array
+    {
+        preg_match_all('/\p{L}+/u', mb_strtolower($question), $found);
+
+        return $found[0];
     }
 
     /**
@@ -1373,7 +1628,11 @@ final class SubjectResolver
         // уходило в отбор по наименованию, и вопрос о выручке за первый
         // квартал отвечался цифрой по товарам с таким началом названия.
         $withoutOrdinalPeriods = (string) preg_replace(
-            '/(?<![\p{L}])(?:перв|втор|трет|четв[её]рт)\p{L}*\s+(?:квартал|полугоди)\p{L}*/u',
+            [
+                '/(?<![\p{L}])(?:перв|втор|трет|четв[её]рт)\p{L}*\s+(?:квартал|полугоди)\p{L}*/u',
+                // «Праздничные дни» — тоже период: слово уходило в категорию «Праздничные и сопутствующие товары».
+                '/(?<![\p{L}])(?:праздничн|выходн|рабоч|будн)\p{L}*\s+(?:дн|дне)\p{L}*/u',
+            ],
             ' ',
             mb_strtolower($question),
         );
@@ -1543,7 +1802,20 @@ final class SubjectResolver
     private function startsWithAny(string $word, array $prefixes): bool
     {
         foreach ($prefixes as $prefix) {
-            if ($prefix !== '' && str_starts_with($word, $prefix)) {
+            if ($prefix === '') {
+                continue;
+            }
+
+            // «мало$» — слово целиком: «малосольные» остаётся товаром, а «мало принес» — нет.
+            if (str_ends_with($prefix, '$')) {
+                if ($word === substr($prefix, 0, -1)) {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (str_starts_with($word, $prefix)) {
                 return true;
             }
         }

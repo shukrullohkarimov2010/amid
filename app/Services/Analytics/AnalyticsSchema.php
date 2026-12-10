@@ -6,6 +6,7 @@ namespace App\Services\Analytics;
 
 use App\Exceptions\InvalidAnalyticsQueryException;
 use App\Support\Currency;
+use App\Support\ProductPackage;
 
 /**
  * Единственный источник правды о витрине данных.
@@ -53,6 +54,18 @@ final class AnalyticsSchema
     public const TABLE_INVENTORY_COUNTS = 'inventory_counts';
 
     public const TABLE_STOCK_SURPLUSES = 'stock_surpluses';
+
+    public const TABLE_LEDGER = 'ledger';
+
+    public const TABLE_SUPPLIER_PAYMENTS = 'supplier_payments';
+
+    public const TABLE_CONTRACTS = 'contracts';
+
+    public const TABLE_CASH_SHIFTS = 'cash_shifts';
+
+    public const TABLE_ASSORTMENT = 'assortment';
+
+    public const TABLE_CURRENT_PRICES = 'current_prices';
 
     /**
      * Разрезы по времени, доступные для таблиц с датой.
@@ -209,6 +222,12 @@ final class AnalyticsSchema
                     'type' => 'number',
                     'label' => 'Штучные товары (без дробных количеств)',
                     'sql' => 'sku NOT IN (SELECT sku FROM :database.sales WHERE quantity != floor(quantity))',
+                ],
+                // Упаковки колонкой нет: она записана пометкой в названии («с/б», «т/п»).
+                'packaging' => [
+                    'type' => 'string',
+                    'label' => 'Упаковка',
+                    'marks' => ProductPackage::MARKS,
                 ],
                 // Выходные — суббота и воскресенье. Нужны вопросам «сколько чеков в выходные»: разрез по дням недели даёт
                 // две строки, а сумму двух строк модель вычислять не должна.
@@ -1045,6 +1064,247 @@ final class AnalyticsSchema
                 ],
             ],
             'enumerable' => ['category', 'warehouse'],
+        ],
+
+        self::TABLE_LEDGER => [
+            'label' => 'Главная книга (бухгалтерские обороты)',
+            'description' => 'Проводки главной книги бухгалтерской базы 1С, сложенные по дню, паре счетов, организации и подразделению: одна строка — '
+                .'оборот за день между счётом дебета и счётом кредита. Счета — колонки debit_account / credit_account (код плана счетов) и '
+                .'debit_account_name / credit_account_name (код и название счёта, например «62.Р Расчеты с розничными покупателями»): смысл счёта бери из названия в данных, а не из памяти. Сумма — в валюте учёта. '
+                .'Расходы, доходы, налоги, расчёты и деньги ищи отбором по счетам; «оборот по дебету счёта X» — отбор debit_account, «по кредиту» — credit_account. '
+                .'Содержание проводок и субконто (контрагенты, документы, люди) не загружены — на вопросы «кому» и «по какому документу» отвечай, что в данных этого нет. '
+                .'Главная книга — это учёт бухгалтера, а не чеки: суммы с выручкой из таблицы sales не смешивай и называй источник. Окно — три месяца.',
+            'date_column' => 'date',
+            'columns' => [
+                'date' => ['type' => 'date', 'label' => 'Дата оборота'],
+                'debit_account' => ['type' => 'string', 'label' => 'Счёт дебета (код)'],
+                'debit_account_name' => ['type' => 'string', 'label' => 'Счёт дебета (код и название)'],
+                'credit_account' => ['type' => 'string', 'label' => 'Счёт кредита (код)'],
+                'credit_account_name' => ['type' => 'string', 'label' => 'Счёт кредита (код и название)'],
+                'organization' => ['type' => 'string', 'label' => 'Организация'],
+                'department' => ['type' => 'string', 'label' => 'Подразделение'],
+                'amount' => ['type' => 'number', 'label' => 'Сумма оборота'],
+                'entries' => ['type' => 'number', 'label' => 'Проводок в обороте'],
+            ],
+            'measures' => [
+                'ledger_amount' => [
+                    'expression' => 'sum(amount)',
+                    'label' => 'Сумма проводок',
+                    'unit' => 'RUB',
+                ],
+                'ledger_entries' => [
+                    'expression' => 'sum(entries)',
+                    'label' => 'Количество проводок',
+                    'unit' => 'шт',
+                ],
+                'ledger_revenue' => [
+                    'expression' => "sumIf(amount, startsWith(credit_account, '90.01')) - sumIf(amount, startsWith(debit_account, '90.01'))",
+                    'label' => 'Выручка по проводкам (кредит счёта 90.01 за вычетом сторно)',
+                    'unit' => 'RUB',
+                ],
+                'ledger_cost_of_sales' => [
+                    'expression' => "sumIf(amount, startsWith(debit_account, '90.02')) - sumIf(amount, startsWith(credit_account, '90.02'))",
+                    'label' => 'Себестоимость продаж по проводкам (дебет счёта 90.02 за вычетом сторно)',
+                    'unit' => 'RUB',
+                ],
+                'ledger_gross_profit' => [
+                    'expression' => "(sumIf(amount, startsWith(credit_account, '90.01')) - sumIf(amount, startsWith(debit_account, '90.01'))) - (sumIf(amount, startsWith(debit_account, '90.02')) - sumIf(amount, startsWith(credit_account, '90.02')))",
+                    'label' => 'Валовая прибыль по проводкам (выручка 90.01 минус себестоимость 90.02)',
+                    'unit' => 'RUB',
+                ],
+                'days_count' => [
+                    'expression' => 'uniqExact(date)',
+                    'label' => 'Дней в периоде',
+                    'unit' => 'дн.',
+                ],
+            ],
+            'enumerable' => ['debit_account', 'credit_account', 'organization', 'department'],
+        ],
+
+        self::TABLE_SUPPLIER_PAYMENTS => [
+            'label' => 'Оплаты контрагентам с расчётного счёта',
+            'description' => 'Платёжные документы «Списание с расчётного счёта» бухгалтерской базы со строками по договорам: кому и сколько заплачено, '
+                .'по какому договору и с каким назначением платежа. Это безналичные оплаты контрагентам (поставщикам и прочим); наличные расчёты '
+                .'и взаиморасчёты из регистра розницы (таблица supplier_settlements) сюда не входят. Бухгалтерская база заполняется с отставанием — '
+                .'последние дни периода могут быть пусты: если данных за запрошенные дни нет, скажи об этом, а не о нулевых оплатах. Окно — три месяца.',
+            'date_column' => 'date',
+            'columns' => [
+                'date' => ['type' => 'date', 'label' => 'Дата платежа'],
+                'document_id' => ['type' => 'string', 'label' => 'Номер платёжного документа'],
+                'supplier' => ['type' => 'string', 'label' => 'Контрагент'],
+                'contract' => ['type' => 'string', 'label' => 'Договор'],
+                'payment_amount' => ['type' => 'number', 'label' => 'Сумма платежа'],
+                'settlement_amount' => ['type' => 'number', 'label' => 'Сумма взаиморасчётов'],
+                'vat' => ['type' => 'number', 'label' => 'НДС'],
+                'purpose' => ['type' => 'string', 'label' => 'Назначение платежа'],
+            ],
+            'measures' => [
+                'paid_amount' => [
+                    'expression' => 'sum(payment_amount)',
+                    'label' => 'Сумма оплат',
+                    'unit' => 'RUB',
+                ],
+                'paid_vat' => [
+                    'expression' => 'sum(vat)',
+                    'label' => 'НДС в оплатах',
+                    'unit' => 'RUB',
+                ],
+                'documents_count' => [
+                    'expression' => 'uniqExact(document_id)',
+                    'label' => 'Количество платёжных документов',
+                    'unit' => 'шт',
+                ],
+                'suppliers_count' => [
+                    'expression' => 'uniqExact(supplier)',
+                    'label' => 'Количество контрагентов',
+                    'unit' => 'шт',
+                ],
+            ],
+            'enumerable' => ['supplier', 'contract'],
+        ],
+
+        self::TABLE_CONTRACTS => [
+            'label' => 'Договоры с контрагентами',
+            'description' => 'Договоры с контрагентами бухгалтерской базы: срок оплаты в днях (payment_term_days — только там, где срок оплаты установлен, '
+                .'payment_term_set = 1), срок действия, сумма договора и признак «закрыт». Это справочник на сегодня, а не оборот за период. '
+                .'У договора без установленного срока оплаты срока нет — не называй его нулём дней.',
+            'date_column' => null,
+            'columns' => [
+                'supplier' => ['type' => 'string', 'label' => 'Контрагент'],
+                'name' => ['type' => 'string', 'label' => 'Название договора'],
+                'number' => ['type' => 'string', 'label' => 'Номер договора'],
+                'contract_date' => ['type' => 'date', 'label' => 'Дата договора'],
+                'valid_until' => ['type' => 'date', 'label' => 'Действует до'],
+                'payment_term_set' => ['type' => 'number', 'label' => 'Срок оплаты установлен (1 — да)'],
+                'payment_term_days' => ['type' => 'number', 'label' => 'Срок оплаты, дней'],
+                'closed' => ['type' => 'number', 'label' => 'Договор закрыт (1 — да)'],
+                'amount' => ['type' => 'number', 'label' => 'Сумма договора'],
+            ],
+            'measures' => [
+                'contracts_count' => [
+                    'expression' => 'count()',
+                    'label' => 'Количество договоров',
+                    'unit' => 'шт',
+                ],
+                'avg_payment_term_days' => [
+                    'expression' => 'if(countIf(payment_term_set = 1) = 0, NULL, avgIf(payment_term_days, payment_term_set = 1))',
+                    'label' => 'Средний срок оплаты по договорам, где он установлен',
+                    'unit' => 'дн.',
+                ],
+                'terms_set_count' => [
+                    'expression' => 'countIf(payment_term_set = 1)',
+                    'label' => 'Договоров с установленным сроком оплаты',
+                    'unit' => 'шт',
+                ],
+                'contracts_amount' => [
+                    'expression' => 'sum(amount)',
+                    'label' => 'Сумма договоров',
+                    'unit' => 'RUB',
+                ],
+                'suppliers_count' => [
+                    'expression' => 'uniqExact(supplier)',
+                    'label' => 'Количество контрагентов',
+                    'unit' => 'шт',
+                ],
+            ],
+            'enumerable' => ['supplier'],
+        ],
+
+        self::TABLE_CASH_SHIFTS => [
+            'label' => 'Кассовые смены',
+            'description' => 'Кассовые смены по магазинам: номер смены, когда она открыта и закрыта. Число чеков смены и число фискальных документов в базе '
+                .'не заполнены (везде ноль) — на вопросы «сколько чеков за смену» отвечай по таблице sales (чеки — по документам продаж), а не по этой. '
+                .'Касса в данных не названа — разреза по кассам нет. Окно — три месяца.',
+            'date_column' => 'date',
+            'columns' => [
+                'date' => ['type' => 'date', 'label' => 'Дата смены'],
+                'warehouse' => ['type' => 'string', 'label' => 'Магазин'],
+                'shift_number' => ['type' => 'number', 'label' => 'Номер смены'],
+                'opened_at' => ['type' => 'date', 'label' => 'Открыта'],
+                'closed_at' => ['type' => 'date', 'label' => 'Закрыта'],
+            ],
+            'measures' => [
+                'shifts_count' => [
+                    'expression' => 'count()',
+                    'label' => 'Количество смен',
+                    'unit' => 'шт',
+                ],
+                'avg_shift_hours' => [
+                    'expression' => "avgIf(dateDiff('minute', opened_at, closed_at), opened_at IS NOT NULL AND closed_at IS NOT NULL AND closed_at > opened_at) / 60",
+                    'label' => 'Средняя длительность закрытой смены',
+                    'unit' => 'ч',
+                ],
+            ],
+            'enumerable' => ['warehouse'],
+        ],
+
+        self::TABLE_ASSORTMENT => [
+            'label' => 'Ассортимент магазинов',
+            'description' => 'Ассортиментная матрица: какой товар разрешён к закупке и к продаже в каком магазине. Одна строка — пара «магазин — товар» с '
+                .'последним действующим решением и датой его начала. Разрешение (purchases_allowed, sales_allowed) — 1 или 0. Это план ассортимента, '
+                .'а не факт продаж и не остаток: «товар в ассортименте» не значит «товар в наличии».',
+            'date_column' => 'date',
+            'columns' => [
+                'date' => ['type' => 'date', 'label' => 'Действует с'],
+                'warehouse' => ['type' => 'string', 'label' => 'Магазин'],
+                'sku' => ['type' => 'string', 'label' => 'Артикул'],
+                'product_name' => ['type' => 'string', 'label' => 'Наименование товара'],
+                'category' => ['type' => 'string', 'label' => 'Категория'],
+                'purchases_allowed' => ['type' => 'number', 'label' => 'Закупка разрешена (1 — да)'],
+                'sales_allowed' => ['type' => 'number', 'label' => 'Продажа разрешена (1 — да)'],
+                'price_type' => ['type' => 'string', 'label' => 'Вид цены'],
+            ],
+            'measures' => [
+                'assortment_positions' => [
+                    'expression' => 'uniqExact(sku)',
+                    'label' => 'Количество товаров в ассортименте',
+                    'unit' => 'шт',
+                ],
+                'sales_allowed_positions' => [
+                    'expression' => 'uniqExactIf(sku, sales_allowed = 1)',
+                    'label' => 'Количество товаров, разрешённых к продаже',
+                    'unit' => 'шт',
+                ],
+            ],
+            'enumerable' => ['category', 'warehouse', 'price_type'],
+        ],
+
+        self::TABLE_CURRENT_PRICES => [
+            'label' => 'Действующие цены номенклатуры',
+            'description' => 'Цены номенклатуры из регистра «Действующие цены»: цена, дата начала действия и объект ценообразования (магазин или вид цены). '
+                .'Это установленная цена, а не цена фактической продажи: цена продажи — выручка, делённая на количество, в таблице sales.',
+            'date_column' => 'date',
+            'columns' => [
+                'date' => ['type' => 'date', 'label' => 'Действует с'],
+                'pricing_object' => ['type' => 'string', 'label' => 'Объект ценообразования'],
+                'sku' => ['type' => 'string', 'label' => 'Артикул'],
+                'product_name' => ['type' => 'string', 'label' => 'Наименование товара'],
+                'category' => ['type' => 'string', 'label' => 'Категория'],
+                'price' => ['type' => 'number', 'label' => 'Цена'],
+            ],
+            'measures' => [
+                'avg_price' => [
+                    'expression' => 'avg(price)',
+                    'label' => 'Средняя установленная цена',
+                    'unit' => 'RUB',
+                ],
+                'min_price' => [
+                    'expression' => 'min(price)',
+                    'label' => 'Минимальная установленная цена',
+                    'unit' => 'RUB',
+                ],
+                'max_price' => [
+                    'expression' => 'max(price)',
+                    'label' => 'Максимальная установленная цена',
+                    'unit' => 'RUB',
+                ],
+                'prices_count' => [
+                    'expression' => 'count()',
+                    'label' => 'Количество установленных цен',
+                    'unit' => 'шт',
+                ],
+            ],
+            'enumerable' => ['category', 'pricing_object'],
         ],
     ];
 

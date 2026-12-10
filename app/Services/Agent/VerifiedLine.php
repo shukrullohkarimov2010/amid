@@ -6,6 +6,7 @@ namespace App\Services\Agent;
 
 use App\DTO\ToolCall;
 use App\Services\Analytics\AnalyticsSchema;
+use App\Support\Currency;
 
 /**
  * Строка «Проверено: источник, период, фильтры, формула» под ответом.
@@ -36,6 +37,19 @@ final class VerifiedLine
         'average_price' => 'средняя цена = выручка / количество',
     ];
 
+    /** По каким словам видно, что показатель назван в ответе. */
+    private const MENTIONS = [
+        'revenue' => 'выручк|оборот|на\s+сумму\s+продаж',
+        'cost' => 'себестоим',
+        'margin' => 'марж|прибыл',
+        'margin_percent' => 'рентабельн',
+        'markup_percent' => 'наценк',
+        'quantity' => 'количеств|штук|(?<![\p{L}])(?:шт|ед|кг)(?![\p{L}])|единиц',
+        'orders_count' => '(?<![\p{L}])чек',
+        'average_check' => 'средн\p{L}*\s+чек',
+        'average_price' => 'средн\p{L}*\s+цен',
+    ];
+
     /** Расчёты не через run_pivot_query: откуда они берут данные. Прочие инструменты строку не получают. */
     private const ANALYSIS_SOURCES = [
         'analyze_trend' => 'Продажи',
@@ -60,8 +74,9 @@ final class VerifiedLine
      * Строка по выполненным расчётам; пусто, если расчёта по витрине не было.
      *
      * @param  array<int, ToolCall|array<string, mixed>>  $toolCalls
+     * @param  string|null  $answer  текст ответа: формулы называются только для показателей, о которых он говорит
      */
-    public function for(array $toolCalls): string
+    public function for(array $toolCalls, ?string $answer = null): string
     {
         $sources = $periods = $filters = $formulas = [];
         $scoped = false;
@@ -93,9 +108,14 @@ final class VerifiedLine
                 $filters[] = $this->filter($table, $filter);
             }
 
+            // Порог по итогу позиции («убыточные») — тоже отбор: без него строка говорила «отбор — нет».
+            foreach ($pivot ? (array) ($call['arguments']['materiality'] ?? []) : [] as $threshold) {
+                $filters[] = $this->threshold($table, (array) $threshold);
+            }
+
             if ($pivot) {
-                foreach (array_keys((array) ($data['measures'] ?? [])) as $measure) {
-                    $formulas[] = $this->formula($table, (string) $measure);
+                foreach ($this->measuresSpokenOf((array) ($data['measures'] ?? []), (array) ($call['arguments'] ?? []), $answer) as $measure) {
+                    $formulas[] = $this->formula($table, $measure);
                 }
             } elseif ($name === 'analyze_average_check') {
                 $formulas[] = self::SALES_FORMULAS['average_check'];
@@ -126,6 +146,13 @@ final class VerifiedLine
             $parts[] = 'формула — '.implode(', ', $formulas);
         }
 
+        // Суммы в ответах шли без единицы: валюта называется один раз для всего расчёта.
+        $currency = Currency::connectedSymbol();
+
+        if ($currency !== null && preg_match('/выручк|себестоим|маржа|сумм|чек|цен|стоим/u', implode(' ', $formulas)) === 1) {
+            $parts[] = 'суммы — в '.($currency === 'сомони' ? 'сомони' : $currency);
+        }
+
         return implode('; ', $parts).'.';
     }
 
@@ -136,9 +163,66 @@ final class VerifiedLine
      */
     public function appendTo(string $answer, array $toolCalls): string
     {
-        $line = config('chat.verified_line', true) ? $this->for($toolCalls) : '';
+        $tail = $this->tailFor($toolCalls, self::strip($answer));
 
-        return $line === '' ? $answer : rtrim(self::strip($answer))."\n\n".$line;
+        return $tail === '' ? $answer : rtrim(self::strip($answer))."\n\n".$tail;
+    }
+
+    /**
+     * Что приложение дописывает под ответом: уточняющий вопрос расчёта и строка «Проверено».
+     *
+     * @param  array<int, ToolCall|array<string, mixed>>  $toolCalls
+     */
+    public function tailFor(array $toolCalls, string $answer): string
+    {
+        $question = '';
+        $appendices = $notes = [];
+
+        foreach ($toolCalls as $call) {
+            $result = $call instanceof ToolCall ? $call->result : ($call['result'] ?? null);
+            $question = (string) ($result['data']['clarify_question'] ?? $question);
+            $note = (string) ($result['data']['presence_note'] ?? '');
+
+            if ($note !== '' && ! str_contains($answer, $note)) {
+                $notes[$note] = $note;
+            }
+
+            if (($result['data']['answer_appendix'] ?? '') !== '') {
+                // Ключ — заголовок с текстом: два расчёта не вытесняют друг друга, а точный повтор не дописывается дважды.
+                $title = (string) ($result['data']['appendix_title'] ?? '');
+                $block = (string) $result['data']['answer_appendix'];
+                $appendices[$title."\n".$block] = [$title, $block];
+            }
+        }
+
+        // Ответ, уже содержащий перечень дословно, второй раз его не получает.
+        $appendices = array_filter($appendices, static fn (array $appendix): bool => ! str_contains($answer, $appendix[1]));
+
+        // Ответ из готового вывода инструмента уже содержит эти сведения: второй раз они не нужны.
+        if (preg_match('/По объёмам: |Вес: всего |\*Всего по весу:\*|\*По объёмам и упаковке:\*|По видам: /u', $answer) === 1) {
+            $appendices = [];
+        }
+
+        // Два набора товаров в одном ответе подписываются, иначе не понять, чей это объём.
+        $titled = count($appendices) > 1;
+        $appendices = array_values(array_map(
+            static fn (array $appendix): string => $titled && $appendix[0] !== '' ? '**'.$appendix[0].'**'."\n".$appendix[1] : $appendix[1],
+            $appendices,
+        ));
+
+        // Товар без названия в базе показан своим кодом: без пояснения «00000007683» читался как ошибка.
+        if (preg_match('/(?<![\d.,])0{3,}\d{4,}(?![\d.,]\d)/', $answer.implode(' ', $appendices)) === 1) {
+            $appendices[] = 'Числа вида 00000007683 — это товары, у которых в базе вместо названия записан код.';
+        }
+
+        // Тот же вопрос второй раз не дописывается: ответ уже мог пройти этим путём.
+        if ($question !== '' && str_contains($answer, $question)) {
+            $question = '';
+        }
+
+        $line = config('chat.verified_line', true) ? $this->for($toolCalls, $answer) : '';
+
+        return implode("\n\n", array_filter([...array_values($appendices), ...array_values($notes), $question, $line], static fn (string $part): bool => $part !== ''));
     }
 
     /**
@@ -147,6 +231,37 @@ final class VerifiedLine
     public static function strip(string $answer): string
     {
         return (string) preg_replace('/\n*'.preg_quote(self::PREFIX, '/').'[^\n]*\s*\z/u', '', $answer);
+    }
+
+    /**
+     * Показатели расчёта, о которых говорит ответ; если ни один не узнан — главный.
+     *
+     * Запрос считает и соседние показатели (маржу для директора), и их формулы под ответом о числе чеков
+     * читались так, будто посчитано не то.
+     *
+     * @param  array<string, mixed>  $measures
+     * @param  array<string, mixed>  $arguments
+     * @return list<string>
+     */
+    private function measuresSpokenOf(array $measures, array $arguments, ?string $answer): array
+    {
+        $computed = array_map('strval', array_keys($measures));
+
+        if ($answer === null || count($computed) < 2) {
+            return $computed;
+        }
+
+        $text = mb_strtolower($answer);
+        $spoken = array_values(array_filter($computed, static fn (string $measure): bool => isset(self::MENTIONS[$measure])
+            && preg_match('/'.self::MENTIONS[$measure].'/u', $text) === 1));
+
+        if ($spoken !== []) {
+            return $spoken;
+        }
+
+        $primary = (string) ($arguments['measures'][0] ?? $computed[0]);
+
+        return [in_array($primary, $computed, true) ? $primary : $computed[0]];
     }
 
     /**
@@ -169,6 +284,27 @@ final class VerifiedLine
     }
 
     /**
+     * @param  array<string, mixed>  $threshold
+     */
+    private function threshold(string $table, array $threshold): string
+    {
+        $words = ['max_value' => 'меньше', 'min_value' => 'больше', 'at_most' => 'не больше', 'at_least' => 'не меньше'];
+        $label = mb_strtolower((string) ($this->schema->table($table)['measures'][$threshold['measure'] ?? '']['label'] ?? ''));
+
+        foreach ($words as $key => $word) {
+            if ($label !== '' && isset($threshold[$key])) {
+                return 'только позиции, где '.$label.' '.$word.' '.str_replace('.', ',', (string) $threshold[$key]);
+            }
+        }
+
+        if ($label !== '' && isset($threshold['min_share_percent'])) {
+            return 'без позиций, где '.$label.' меньше '.str_replace('.', ',', (string) $threshold['min_share_percent']).'% итога';
+        }
+
+        return '';
+    }
+
+    /**
      * @param  array<string, mixed>  $data
      */
     private function period(string $table, array $data): string
@@ -182,9 +318,25 @@ final class VerifiedLine
 
         $text = $start === $end ? $this->date($start) : $this->date($start).'–'.$this->date($end);
         $last = $data['data_last_available_date'] ?? null;
+        $loaded = [];
 
-        // Период может кончаться позже данных: без этой оговорки итог читался бы как полный.
-        return is_string($last) && $last < $end ? $text.' (данные по '.$this->date($last).')' : $text;
+        // Период может начинаться раньше данных и кончаться позже них: без этой оговорки итог читался бы как полный.
+        if (preg_match('/загружены только с (\d{4}-\d{2}-\d{2})/u', (string) ($data['period_warning'] ?? ''), $first) === 1) {
+            $loaded[] = 'с '.$this->date($first[1]);
+        }
+
+        if (is_string($last) && $last < $end) {
+            $loaded[] = 'по '.$this->date($last);
+        }
+
+        // Последний загруженный день обычно неполон: выручка «за вчера» впятеро ниже обычной читалась как провал.
+        if ($table === AnalyticsSchema::TABLE_SALES && $start === $end && $end === $last) {
+            $loaded[] = 'это последний загруженный день, он может быть неполным';
+
+            return $text.' ('.implode(', ', $loaded).')';
+        }
+
+        return $loaded === [] ? $text : $text.' (данные '.implode(' ', $loaded).')';
     }
 
     private function date(string $iso): string

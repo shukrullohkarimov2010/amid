@@ -723,6 +723,8 @@ class AgentService
             if ($plan->focus !== null) {
                 $result['focus'] = $plan->focus;
             }
+
+            $result = $this->withPresenceNote($result, $plan);
         }
 
         return new ToolCall(
@@ -731,6 +733,29 @@ class AgentService
             arguments: $call->arguments,
             result: $result,
         );
+    }
+
+    /**
+     * Приписка о том, где слово вопроса есть ещё и что в расчёт не вошло; дописывает её VerifiedLine.
+     *
+     * @param  array<string, mixed>  $result
+     * @return array<string, mixed>
+     */
+    private function withPresenceNote(array $result, QueryPlan $plan): array
+    {
+        if ($this->presenceNote === null || ! is_array($result['data'] ?? null)
+            || ! in_array('category', array_column((array) ($plan->arguments['filters'] ?? []), 'column'), true)) {
+            return $result;
+        }
+
+        $empty = ($result['data']['rows'] ?? null) === [];
+
+        $result['data']['presence_note'] = ($empty ? "**Самого товара в этом расчёте нет — по нему ничего не найдено.**\n\n" : '')
+            .$this->presenceNote;
+        $result['data']['answer_guidance'] = trim(((string) ($result['data']['answer_guidance'] ?? ''))
+            .' Перечень других товаров с этим словом приложение допишет само — не повторяй и не выдавай их за спрошенный товар.');
+
+        return $result;
     }
 
     /** @param  list<ToolCall>  $toolCalls */
@@ -755,6 +780,31 @@ class AgentService
         }
 
         return (string) (int) $count;
+    }
+
+    /**
+     * Вопрос о стоимости остатков отвечается расчётом целиком, без пересказа.
+     *
+     * Модель, получив прямое указание, всё равно начинала с суммы вместе с условным остатком 1С («806 486 165»),
+     * хотя товара на полках там в несколько раз меньше.
+     *
+     * @param  list<ToolCall>  $toolCalls
+     */
+    private function stockValueAnswer(string $query, array $toolCalls): ?string
+    {
+        $asksValue = preg_match(
+            '/стоимост\p{L}*\s+(?:\p{L}+\s+){0,2}?(?:остат|запас|товар)|(?:остат|запас)\p{L}*\s+(?:\p{L}+\s+){0,3}?в\s+деньгах'
+            .'|на\s+какую\s+сумму\s+(?:\p{L}+\s+){0,2}?(?:остат|запас|товар)|сколько\s+денег\s+(?:\p{L}+\s+){0,2}?(?:остат|запас|товар|склад)/u',
+            mb_strtolower($query),
+        ) === 1;
+
+        if (! $asksValue || count($toolCalls) !== 1 || $toolCalls[0]->name !== 'inventory_analytics') {
+            return null;
+        }
+
+        $data = $toolCalls[0]->result['data'] ?? [];
+
+        return ($data['appendix_title'] ?? null) === 'Стоимость запаса' ? (string) $data['answer_appendix'] : null;
     }
 
     /**
@@ -1057,13 +1107,28 @@ class AgentService
             );
         }
 
+        // Слово вопроса есть в названиях, а самого товара за ним нет: чужие цифры вместо «такого нет» не считаются.
+        // Если товар есть только в части категорий, план сужается до них.
+        ['answer' => $absent, 'plans' => $plans, 'note' => $this->presenceNote] = $this->productPresence($sanitizedQuery, $onDataset ? [] : $plans, $user, $plans);
+
+        if ($absent !== null) {
+            return $this->buildResponse(
+                content: $absent,
+                source: 'clarification',
+                user: $user,
+                query: $query,
+                startTime: $startTime,
+                metadata: ['tool_calls' => [], 'total_tool_calls' => 0, 'is_data_query' => $isDataQuery],
+            );
+        }
+
         $missingEntity = (! $onDataset && $plans === []) ? $this->planner->missingEntity($sanitizedQuery) : null;
 
         // Назван товар, которого в данных нет. Дальше идти незачем: ни один
         // инструмент по нему ничего не найдёт, а свободный выбор модели
         // кончится подстановкой похожего названия — ответом про другой товар.
         if ($missingEntity !== null) {
-            [$notFound, $clarification] = $this->missingEntityAnswer($missingEntity, $sanitizedQuery);
+            [$notFound, $clarification] = $this->missingEntityAnswer($missingEntity, $sanitizedQuery, $user);
 
             return $this->buildResponse(
                 content: $notFound,
@@ -1151,6 +1216,18 @@ class AgentService
             return $this->buildResponse(
                 content: $receiptCount,
                 source: self::SOURCE_RECEIPT_COUNT,
+                user: $user,
+                query: $query,
+                startTime: $startTime,
+                metadata: ['tool_calls' => $toolCallHistory, 'total_tool_calls' => 1, 'is_data_query' => true],
+            );
+        }
+
+        $stockValue = $failedPlanned === [] ? $this->stockValueAnswer($sanitizedQuery, $toolCallHistory) : null;
+        if ($stockValue !== null) {
+            return $this->buildResponse(
+                content: $stockValue,
+                source: 'stock_value',
                 user: $user,
                 query: $query,
                 startTime: $startTime,
@@ -1622,9 +1699,19 @@ data: '.json_encode($payload, JSON_UNESCAPED_UNICODE).'
             return;
         }
 
+        ['answer' => $absent, 'plans' => $plans, 'note' => $this->presenceNote] = $this->productPresence($sanitizedQuery, $onDataset ? [] : $plans, $user, $plans);
+
+        if ($absent !== null) {
+            foreach ($this->clarificationEvents($absent, null, $isDataQuery, $startTime, false) as $event) {
+                yield $event;
+            }
+
+            return;
+        }
+
         $missingEntity = (! $onDataset && $plans === []) ? $this->planner->missingEntity($sanitizedQuery) : null;
         if ($missingEntity !== null) {
-            [$notFound, $clarification] = $this->missingEntityAnswer($missingEntity, $sanitizedQuery);
+            [$notFound, $clarification] = $this->missingEntityAnswer($missingEntity, $sanitizedQuery, $user);
 
             yield $this->stageEvent('answer', 'Готовлю ответ', 'done');
             yield 'event: token
@@ -1772,6 +1859,24 @@ data: '.json_encode([
                 'execution_time_ms' => (int) ((microtime(true) - $startTime) * 1000),
                 'total_tool_calls' => 1,
                 'source' => self::SOURCE_RECEIPT_COUNT,
+                'is_data_query' => true,
+                'tool_calls' => $this->asExecuted($toolCallHistory),
+                'chart' => null,
+                'widgets' => [],
+                'suggestions' => [],
+            ], JSON_UNESCAPED_UNICODE)."\n\n";
+
+            return;
+        }
+
+        $stockValue = $failedPlanned === [] ? $this->stockValueAnswer($sanitizedQuery, $toolCallHistory) : null;
+        if ($stockValue !== null) {
+            yield $this->stageEvent('answer', 'Ответ готов', 'done');
+            yield "event: token\ndata: ".json_encode(['token' => $stockValue], JSON_UNESCAPED_UNICODE)."\n\n";
+            yield "event: done\ndata: ".json_encode([
+                'execution_time_ms' => (int) ((microtime(true) - $startTime) * 1000),
+                'total_tool_calls' => 1,
+                'source' => 'stock_value',
                 'is_data_query' => true,
                 'tool_calls' => $this->asExecuted($toolCallHistory),
                 'chart' => null,
@@ -2913,6 +3018,9 @@ data: '.json_encode([
      * @var array<string, array<string, mixed>>
      */
     private array $executedArguments = [];
+
+    /** Приписка проверки наличия товара к текущему вопросу. */
+    private ?string $presenceNote = null;
 
     /**
      * Период из параметров запроса: две настоящие даты, начало не позже конца.
@@ -5100,6 +5208,9 @@ data: '.json_encode([
             $user,
         );
 
+        $answer = $this->withFileNotes($answer, $toolCalls, $query, $user);
+        $answer = $this->withPropertyRuleNotes($answer, $toolCalls);
+
         $answer = $this->sourceWarning($toolCalls, $user).$this->withCompleteRanking($this->withCompleteSeries($this->withStatusTable($answer, $toolCalls), $toolCalls), $toolCalls).$this->sourceOriginTail($toolCalls, $user);
 
         // Совет записывается в журнал только здесь — после того, как ответ
@@ -5188,6 +5299,11 @@ data: '.json_encode([
 
         foreach ($toolCalls as $call) {
             $totals = is_array($call->result) && $call->name === 'explain_change' ? ($call->result['data']['totals'] ?? null) : null;
+
+            // «Какая из них выросла больше всего» спрашивает о позиции среди первых, а не об изменении их суммы.
+            if (! empty($call->arguments['among_top'])) {
+                continue;
+            }
 
             if (! is_array($totals) || ! is_numeric($totals['change_absolute'] ?? null) || ! is_numeric($totals['change_percent'] ?? null)
                 || ! is_numeric($totals['current'] ?? null) || ! is_numeric($totals['baseline'] ?? null)) {
@@ -5534,7 +5650,7 @@ data: '.json_encode([
         }
 
         try {
-            $clarification = (new ClarificationBuilder($this->planner, $this->assortment))->forMisunderstood($query, $previousQuery);
+            $clarification = (new ClarificationBuilder($this->planner, $this->assortment, $this->llm))->forMisunderstood($query, $previousQuery);
         } catch (\Throwable $e) {
             Log::warning('Не удалось составить уточняющий вопрос', ['error' => $e->getMessage()]);
 
@@ -5571,6 +5687,25 @@ data: '.json_encode([
     }
 
     /**
+     * Есть ли за словом вопроса сам товар (AbsentProductCheck).
+     *
+     * @param  list<QueryPlan>  $checked  планы на проверку; пусто — проверять нечего
+     * @param  list<QueryPlan>  $plans
+     * @return array{answer: string|null, plans: list<QueryPlan>, note: string|null}
+     */
+    private function productPresence(string $query, array $checked, ?User $user, array $plans): array
+    {
+        if ($checked === []) {
+            return ['answer' => null, 'plans' => $plans, 'note' => null];
+        }
+
+        return CategoryScope::run(
+            CategoryScope::forUser($user),
+            fn (): array => app(AbsentProductCheck::class, ['llm' => $this->llm])->review($query, $checked),
+        );
+    }
+
+    /**
      * Ответ на просьбу без содержания: вопрос «что показать?» и до четырёх вариантов, каждый из которых прошёл планировщик.
      *
      * @return array{0: string, 1: array{question: string, options: list<string>}|null}
@@ -5584,7 +5719,7 @@ data: '.json_encode([
         }
 
         try {
-            $clarification = (new ClarificationBuilder($this->planner, $this->assortment))->forMisunderstood($query, $previousQuery);
+            $clarification = (new ClarificationBuilder($this->planner, $this->assortment, $this->llm))->forMisunderstood($query, $previousQuery);
         } catch (\Throwable $e) {
             Log::warning('Не удалось составить варианты к просьбе без содержания', ['error' => $e->getMessage()]);
 
@@ -5611,7 +5746,7 @@ data: '.json_encode([
         }
 
         try {
-            $clarification = (new ClarificationBuilder($this->planner, $this->assortment))->forMisunderstood($query, $previousQuery);
+            $clarification = (new ClarificationBuilder($this->planner, $this->assortment, $this->llm))->forMisunderstood($query, $previousQuery);
         } catch (\Throwable $e) {
             Log::warning('Не удалось составить варианты к отказу', ['error' => $e->getMessage()]);
 
@@ -5630,7 +5765,7 @@ data: '.json_encode([
      *
      * @return array{0: string, 1: array{question: string, options: list<string>}|null}
      */
-    private function missingEntityAnswer(string $name, string $query): array
+    private function missingEntityAnswer(string $name, string $query, ?User $user = null): array
     {
         $unknownNumber = $this->planner->unknownStoreNumber($query);
 
@@ -5656,6 +5791,18 @@ data: '.json_encode([
         // отказ «нет ни товара, ни категории» про него ввёл бы в заблуждение.
         if (preg_match('/магазин(?:[уеа]|ом)?\s+[«"]?'.preg_quote($name, '/').'/iu', $query) === 1) {
             return [$this->storeNotFound($name), null];
+        }
+
+        // Одно слово строчными — это товар: отвечается так же, как проверкой наличия, без похожих по написанию категорий.
+        if (config('chat.absent_product_check', true) && preg_match('/^[\p{Ll}\-]{4,}$/u', $name) === 1 && preg_match('/категори/iu', $query) !== 1) {
+            try {
+                return [CategoryScope::run(
+                    CategoryScope::forUser($user),
+                    fn (): string => app(AbsentProductCheck::class, ['llm' => $this->llm])->notFoundFor($query, $name),
+                ), null];
+            } catch (\Throwable $e) {
+                Log::warning('Проверка наличия товара не выполнена', ['error' => mb_substr($e->getMessage(), 0, 160)]);
+            }
         }
 
         $plain = $this->entityNotFound($name);
@@ -6432,6 +6579,181 @@ data: '.json_encode([
     }
 
     /**
+     * Как определены марка и вкус — строкой в ответах, где по ним построен рейтинг.
+     *
+     * Полей марки и вкуса в витрине нет: они читаются из наименования. Инструмент просит назвать это в ответе,
+     * но модель просьбу то выполняет, то нет, а от правила зависит, как читать рейтинг: одна марка в двух
+     * написаниях в нём стоит дважды, а «Яблоко-Малина» засчитано одному вкусу.
+     *
+     * @param  array<int, ToolCall>  $toolCalls
+     */
+    private function withPropertyRuleNotes(string $answer, array $toolCalls): string
+    {
+        $rules = [
+            'brand' => [
+                'Как определена марка',
+                'отдельного поля марки в данных нет — она читается из наименования: из кавычек, а без них из слов между видом товара и размером '
+                    .'(«Сок Добрый 1л» — «Добрый»). Это правило по порядку слов, а не справочник: одна марка, записанная латиницей и кириллицей, может стоять в рейтинге дважды, '
+                    .'а в марку иногда попадает слово из названия товара.',
+            ],
+            'flavour' => [
+                'Как определён вкус',
+                'отдельного поля вкуса в данных нет — он ищется в наименовании по словарю вкусов. Если в названии несколько вкусов («Яблоко-Малина»), '
+                    .'товар учитывается один раз, по первому найденному в словаре; названия без вкуса из словаря в рейтинг не входят.',
+            ],
+        ];
+
+        foreach ($rules as $attribute => [$title, $text]) {
+            if (! $this->attributeRankingWasBuilt($toolCalls, $attribute) || mb_stripos($answer, mb_strtolower($title)) !== false) {
+                continue;
+            }
+
+            $answer = rtrim($answer)."\n\n*".$title.':* '.$text;
+        }
+
+        return $answer;
+    }
+
+    /**
+     * @param  array<int, ToolCall>  $toolCalls
+     */
+    private function attributeRankingWasBuilt(array $toolCalls, string $attribute): bool
+    {
+        foreach ($toolCalls as $call) {
+            if ($call->name === 'analyze_product_attributes'
+                && in_array($attribute, array_map('strval', (array) ($call->arguments['attributes'] ?? [])), true)
+                && is_array($call->result) && ($call->result['success'] ?? false) === true
+                && ($call->result['data']['found'] ?? false) === true) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Дополнения к ответу по загруженному файлу, которые не должны зависеть от памяти модели:
+     * недостающие строки рейтинга и оговорка о слове «мало». Для витрины то же делают
+     * withCompleteRanking() и план «двумя способами» — у файла планировщика нет.
+     *
+     * @param  array<int, ToolCall>  $toolCalls
+     */
+    private function withFileNotes(string $answer, array $toolCalls, string $query, ?User $user): string
+    {
+        if ($user === null || ! app(ActiveSourceResolver::class)->hasActiveDataset($user)) {
+            return $answer;
+        }
+
+        $data = null;
+        $arguments = [];
+
+        foreach (array_reverse($toolCalls) as $call) {
+            if ($call->name === 'query_uploaded_file' && is_array($call->result) && ($call->result['success'] ?? false) === true
+                && is_array($call->result['data']['rows'] ?? null) && $call->result['data']['rows'] !== []) {
+                $data = (array) $call->result['data'];
+                $arguments = (array) $call->arguments;
+
+                break;
+            }
+        }
+
+        if ($data === null) {
+            return $answer;
+        }
+
+        return $this->withFileLowSalesNote($this->withCompleteFileRanking($answer, $data, $arguments), $data, $arguments, $query);
+    }
+
+    /**
+     * «Топ 5 магазинов» с тремя строками в тексте: недостающие строки берутся из данных инструмента.
+     *
+     * @param  array<string, mixed>  $data
+     * @param  array<string, mixed>  $arguments
+     */
+    private function withCompleteFileRanking(string $answer, array $data, array $arguments): string
+    {
+        $dimensions = array_values((array) ($arguments['dimensions'] ?? []));
+        $rows = array_values((array) ($data['rows'] ?? []));
+        $limit = (int) ($arguments['limit'] ?? 0);
+
+        if (count($dimensions) !== 1 || $limit < 2 || $limit > 10 || count($rows) !== $limit) {
+            return $answer;
+        }
+
+        $first = (array) $rows[0];
+        $labels = (array) ($data['field_labels'] ?? []);
+        $measureKeys = array_values(array_filter(array_keys($first), static fn (mixed $key): bool => isset($labels[$key]) && preg_match('/^(?:sum|avg|min|max|count)_/', (string) $key) === 1));
+        $dimensionKey = array_values(array_diff(array_keys($first), $measureKeys))[0] ?? null;
+
+        if ($measureKeys === [] || $dimensionKey === null) {
+            return $answer;
+        }
+
+        $names = array_map(static fn (mixed $row): string => (string) (((array) $row)[$dimensionKey] ?? ''), $rows);
+
+        if (in_array('', $names, true) || array_filter($names, static fn (string $name): bool => mb_stripos($answer, $name) === false) === []) {
+            return $answer;
+        }
+
+        $lines = [];
+
+        foreach ($rows as $index => $row) {
+            $values = array_map(
+                static fn (string $key): string => number_format((float) (((array) $row)[$key] ?? 0), str_starts_with($key, 'count_') ? 0 : 2, ',', ' '),
+                $measureKeys,
+            );
+            $lines[] = sprintf('%d. %s — %s', $index + 1, $names[$index], implode('; ', $values));
+        }
+
+        $heading = implode(' / ', array_map(static fn (string $key): string => (string) $labels[$key], $measureKeys));
+
+        return rtrim($answer)."\n\n*Полный список ({$limit}) — {$heading}:*\n".implode("\n", $lines);
+    }
+
+    /**
+     * Список «что продаётся мало» по файлу: какой показатель стал мерой, говорит код, а не модель.
+     *
+     * «Мало» без названного показателя — это и штуки, и выручка, и списки у них разные. Для витрины
+     * планировщик считает оба; у файла считается один, и читатель должен знать, который.
+     *
+     * @param  array<string, mixed>  $data
+     * @param  array<string, mixed>  $arguments
+     */
+    private function withFileLowSalesNote(string $answer, array $data, array $arguments, string $query): string
+    {
+        $q = mb_strtolower($query);
+
+        if (! QueryPlanner::asksWhatSellsLittle($q)
+            || preg_match('/(?<![\p{L}])(?:выручк|оборот|марж|прибыл|штук|единиц|количеств|сумм)/u', $q) === 1
+            || ($arguments['order_direction'] ?? 'desc') !== 'asc'
+            || mb_stripos($answer, 'слово «мало»') !== false) {
+            return $answer;
+        }
+
+        $labels = (array) ($data['field_labels'] ?? []);
+        $first = (array) (((array) $data['rows'])[0] ?? []);
+        $measureKeys = array_values(array_filter(array_keys($first), static fn (mixed $key): bool => isset($labels[$key]) && preg_match('/^(?:sum|avg|min|max|count)_/', (string) $key) === 1));
+
+        if ($measureKeys === []) {
+            return $answer;
+        }
+
+        $requested = mb_strtolower((string) ($arguments['order_by'] ?? ''));
+        $orderKey = $measureKeys[0];
+
+        foreach ($measureKeys as $key) {
+            if ($requested !== '' && (str_contains(mb_strtolower((string) $key), $requested) || str_contains(mb_strtolower((string) $labels[$key]), $requested))) {
+                $orderKey = $key;
+
+                break;
+            }
+        }
+
+        return rtrim($answer)."\n\n*Слово «мало» в вопросе не определено: список выше упорядочен по показателю «{$labels[$orderKey]}». "
+            .'По другому показателю (например, по выручке или по количеству) порядок может быть иным — уточните, и я посчитаю.*';
+    }
+
+    /**
      * Рейтинг из названного числа позиций — целиком, если модель назвала не все.
      *
      * На «топ 5 товаров по выручке» живая модель перечисляла две строки и добавляла общий итог:
@@ -6457,6 +6779,12 @@ data: '.json_encode([
             }
 
             $dimension = (string) $dimensions[0];
+
+            // Тот же перечень с литрами, упаковкой или килограммами допишется в конце ответа.
+            if (($data['appendix_lists_products'] ?? false) === true && in_array($dimension, ['product_name', 'category'], true)) {
+                continue;
+            }
+
             $measure = (string) array_key_first((array) ($data['measures'] ?? []));
             $labels = array_map(static fn (mixed $row): string => (string) ($row[$dimension] ?? ''), $rows);
 
@@ -6677,7 +7005,16 @@ data: '.json_encode([
             // с хотя бы одной буквой; диапазон «10-15» и дата идентификаторами не являются.
             // Число, слитное с единицей («2,145л», «500мл», «3кг»), — часть названия товара: «2,145» читалось как «две тысячи
             // сто сорок пять» и название выходило с объёмом «2 145,000л».
-            '/(?<![\w-])(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+(?![\w-])|(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])|\w+:\/\/\S+|\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}:\d{2}(?::\d{2})?|(?<![\d.,])\d+(?:[.,]\d+)?(?=\p{L})/u',
+            '/(?<![\w-])(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+(?![\w-])|(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])|\w+:\/\/\S+|\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}:\d{2}(?::\d{2})?|'
+            // Число с нулём впереди — не величина: код («00000007683») или дата без года («02.11»).
+            .'(?<![\d.,])(?<!\d[ \x{00A0}\x{202F}])0\d+(?:\.\d{2}(?![\d.]))?|'
+            // Дата без года с 10-го по 31-е: узнаётся по соседству — «с 30.11», «30.11–04.12», «16.11: …» в начале строки.
+            .'(?<![\d.,])(?:[12]\d|3[01])\.(?:0[1-9]|1[0-2])(?=\s*[–—-]\s*\d{1,2}\.\d{1,2}(?![\d%]))|'
+            .'(?<!\p{L})(?:с|С|по|По|неделя|неделе|неделю|недели)\s+\K(?:[12]\d|3[01])\.(?:0[1-9]|1[0-2])(?![.,]?\d)(?!\s*(?:%|TJS|RUB|сомони|руб|₽))|'
+            .'^[\s>*•-]*\K(?:[12]\d|3[01])\.(?:0[1-9]|1[0-2])(?=\s*[:—–])|'
+            // Вторая дата перечня: «недели с 26.10 и 30.11».
+            .'(?<=\d\d\.\d\d и |\d\d\.\d\d, )(?:[12]\d|3[01])\.(?:0[1-9]|1[0-2])(?![.,]?\d)(?!\s*(?:%|TJS|RUB|сомони|руб|₽))|'
+            .'(?<![\d.,])\d+(?:[.,]\d+)?(?=\p{L})/um',
             static function (array $match) use (&$dates): string {
                 $key = "\x00d".count($dates)."\x00";
                 $dates[$key] = $match[0];

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Tests\Feature;
 
+use App\DTO\ToolCall;
+use App\Services\Charts\ChartSpecBuilder;
 use App\Services\Tools\AttributeAnalysisTool;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
@@ -48,6 +50,13 @@ class AttributeAnalysisToolTest extends TestCase
 
             if (str_contains($sql, 'max(updated_at) AS updated_at')) {
                 return Http::response(json_encode(['updated_at' => '2026-08-09 03:15:00'], JSON_THROW_ON_ERROR));
+            }
+
+            if (str_contains($sql, 'AS category_name')) {
+                return Http::response(implode("\n", array_map(
+                    static fn (string $name): string => json_encode(['category_name' => $name], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                    ['Йогурт густой', 'Сок т/п', 'Сок п/б', 'Соковыжималки'],
+                )));
             }
 
             if (str_contains($sql, 'any(product_name) AS item_name')) {
@@ -358,17 +367,18 @@ class AttributeAnalysisToolTest extends TestCase
     /**
      * Один измеренный признак — не рейтинг.
      *
-     * У воды нет ни вкуса в наименовании, ни упаковки: измеряется только
-     * объём. Сказать «объём объясняет столько-то» можно, «объём важнее
-     * вкуса» — нельзя, потому что вкус не измерен вовсе.
+     * У воды нет ни вкуса в наименовании, ни упаковки, а слово после размера —
+     * не марка (марка стоит до размера), поэтому измеряется только объём.
+     * Сказать «объём объясняет столько-то» можно, «объём важнее вкуса» — нельзя,
+     * потому что вкус не измерен вовсе.
      */
     public function test_a_single_measured_property_is_not_called_the_most_important(): void
     {
         $catalog = [];
 
-        foreach (['Родник', 'Ключ', 'Исток', 'Криница'] as $index => $brand) {
-            $catalog[] = ['Вода '.$brand.' 0,5 л', 10000.0 + $index * 1000];
-            $catalog[] = ['Вода '.$brand.' 1,5 л', 90000.0 + $index * 5000];
+        foreach (['Родник', 'Ключ', 'Исток', 'Криница'] as $index => $variant) {
+            $catalog[] = ['Вода 0,5 л '.$variant, 10000.0 + $index * 1000];
+            $catalog[] = ['Вода 1,5 л '.$variant, 90000.0 + $index * 5000];
         }
 
         $this->fakeClickHouse($this->rows($catalog));
@@ -411,6 +421,171 @@ class AttributeAnalysisToolTest extends TestCase
 
         $this->assertStringContainsString('не исследование поведения покупателей', $caveats);
         $this->assertStringContainsString('не означает причины', $caveats);
+    }
+
+    /**
+     * «Соки» — это категории соков, а не всё, где в названии есть «сок».
+     */
+    public function test_a_word_naming_categories_selects_by_category(): void
+    {
+        $queries = [];
+        Http::fake(function (Request $request) use (&$queries) {
+            $sql = $request->body();
+            $queries[] = $sql;
+
+            if (str_contains($sql, 'AS category_name')) {
+                return Http::response(implode("\n", array_map(
+                    static fn (string $name): string => json_encode(['category_name' => $name], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                    ['Йогурт густой', 'Сок т/п', 'Сок п/б', 'Соковыжималки'],
+                )));
+            }
+
+            if (str_contains($sql, 'any(product_name) AS item_name')) {
+                return Http::response(json_encode($this->rows([['Сок Заря Яблоко 1 л', 500.0]])[0], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+            }
+
+            return Http::response('');
+        });
+
+        $data = $this->tool()->execute(['query' => 'соки'])['data'];
+
+        $this->assertSame(['Сок т/п', 'Сок п/б'], $data['selected_categories']);
+        $this->assertStringContainsString('Отобраны товары категорий: «Сок т/п», «Сок п/б»', $data['conclusion']);
+
+        $products = implode(' ', array_filter($queries, static fn (string $sql): bool => str_contains($sql, 'AS item_name')));
+        $this->assertStringContainsString('Сок т/п', $products);
+        $this->assertStringNotContainsString('product_name,', str_replace('any(product_name)', '', $products));
+    }
+
+    /**
+     * Слово «сок» в справочнике — несколько категорий, и ответ должен сказать, какие и сколько на каждую приходится.
+     *
+     * Раньше они лишь перечислялись в выводе, и пользователь не видел, что «сок» — это четыре отдельные категории.
+     */
+    public function test_a_group_made_of_several_categories_is_broken_down_by_category(): void
+    {
+        $this->fakeClickHouse($this->categorisedJuices());
+
+        $data = $this->tool()->execute(['query' => 'соки', 'attributes' => ['brand']])['data'];
+
+        $breakdown = array_column($data['category_breakdown'], null, 'category');
+
+        $this->assertSame(['Сок т/п', 'Сок п/б'], array_column($data['category_breakdown'], 'category'));
+        $this->assertSame(3, $breakdown['Сок т/п']['skus']);
+        $this->assertSame(1000.0, $breakdown['Сок т/п']['value']);
+        $this->assertSame(62.5, $breakdown['Сок т/п']['share_percent']);
+        $this->assertSame(37.5, $breakdown['Сок п/б']['share_percent']);
+        $this->assertStringContainsString('несколько отдельных категорий (2)', $data['conclusion']);
+        $this->assertStringContainsString('сокращения упаковки', $data['conclusion']);
+    }
+
+    /**
+     * Марка без кавычек читается по порядку слов «вид, марка, размер» — иначе «какие бренды соков» не имел ответа.
+     */
+    public function test_a_brand_without_quotes_is_read_from_the_word_order(): void
+    {
+        $this->fakeClickHouse($this->categorisedJuices());
+
+        $data = $this->tool()->execute(['query' => 'соки', 'attributes' => ['brand']])['data'];
+
+        $this->assertSame('Добрый', $data['value_ranking'][0]['value']);
+        $this->assertSame(
+            ['Добрый', 'Нури Зулол', 'Palma'],
+            array_column($data['value_ranking'], 'value'),
+        );
+        $this->assertStringContainsString('порядку слов', implode(' ', $data['caveats']));
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    private function categorisedJuices(): array
+    {
+        $catalog = [
+            ['Сок Добрый 1л Яблочный т/п', 'Сок т/п', 500.0],
+            ['Сок Добрый 1л Мультифрукт т/п', 'Сок т/п', 300.0],
+            ['Сок Palma 200мл Манго т/п', 'Сок т/п', 200.0],
+            ['Сок Нури Зулол 1л Вишневый п/б', 'Сок п/б', 400.0],
+            ['Сок Нури Зулол 1л Яблочный п/б', 'Сок п/б', 200.0],
+        ];
+
+        return array_map(static fn (array $row, int $index): array => [
+            'sku' => sprintf('J-%03d', $index + 1),
+            'item_name' => $row[0],
+            'item_category' => $row[1],
+            'total_revenue' => $row[2],
+            'total_quantity' => $row[2] / 100,
+            'orders_count' => 10,
+        ], $catalog, array_keys($catalog));
+    }
+
+    /**
+     * Спрошено одно свойство — ответ это рейтинг значений с лидером и долей нераспознанного,
+     * а не «выраженного предпочтения не видно».
+     */
+    public function test_a_question_about_one_property_is_answered_with_the_ranking_of_its_values(): void
+    {
+        $this->fakeClickHouse($this->rows([
+            ['Сок Заря яблочный 1 л', 60000.0],
+            ['Сок Ключ яблочный 1 л', 1000.0],
+            ['Сок Заря персиковый 1 л', 20000.0],
+            ['Сок Ключ персиковый 1 л', 900.0],
+            ['Сок Заря вишнёвый 1 л', 15000.0],
+            ['Сок Ключ вишнёвый 1 л', 800.0],
+            ['Сок Заря манго 1 л', 14000.0],
+            ['Сок Ключ манго 1 л', 700.0],
+            ['Сок Заря в ассортименте 1 л', 5000.0],
+        ]));
+
+        $data = $this->tool()->execute(['query' => 'сок', 'attributes' => ['flavour']])['data'];
+
+        $this->assertStringContainsString('1) «яблоко»', $data['conclusion']);
+        $this->assertStringContainsString('Лидер — «яблоко»', $data['conclusion']);
+        $this->assertStringContainsString('в рейтинг они не входят', $data['conclusion']);
+        $this->assertStringNotContainsString('говорить о выраженном предпочтении нельзя', $data['conclusion']);
+        $this->assertNull($data['attributes'][0]['explains_percent']);
+        $this->assertSame([], $data['measured_attributes']);
+    }
+
+    /**
+     * Живой ответ «какие вкусы соков предпочитают»: текст — рейтинг вкусов, а на графике стояли «сок», «т/п», «200мл»,
+     * «добрый» с числом товаров — сборщик брал служебные слова названий (top_products в таком ответе пуст).
+     */
+    public function test_the_chart_of_a_single_property_answer_shows_its_values_not_name_words(): void
+    {
+        $this->fakeClickHouse($this->rows([
+            ['Сок Заря яблочный 1 л', 60000.0],
+            ['Сок Ключ яблочный 1 л', 1000.0],
+            ['Сок Заря персиковый 1 л', 20000.0],
+            ['Сок Ключ персиковый 1 л', 900.0],
+            ['Сок Заря вишнёвый 1 л', 15000.0],
+            ['Сок Ключ вишнёвый 1 л', 800.0],
+            ['Сок Заря манго 1 л', 14000.0],
+            ['Сок Ключ манго 1 л', 700.0],
+        ]));
+
+        $result = $this->tool()->execute(['query' => 'сок', 'attributes' => ['flavour']]);
+        $data = $result['data'];
+
+        $this->assertSame('value_ranking', $data['chart_rows']);
+        $this->assertSame('value', $data['chart_label']);
+        $this->assertSame(['яблоко', 'персик', 'вишня', 'манго'], array_column($data['value_ranking'], 'value'));
+        $this->assertArrayNotHasKey('all_values', $data['attributes'][0]);
+
+        $spec = (new ChartSpecBuilder)->build([new ToolCall('1', 'analyze_product_attributes', [], $result)]);
+
+        $this->assertSame(['яблоко', 'персик', 'вишня', 'манго'], $spec['labels']);
+        $this->assertNotContains('сок', $spec['labels']);
+    }
+
+    public function test_the_chart_rows_stay_the_products_when_several_properties_are_analysed(): void
+    {
+        $this->fakeClickHouse($this->lemonades());
+
+        $data = $this->tool()->execute(['query' => 'лимонад'])['data'];
+
+        $this->assertSame('top_products', $data['chart_rows']);
+        $this->assertSame([], $data['value_ranking']);
     }
 
     public function test_it_fails_loudly_when_the_data_mart_is_down(): void
