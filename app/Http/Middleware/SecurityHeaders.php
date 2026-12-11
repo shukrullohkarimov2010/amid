@@ -15,6 +15,8 @@ use Symfony\Component\HttpFoundation\Response;
  * Apache, OSPanel), и тогда страница уходит без защиты от встраивания в чужой кадр и подмены типа файла.
  * Заголовки, уже выставленные выше по цепочке, не перезаписываются.
  *
+ * Микрофон разрешён только самому сайту: он нужен голосовому вводу чата. Камера и геолокация закрыты совсем.
+ *
  * Content-Security-Policy здесь намеренно нет: страница чата несёт скрипты прямо в разметке, и политика
  * без 'unsafe-inline' её сломает. Политика остаётся на уровне nginx, где её видно и можно настроить.
  */
@@ -28,7 +30,7 @@ final class SecurityHeaders
             'X-Content-Type-Options' => 'nosniff',
             'X-Frame-Options' => 'SAMEORIGIN',
             'Referrer-Policy' => 'strict-origin-when-cross-origin',
-            'Permissions-Policy' => 'geolocation=(), microphone=(), camera=()',
+            'Permissions-Policy' => 'geolocation=(), microphone=(self), camera=()',
         ];
 
         // HSTS только по защищённому соединению: по http он ничего не значит, а на локальной

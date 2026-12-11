@@ -183,6 +183,10 @@
                     required
                 ></textarea>
                 <span id="character-count" class="char-count" aria-hidden="true">0</span>
+                {{-- Голосовой ввод: кнопка скрыта, пока скрипт не убедится, что браузер умеет распознавать речь. --}}
+                <button id="mic-button" type="button" class="chat-mic-btn" hidden aria-pressed="false" aria-label="Голосовой ввод" title="Голосовой ввод">
+                    <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M12 15a3 3 0 003-3V6a3 3 0 10-6 0v6a3 3 0 003 3z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M18 11.5a6 6 0 01-12 0M12 17.5V21"/></svg>
+                </button>
                 <button id="send-button" type="submit" class="chat-send-btn" data-empty="true" aria-label="Отправить сообщение" title="Отправить (Enter)">
                     <svg class="h-[18px] w-[18px]" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.4" d="M12 19V5m-6 6l6-6 6 6"/></svg>
                 </button>
@@ -321,6 +325,8 @@
             const csrfToken = () => document.querySelector('meta[name="csrf-token"]').content;
             // Закрывает историю на узком экране; настоящая версия задана там, где живёт состояние панели.
             let closeSidebarOnNarrowScreen = () => {};
+            // Голосовой ввод подключается, когда загрузятся модули страницы (см. mountVoiceInput ниже).
+            let voiceInput = null;
 
             const elements = {
                 messages: document.getElementById('chat-messages'), form: document.getElementById('chat-form'),
@@ -1760,6 +1766,7 @@
                 elements.send.title = loading ? 'Остановить ответ' : 'Отправить (Enter)';
                 elements.send.dataset.empty = loading ? 'false' : (elements.input.value.trim() === '' ? 'true' : 'false');
                 elements.input.disabled = loading;
+                voiceInput?.setDisabled(loading);
                 syncBranchButtons();
 
                 // Пока идёт ответ, пустая панель «Показатели» занята заготовкой-скелетоном; готовые
@@ -2121,6 +2128,8 @@
                 event.preventDefault();
                 const query = elements.input.value.trim();
                 if (!query || isSending) return;
+                // Запоздавший результат распознавания не должен вписаться в уже очищенное поле.
+                voiceInput?.cancel();
                 // Подсказки прежнего ответа снимаются сразу: они относились
                 // к нему, а разговор уже пошёл дальше.
                 clearSuggestions();
@@ -2129,6 +2138,24 @@
                 sendStream(query);
             });
             elements.input.addEventListener('input', autoResize);
+
+            // Модули страницы подключаются отложенно, позже этого скрипта: микрофон встаёт на место, когда они готовы.
+            const mountVoiceInput = () => {
+                const button = document.getElementById('mic-button');
+                if (!button || typeof window.createChatVoiceInput !== 'function') return;
+
+                voiceInput = window.createChatVoiceInput({
+                    input: elements.input,
+                    button,
+                    onStart: () => setError(''),
+                    onError: setError,
+                });
+            };
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', mountVoiceInput);
+            } else {
+                mountVoiceInput();
+            }
 
             // Высота поля считается по ширине колонки. При загрузке страницы колонка ещё
             // не заняла своё место (панель показателей, шрифты), плейсхолдер переносился на

@@ -938,6 +938,29 @@
     .chat-send-btn.sending {
         @apply animate-pulse bg-brand-500;
     }
+
+    /* Голосовой ввод: спокойный кружок рядом с отправкой; пока идёт запись — красный и пульсирует. */
+    .chat-mic-btn {
+        @apply grid h-10 w-10 flex-none place-items-center rounded-full bg-transparent text-graphite-500 transition-all duration-200 hover:bg-graphite-100 hover:text-graphite-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40 active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent;
+    }
+
+    .chat-mic-btn[hidden] {
+        display: none;
+    }
+
+    .chat-mic-btn.is-listening {
+        @apply bg-rose-50 text-rose-600 hover:bg-rose-100 hover:text-rose-700;
+        animation: chat-mic-pulse 1.4s ease-out infinite;
+    }
+
+    @keyframes chat-mic-pulse {
+        0% { box-shadow: 0 0 0 0 rgba(244, 63, 94, .35); }
+        100% { box-shadow: 0 0 0 12px rgba(244, 63, 94, 0); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        .chat-mic-btn.is-listening { animation: none; }
+    }
     /* Connection dot */
     .connection-dot {
         @apply inline-block h-1.5 w-1.5 rounded-full;
