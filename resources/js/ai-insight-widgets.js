@@ -15,6 +15,7 @@ import {
     amount, axisNumber, color, compact, el, frame, isDark, percent, plural,
     sequentialColor, sequentialInk, show, STATUS, svgEl, theme,
 } from './ai-viz-core';
+import { createPager, rangeLabel } from './ai-table-pager';
 
 /**
  * Опорная линия на графике: порог, среднее, медиана.
@@ -131,16 +132,23 @@ function pareto(spec) {
     const canvas = canvasBox(box);
     const t = theme();
 
+    // Сто столбцов с подписями не читаются: позиции показываются страницами. Накопленная доля считалась сервером
+    // по всем позициям, поэтому на каждой странице кривая — тот же кусок той же кривой.
+    const size = Math.max(1, Number(spec.page_size) || 20);
+    const pages = Math.max(1, Math.ceil(spec.items.length / size));
+    const pageItems = (page) => spec.items.slice((page - 1) * size, page * size);
+    const first = pageItems(1);
+
     // Столбцы и накопленная кривая — обе в процентах, поэтому живут на одной
     // оси. Вторая ось дала бы «связь», задаваемую масштабом, а не данными.
-    new Chart(canvas.getContext('2d'), {
+    const chart = new Chart(canvas.getContext('2d'), {
         data: {
-            labels: spec.items.map((item) => item.label),
+            labels: first.map((item) => item.label),
             datasets: [
                 {
                     type: 'bar',
                     label: 'Доля позиции, %',
-                    data: spec.items.map((item) => item.share_percent),
+                    data: first.map((item) => item.share_percent),
                     backgroundColor: color(0).line,
                     borderRadius: 4,
                     borderSkipped: 'start',
@@ -149,7 +157,7 @@ function pareto(spec) {
                 {
                     type: 'line',
                     label: 'Накопленная доля, %',
-                    data: spec.items.map((item) => item.cumulative_percent),
+                    data: first.map((item) => item.cumulative_percent),
                     borderColor: color(1).line,
                     borderWidth: 2,
                     pointRadius: 3,
@@ -195,16 +203,46 @@ function pareto(spec) {
                         },
                     },
                 },
-                y: { ...options().scales.y, max: 100, ticks: { ...options().scales.y.ticks, callback: (v) => `${v} %` } },
+                // Доля — от нуля до ста: без нижней границы ось уходила в минус из-за одного отрицательного значения.
+                y: { ...options().scales.y, min: 0, max: 100, ticks: { ...options().scales.y.ticks, callback: (v) => `${v} %` } },
             },
         },
     });
+
+    if (pages > 1) {
+        const range = el('p', 'ai-widget-note', rangeLabel(1, first.length, spec.items.length));
+        range.setAttribute('role', 'status');
+
+        const pager = createPager({
+            pages,
+            load(page) {
+                const items = pageItems(page);
+
+                chart.data.labels = items.map((item) => item.label);
+                chart.data.datasets[0].data = items.map((item) => item.share_percent);
+                chart.data.datasets[1].data = items.map((item) => item.cumulative_percent);
+                chart.update();
+
+                range.textContent = rangeLabel((page - 1) * size + 1, (page - 1) * size + items.length, spec.items.length);
+                pager.show(page);
+            },
+        });
+
+        pager.element.setAttribute('aria-label', 'Страницы графика');
+        box.append(range, pager.element);
+    }
 
     const positions = plural(spec.covering_items, ['позиция', 'позиции', 'позиций']);
 
     note(box, spec.covering_items > 0
         ? `${spec.threshold} % итога дают ${spec.covering_items} ${positions} из ${spec.items_count}.`
         : `Ни одна группа позиций не набирает ${spec.threshold} % итога — распределение ровное.`);
+
+    if (spec.excluded_items > 0) {
+        const skipped = plural(spec.excluded_items, ['позиция', 'позиции', 'позиций']);
+
+        note(box, `Не учтено ${spec.excluded_items} ${skipped} с отрицательным значением (например, возвраты): доля у них не определена.`);
+    }
 
     return box;
 }

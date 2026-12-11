@@ -74,6 +74,12 @@ final class InsightWidgets
     /** Порог накопленной доли, по которому проходит граница A-группы. */
     private const PARETO_THRESHOLD = 80.0;
 
+    /**
+     * Сколько столбцов Парето показывается на одной странице: сотня столбцов с подписями не читается,
+     * а накопленная кривая считается по всем позициям и на страницах остаётся той же.
+     */
+    private const PARETO_PAGE_SIZE = 20;
+
     /** Сколько показателей сравнения выносится на крупные карточки. */
     private const MAX_COMPARISON_CARDS = 4;
 
@@ -134,13 +140,17 @@ final class InsightWidgets
      */
     private function pareto(array $labels, array $values, string $measure): ?array
     {
-        $total = array_sum($values);
+        // Доля отрицательной позиции (возвраты, сторно) не бывает «долей целого»: она утягивала ось ниже нуля
+        // и ломала накопленную кривую. В расчёт идут позиции от нуля, а сколько отброшено — сообщается в виджете.
+        $nonNegative = array_filter($values, static fn (mixed $value): bool => (float) $value >= 0.0);
+        $excluded = count($values) - count($nonNegative);
+        $total = array_sum($nonNegative);
 
-        if (count($values) < self::MIN_ITEMS_FOR_CONCENTRATION || $total <= 0) {
+        if (count($nonNegative) < self::MIN_ITEMS_FOR_CONCENTRATION || $total <= 0) {
             return null;
         }
 
-        $pairs = $this->sortedPairs($labels, $values);
+        $pairs = $this->sortedPairs($labels, $nonNegative);
         $items = [];
         $running = 0.0;
         $covering = 0;
@@ -168,6 +178,8 @@ final class InsightWidgets
             'items' => $items,
             'covering_items' => $covering,
             'items_count' => count($items),
+            'excluded_items' => $excluded,
+            'page_size' => self::PARETO_PAGE_SIZE,
             'total' => Metrics::round($total, 2),
         ];
     }

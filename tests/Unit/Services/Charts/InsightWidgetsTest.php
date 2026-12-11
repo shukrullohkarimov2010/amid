@@ -71,6 +71,37 @@ class InsightWidgetsTest extends TestCase
         $this->assertSame(100.0, end($shares));
     }
 
+    /**
+     * Отрицательная позиция (возврат) не доля целого: она утягивала ось графика ниже нуля,
+     * а накопленная кривая шла мимо ста процентов.
+     */
+    public function test_pareto_leaves_negative_positions_out_of_the_shares(): void
+    {
+        $widgets = $this->widgets($this->chart([50.0, 30.0, 10.0, 5.0, 5.0, -4.0, -1.0]));
+        $pareto = $widgets['pareto'];
+
+        $this->assertSame(5, $pareto['items_count']);
+        $this->assertSame(2, $pareto['excluded_items']);
+        $this->assertSame(100.0, $pareto['total']);
+        $this->assertSame(100.0, end($pareto['items'])['cumulative_percent']);
+        $this->assertGreaterThanOrEqual(0.0, min(array_column($pareto['items'], 'share_percent')));
+    }
+
+    /**
+     * Сто позиций рисуются страницами: сервер называет размер страницы, а кривая считается по всем позициям сразу.
+     */
+    public function test_pareto_carries_all_items_and_the_page_size_for_paging(): void
+    {
+        $values = array_map(static fn (int $i): float => 1000.0 / $i, range(1, 100));
+        $pareto = $this->widgets($this->chart($values))['pareto'];
+
+        $this->assertCount(100, $pareto['items']);
+        $this->assertSame(100, $pareto['items_count']);
+        $this->assertSame(20, $pareto['page_size']);
+        $this->assertSame(0, $pareto['excluded_items']);
+        $this->assertSame(100.0, end($pareto['items'])['cumulative_percent']);
+    }
+
     public function test_concentration_reports_top_shares_and_the_index(): void
     {
         $widgets = $this->widgets($this->chart([50.0, 50.0, 0.0, 0.0, 0.0]));
