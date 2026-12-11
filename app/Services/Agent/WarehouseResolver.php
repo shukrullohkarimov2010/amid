@@ -342,7 +342,7 @@ final class WarehouseResolver
             return [];
         }
 
-        $q = mb_strtolower($question);
+        $q = self::withNumberedStores(mb_strtolower($question));
         $words = self::questionWords($q);
         $mentionsAPlace = preg_match('/(?<![\p{L}])(?:склад|магазин|гипермаркет|рц|точк|филиал|подразделен)\p{L}*/u', $q) === 1;
 
@@ -513,6 +513,55 @@ final class WarehouseResolver
     }
 
     /**
+     * Порядковые числительные словами, которыми называют номер магазина: «в одиннадцатом магазине», «двадцать первая точка».
+     *
+     * Основа слова → число. Склонение берётся окончанием, поэтому «одиннадцатом», «одиннадцатого» и «одиннадцатый» — одно слово.
+     *
+     * @var array<string, int>
+     */
+    private const ORDINAL_STEMS = [
+        'перв' => 1, 'втор' => 2, 'трет' => 3, 'четвёрт' => 4, 'четверт' => 4, 'пят' => 5, 'шест' => 6, 'седьм' => 7,
+        'восьм' => 8, 'девят' => 9, 'десят' => 10, 'одиннадцат' => 11, 'двенадцат' => 12, 'тринадцат' => 13,
+        'четырнадцат' => 14, 'пятнадцат' => 15, 'шестнадцат' => 16, 'семнадцат' => 17, 'восемнадцат' => 18,
+        'девятнадцат' => 19, 'двадцат' => 20, 'тридцат' => 30, 'сороков' => 40, 'пятидесят' => 50, 'шестидесят' => 60,
+        'семидесят' => 70, 'восьмидесят' => 80, 'девяност' => 90,
+    ];
+
+    /**
+     * Номер магазина словом превращается в цифру: «одиннадцатом магазине» → «11-й магазине».
+     *
+     * Дальше работает прежний разбор «9-й магазин». Число берётся только перед словом «магазин», «склад», «точка»,
+     * «филиал» или «гипермаркет»: «первая закупка магазина» и «второй квартал» остаются как были.
+     */
+    public static function withNumberedStores(string $lowercased): string
+    {
+        // Длинные основы первыми: «пятнадцатом» не должно читаться как «пят…».
+        $keys = array_keys(self::ORDINAL_STEMS);
+        usort($keys, static fn (string $a, string $b): int => mb_strlen($b) <=> mb_strlen($a));
+        $stems = implode('|', array_map(static fn (string $stem): string => preg_quote($stem, '/'), $keys));
+        // Только порядковое окончание: «пятёрочка магазин» — название сети, а не пятый магазин.
+        $ending = '(?:ы[йхм]|ыми|ого|ому|ом|ой|ая|ую|ое|ые|ий|ье\p{L}*|ья|ью)';
+        $place = '(?:магазин|склад|точк|филиал|гипермаркет)\p{L}*';
+
+        // «двадцать первый магазин»: десяток и единица.
+        $compound = (string) preg_replace_callback(
+            '/(?<![\p{L}])(двадцать|тридцать)\s+('.$stems.')'.$ending.'\s+(?='.$place.')/u',
+            static function (array $match): string {
+                $units = self::ORDINAL_STEMS[$match[2]];
+
+                return $units <= 9 ? (($match[1] === 'двадцать' ? 20 : 30) + $units).'-й ' : $match[0];
+            },
+            $lowercased,
+        );
+
+        return (string) preg_replace_callback(
+            '/(?<![\p{L}\d])('.$stems.')'.$ending.'\s+(?='.$place.')/u',
+            static fn (array $match): string => self::ORDINAL_STEMS[$match[1]].'-й ',
+            $compound,
+        );
+    }
+
+    /**
      * Слова вопроса для поиска магазина: латиница переписана кириллицей — «amid9», «Shelkokombinat».
      *
      * Названия магазинов в справочнике кириллические, а сотрудники пишут и латиницей. Берётся самое вероятное
@@ -613,7 +662,20 @@ final class WarehouseResolver
             return null;
         }
 
-        preg_match_all('/[\p{L}]+|\d+/u', mb_strtolower($question), $matches, PREG_OFFSET_CAPTURE);
+        $lowered = self::withNumberedStores(mb_strtolower($question));
+
+        // «В 40-м магазине», «в сороковом магазине»: номер перед словом «магазин». Такого номера в справочнике нет — отбор
+        // не построить, и вопрос не должен уйти итогом по всей сети.
+        if (preg_match('/(?<![\p{L}\d])(\d{1,3})-(?:й|го|му|м|ом|ый|ой|я|ю|е)\s+(?:магазин|точк|филиал)\p{L}*/u', $lowered, $ordinal) === 1
+            && ! isset($numbers[ltrim($ordinal[1], '0')])) {
+            return [
+                'phrase' => $ordinal[0],
+                'number' => $ordinal[1],
+                'similar' => array_slice(self::storesLike($ordinal[1], $numbers, $warehouses), 0, 3),
+            ];
+        }
+
+        preg_match_all('/[\p{L}]+|\d+/u', $lowered, $matches, PREG_OFFSET_CAPTURE);
         $written = array_column($matches[0], 0);
         $words = array_map(self::cyrillicSpelling(...), $written);
 
@@ -637,29 +699,42 @@ final class WarehouseResolver
             $end = $matches[0][$index + 1][1] + strlen($next);
 
             // «Амид 99%», «амид 99,5» — это крепость или доля, а не номер.
-            if (preg_match('/^\s*[%.,]\s*\d|^\s*%/u', substr(mb_strtolower($question), $end)) === 1
+            if (preg_match('/^\s*[%.,]\s*\d|^\s*%/u', substr($lowered, $end)) === 1
                 || preg_match($notANumberOfStores, $words[$index + 2] ?? '') === 1) {
                 continue;
             }
 
-            $similar = $numbers;
-            uksort($similar, static fn (int|string $a, int|string $b): int => [EditDistance::between((string) $a, $next), abs((int) $a - (int) $next)]
-                <=> [EditDistance::between((string) $b, $next), abs((int) $b - (int) $next)]);
-
-            // Число из названия района («31 мкр.») называет магазин вернее, чем похожий номер.
-            $byDistrict = array_values(array_filter($warehouses, static fn (string $name): bool => preg_match('/\(\D*'.(int) $next.'(?!\d)/u', $name) === 1));
-            $similar = array_values(array_unique([...$byDistrict, ...array_values($similar)]));
+            $similar = self::storesLike($next, $numbers, $warehouses);
 
             $start = $matches[0][$index][1];
 
             return [
-                'phrase' => substr(mb_strtolower($question), $start, $end - $start),
+                'phrase' => substr($lowered, $start, $end - $start),
                 'number' => $next,
                 'similar' => array_slice($similar, 0, 3),
             ];
         }
 
         return null;
+    }
+
+    /**
+     * Похожие на названный номер магазины: ближайшие по написанию номера, а магазин с этим числом в названии района — первым.
+     *
+     * @param  array<int|string, string>  $numbers  номер → название
+     * @param  list<string>  $warehouses
+     * @return list<string>
+     */
+    private static function storesLike(string $next, array $numbers, array $warehouses): array
+    {
+        $similar = $numbers;
+        uksort($similar, static fn (int|string $a, int|string $b): int => [EditDistance::between((string) $a, $next), abs((int) $a - (int) $next)]
+            <=> [EditDistance::between((string) $b, $next), abs((int) $b - (int) $next)]);
+
+        // Число из названия района («31 мкр.») называет магазин вернее, чем похожий номер.
+        $byDistrict = array_values(array_filter($warehouses, static fn (string $name): bool => preg_match('/\(\D*'.(int) $next.'(?!\d)/u', $name) === 1));
+
+        return array_values(array_unique([...$byDistrict, ...array_values($similar)]));
     }
 
     /**

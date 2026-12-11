@@ -1146,6 +1146,7 @@ final class QueryPlanner
         }
 
         $query = $this->withHalvesSpelledOut($query);
+        $query = $this->withRelativeMonthsNamed($query);
 
         // «Сколько чеков было вчера и какой средний чек»: вторая половина с вопросительным словом читалась отдельным
         // вопросом и брала девяносто дней вместо названного дня. Без слова «какой» это один вопрос о двух показателях.
@@ -1290,6 +1291,18 @@ final class QueryPlanner
 
             $clausePlans = $this->planClause($clause);
 
+            // «…и по каким магазинам больше всего» после вопроса о продажах товара: это тот же вопрос в разрезе магазинов, а не
+            // справочник магазинов по площади. Свойств магазина (площадь, город, формат) в части нет — значит, это разрез.
+            if ($plans !== [] && count($clausePlans) === 1 && $clausePlans[0]->tool === 'store_directory'
+                && $this->measure($clause) === null
+                && ! $this->hasAny($clause, ['площад', 'город', 'формат', 'адрес', 'открыт', 'работает', 'мкр', 'сотрудник', 'персонал', 'аренд', 'кв. м', 'кв м'])) {
+                $continued = $this->planFollowingClause($clause, $plans[count($plans) - 1], $previousClause ?? '');
+
+                if ($continued !== [] && $continued[0]->tool !== 'store_directory') {
+                    $clausePlans = $continued;
+                }
+            }
+
             // Часть фразы без собственного плана («сколько осталось», «по складам») продолжает
             // предыдущую: предмет и показатель берутся оттуда. Прежде такая часть пропадала вместе
             // со второй половиной вопроса.
@@ -1304,6 +1317,7 @@ final class QueryPlanner
             }
 
             foreach ($clausePlans as $plan) {
+                $plan = $this->withSharedWindow($plan, $clause, $query);
                 $plan = $this->namingDepartments(
                     $this->forAudience(
                         $this->withExactProduct($this->withShareOfWhole($this->withProductGroup($this->withNamedWarehouse($this->withExplicitPeriod($plan, $this->periodSourceFor($clause, $query)), $query), $query), $query), $query),
@@ -1366,6 +1380,58 @@ final class QueryPlanner
         }
 
         return $plans;
+    }
+
+    /**
+     * Окно времени, названное в вопросе один раз, действует на все его части.
+     *
+     * «Какой средний чек вчера? И сколько было чеков» — вторая часть периода не называет и брала тридцать дней: рядом
+     * в ответе стояли «чеков вчера» и «чеков за месяц» под одним словом. Окно переносится, только когда весь вопрос
+     * называет ровно одно окно, а часть своего не называет: два разных окна в одной фразе — это сравнение, и угадывать,
+     * какое из них относится к третьей части, нельзя.
+     */
+    private function withSharedWindow(QueryPlan $plan, string $clause, string $query): QueryPlan
+    {
+        $current = $plan->arguments['period'] ?? null;
+
+        // Осознанный период плана (рейтинг лет, окно сравнения) остаётся. «За всё время» по умолчанию осознанным не считается:
+        // закупки по умолчанию брали всю историю, хотя рядом названы «последние три месяца».
+        if (! is_string($current) || ($plan->periodIsDeliberate && $current !== 'all_time') || $this->period($clause) !== null) {
+            return $plan;
+        }
+
+        $periodText = $this->withoutCheckAmount($clause);
+
+        if ($this->periods->monthsNamedIn($this->withoutStoreNames($periodText)) !== [] || $this->periods->explicitSpansIn($periodText) !== []) {
+            return $plan;
+        }
+
+        $windows = [];
+
+        foreach ($this->clauses($query) as $other) {
+            $window = $this->period($other);
+
+            // «В этом статусе» читается словом «этом» как текущий месяц: окно переносится, только если в части названа
+            // сама единица времени.
+            if ($window !== null && $this->hasAny($other, ['сегодня', 'вчера', 'недел', 'месяц', 'квартал', 'год', 'дней', 'дня', 'день'])) {
+                $windows[$window] = true;
+            }
+        }
+
+        if (count($windows) !== 1 || array_key_first($windows) === $plan->arguments['period']) {
+            return $plan;
+        }
+
+        return new QueryPlan(
+            tool: $plan->tool,
+            arguments: ['period' => array_key_first($windows)] + $plan->arguments,
+            stage: $plan->stage,
+            rationale: $plan->rationale.', окно времени взято из соседней части вопроса',
+            focus: $plan->focus,
+            focusRow: $plan->focusRow,
+            focusRows: $plan->focusRows,
+            periodIsDeliberate: $plan->periodIsDeliberate,
+        );
     }
 
     /**
@@ -1718,7 +1784,7 @@ final class QueryPlanner
 
         if (! is_string($table) || ! in_array($table, $supplyTables, true)
             || ! (new AnalyticsSchema)->hasColumn($table, 'product_name')
-            || ! $this->hasAny($clause, ['какие товар', 'какие позиц', 'какие артикул', 'каких товар', 'каких позиц', 'какой товар', 'какая позиц', 'по товарам', 'по позициям'])
+            || ! $this->hasAny($clause, ['какие товар', 'какие позиц', 'какие артикул', 'каких товар', 'каких позиц', 'какой товар', 'какая позиц', 'по товарам', 'по позициям', 'каким товар', 'каким позиц'])
             || $this->hasAny($clause, ['сколько', 'сумм'])) {
             return null;
         }
@@ -4448,6 +4514,12 @@ final class QueryPlanner
      */
     private function planWarehouseStock(string $q): ?QueryPlan
     {
+        // «Какие товары не продаются уже месяц, а лежат» — залежавшийся товар магазина, а не остаток по категориям:
+        // у вопроса есть свой разбор запасов, и склад в нём передаётся отбором.
+        if ($this->hasAny($q, ['не продается', 'не продаётся', 'не продаются', 'не продавались', 'не продавался', 'без продаж', 'залеж', 'залёж', 'неликвид'])) {
+            return null;
+        }
+
         $asksWhatIsThere = $this->hasAny($q, [
             'что лежит на склад', 'что на склад', 'что есть на склад',
             'остатки на склад', 'остатки склад', 'запас на склад', 'что хранится',
@@ -5579,6 +5651,8 @@ final class QueryPlanner
             'день недели' => ['weekday', 'last_90_days'],
             'дней недели' => ['weekday', 'last_90_days'],
             'дня недели' => ['weekday', 'last_90_days'],
+            // «В какие дни недели больше всего продаж»: множественное число называет тот же повторяющийся разрез.
+            'дни недели' => ['weekday', 'last_90_days'],
             // Календарный день: «в какой день сентября была максимальная выручка». Проверяется после «дня недели».
             'день' => ['day', 'last_90_days'],
             'дату' => ['day', 'last_90_days'],
@@ -5600,7 +5674,7 @@ final class QueryPlanner
             // Оборот «за месяц» — это период, а не то, что ранжируют:
             // «какой склад продал больше всего за месяц» спрашивает про
             // склад, а отвечался лучшим месяцем всей истории.
-            if ($word === 'день недели' || $word === 'дней недели' || $word === 'дня недели') {
+            if ($word === 'день недели' || $word === 'дней недели' || $word === 'дня недели' || $word === 'дни недели') {
                 $ranked = $this->mentionsTerm($q, $word);
             } else {
                 $ranked = preg_match(
@@ -6902,6 +6976,7 @@ final class QueryPlanner
             // остатков». Первая редакция ветки знала только товары,
             // и вопрос о складах по-прежнему уходил в оборачиваемость.
             'в каком магазине', 'на каком складе', 'в какой точке', 'у какого магазина', 'у какого склада',
+            'какой магазин', 'какой склад', 'какая точка',
         ]);
 
         // «В каком магазине больше всего товара на сумму» — рейтинг магазинов по стоимости запаса. Сводная таблица остатков
@@ -6954,6 +7029,7 @@ final class QueryPlanner
                 || ($this->shelfStock($q) !== null && $this->hasAny($q, [
                     'по магазин', 'по склад', 'по точк', 'каждом магазин', 'каждому магазин', 'каждом складе',
                     'в каком магазине', 'на каком складе', 'в какой точке', 'у какого магазина', 'у какого склада',
+                    'какой магазин', 'какой склад', 'какая точка',
                 ])),
         ];
 
@@ -9005,7 +9081,11 @@ final class QueryPlanner
         $parts = preg_split('/[?;!\n]+/u', $normalized, -1, PREG_SPLIT_NO_EMPTY);
         $clauses = [];
 
-        foreach ($parts === false ? [$normalized] : $parts as $part) {
+        // «Какой магазин богаче? Ну, по остаткам в деньгах» — вторая часть не новый вопрос, а уточнение первого:
+        // вместе они один вопрос. Раздельно первая отвечалась продажами, вторая — запасом, и ответов выходило два.
+        $parts = $this->withClarificationsMerged($parts === false ? [$normalized] : $parts);
+
+        foreach ($parts as $part) {
             foreach ($this->splitByConnectors($part) as $clause) {
                 $clause = trim($clause);
 
@@ -9016,6 +9096,33 @@ final class QueryPlanner
         }
 
         return $clauses === [] ? [$normalized] : $clauses;
+    }
+
+    /**
+     * Уточнение «ну по остаткам», «то есть в деньгах», «точнее за ноябрь» присоединяется к предыдущей части.
+     *
+     * @param  list<string>  $parts
+     * @return list<string>
+     */
+    private function withClarificationsMerged(array $parts): array
+    {
+        $merged = [];
+
+        foreach ($parts as $part) {
+            $part = trim($part);
+            $isClarification = $merged !== []
+                && preg_match('/^(?:ну[\s,]+)?(?:то\s+есть|в\s+смысле|точнее|а\s+именно|(?:я\s+)?имею\s+в\s+виду|я\s+про)(?![\p{L}])|^ну[\s,]+(?:по|в|за|на|про|с)(?![\p{L}])/u', $part) === 1;
+
+            if ($isClarification) {
+                $merged[count($merged) - 1] .= ' '.$part;
+
+                continue;
+            }
+
+            $merged[] = $part;
+        }
+
+        return $merged;
     }
 
     /**
@@ -10444,7 +10551,9 @@ final class QueryPlanner
         }
 
         if ($this->hasAny($t, ['начислен', 'погашен', 'погасил', 'взаиморасчет', 'расчет с постав', 'расчеты с постав', 'расчетов с постав', 'расчетам с постав'])
-            || ($aboutSupplier && $this->hasAny($t, ['заплатили', 'платили', 'оплатили', 'оплачено', 'выплатили', 'платежи']))) {
+            || ($aboutSupplier && $this->hasAny($t, ['заплатили', 'платили', 'оплатили', 'оплачено', 'выплатили', 'платежи']))
+            // «Каким поставщикам мы должны» — долг, а не закупки: закупки показывают, сколько привезли, а не сколько не оплачено.
+            || ($aboutSupplier && preg_match('/(?<![\p{L}])(?:должны|должен|должна|задолж\p{L}*|долг(?:и|ов|ам|ами|ах|у|е|а|ом)?)(?![\p{L}])/u', $t) === 1)) {
             return AnalyticsSchema::TABLE_SUPPLIER_SETTLEMENTS;
         }
 
@@ -11042,13 +11151,19 @@ final class QueryPlanner
 
         if (! $isCount) {
             $dimension = match (true) {
-                $this->hasAny($t, ['какие товар', 'какой товар', 'каких товар', 'по товар', 'у какого товар', 'топ товар', 'какого товар', 'какому товар', 'какие позиц', 'какая позиц', 'что чаще', 'какие артикул']) => 'product_name',
+                $this->hasAny($t, ['какие товар', 'какой товар', 'каких товар', 'по товар', 'у какого товар', 'топ товар', 'какого товар', 'какому товар', 'какие позиц', 'какая позиц', 'что чаще', 'какие артикул',
+                    // «По каким товарам были возвраты» — тот же разрез, что «по товарам».
+                    'каким товар', 'каком товар']) => 'product_name',
                 $this->hasAny($t, ['по категор', 'какая категор', 'какие категор', 'какую категор', 'какой категор', 'каким категор', 'категория']) => 'category',
-                $this->hasAny($t, ['по магазин', 'по склад', 'в каком магазин', 'какой магазин', 'какие магазин', 'каком складе', 'какой склад', 'какие склады', 'в какой магазин', 'по точк', 'куда ', 'каких магазин', 'каким магазин', 'каких склад', 'каким склад']) => $warehouseColumn,
+                $this->hasAny($t, ['по магазин', 'по склад', 'в каком магазин', 'какой магазин', 'какие магазин', 'каком складе', 'какой склад', 'какие склады', 'в какой магазин', 'по точк', 'куда ', 'каких магазин', 'каким магазин', 'каких склад', 'каким склад',
+                    // «У какого магазина больше всего недостач» — разрез по магазинам, а не один итог.
+                    'у какого магазин', 'у какого склад', 'какая точк', 'в какой точк']) => $warehouseColumn,
                 $hasSupplier && $supplier === null && $this->hasAny($t, [
                     'по поставщик', 'каким поставщик', 'какие поставщик', 'какой поставщик', 'каком поставщик', 'у каких поставщик',
                     'кто из поставщик', 'кому из поставщик', 'кого из поставщик', 'крупнейш', 'самый крупн', 'самым крупн', 'рейтинг', 'кто поставл',
                     'топ', 'самая крупн', 'самое крупн', 'самые крупн', 'самой крупн', 'у одного поставщик', 'какого поставщик', 'какому поставщик',
+                    // «У кого мы закупаем лимонад» — тот же разрез, что «у каких поставщиков».
+                    'у кого', 'от кого', 'кому мы', 'кому должны', 'кому платим',
                 ]) || preg_match('/(?<![\p{L}])(?:какие|каких|каким)\s+\d+\s+поставщик/u', $t) === 1 => 'supplier',
                 default => null,
             };
@@ -11104,6 +11219,22 @@ final class QueryPlanner
 
             if ($named !== []) {
                 $filters[] = ['column' => $warehouseColumn, 'operator' => count($named) > 1 ? 'in' : 'eq', 'value' => count($named) > 1 ? $named : $named[0]];
+            }
+
+            // «С центрального склада в магазин 11»: склад — одна сторона перемещения, магазин — другая. Названный магазин
+            // терялся, и сумма выходила по всем магазинам.
+            if ($this->hasAny($t, ['центральн'])) {
+                $stores = array_values(array_filter(
+                    $this->warehouses?->namedIn($q) ?? [],
+                    static fn (string $name): bool => ! str_contains(mb_strtolower($name), 'центральн'),
+                ));
+
+                if ($stores !== []) {
+                    $centerReceives = preg_match('/(?<![\p{L}])(?:в|на|для)\s+центральн/u', $t) === 1;
+                    $filters = array_values(array_filter($filters, static fn (array $filter): bool => ! in_array($filter['column'], ['from_warehouse', 'to_warehouse'], true)));
+                    $filters[] = ['column' => $centerReceives ? 'to_warehouse' : 'from_warehouse', 'operator' => 'eq', 'value' => 'Центральный склад'];
+                    $filters[] = ['column' => $centerReceives ? 'from_warehouse' : 'to_warehouse', 'operator' => count($stores) > 1 ? 'in' : 'eq', 'value' => count($stores) > 1 ? $stores : $stores[0]];
+                }
             }
 
             // «В магазины» — не в РЦ и не на склады: без этого отбора в сумму входили перемещения в РЦС1.
@@ -14074,6 +14205,49 @@ final class QueryPlanner
         }
 
         return implode('', $words);
+    }
+
+    /**
+     * «Прошлый месяц» и «позапрошлый» в одном вопросе называются по именам: «за ноябрь» и «от октября».
+     *
+     * Относительные названия в паре читались порознь: «позапрошлый» становился явными датами и вытеснял «прошлый»,
+     * сравнение пропадало, и вопрос «чем отличается от позапрошлого» отвечался одним октябрём. С именами месяцев
+     * та же фраза идёт обычным сравнением двух названных месяцев.
+     */
+    private function withRelativeMonthsNamed(string $query): string
+    {
+        $lowered = mb_strtolower($query);
+
+        if (preg_match('/(?<![\p{L}])прошл\p{L}*\s+месяц/u', $lowered) !== 1 || preg_match('/(?<![\p{L}])позапрошл/u', $lowered) !== 1) {
+            return $query;
+        }
+
+        // Именительный, родительный, предложный, творительный.
+        $forms = [
+            1 => ['январь', 'января', 'январе', 'январём'], 2 => ['февраль', 'февраля', 'феврале', 'февралём'],
+            3 => ['март', 'марта', 'марте', 'мартом'], 4 => ['апрель', 'апреля', 'апреле', 'апрелем'],
+            5 => ['май', 'мая', 'мае', 'маем'], 6 => ['июнь', 'июня', 'июне', 'июнем'],
+            7 => ['июль', 'июля', 'июле', 'июлем'], 8 => ['август', 'августа', 'августе', 'августом'],
+            9 => ['сентябрь', 'сентября', 'сентябре', 'сентябрём'], 10 => ['октябрь', 'октября', 'октябре', 'октябрём'],
+            11 => ['ноябрь', 'ноября', 'ноябре', 'ноябрём'], 12 => ['декабрь', 'декабря', 'декабре', 'декабрём'],
+        ];
+        $caseOf = ['ый' => 0, 'ого' => 1, 'ом' => 2, 'ым' => 3, 'ому' => 0];
+        $now = CarbonImmutable::now();
+
+        $rename = function (string $text, string $pattern, int $monthsBack) use ($forms, $caseOf, $now): string {
+            $month = (int) $now->subMonthsNoOverflow($monthsBack)->format('n');
+
+            return (string) preg_replace_callback(
+                $pattern,
+                static fn (array $match): string => $forms[$month][$caseOf[mb_strtolower($match[1])] ?? 0],
+                $text,
+            );
+        };
+
+        // Сначала «позапрошлый»: слово «прошлый» стоит и внутри него.
+        $query = $rename($query, '/(?<![\p{L}])позапрошл(ый|ого|ом|ым|ому)(?:\s+месяц\p{L}*)?/ui', 2);
+
+        return $rename($query, '/(?<![\p{L}])прошл(ый|ого|ом|ым|ому)\s+месяц\p{L}*/ui', 1);
     }
 
     /**

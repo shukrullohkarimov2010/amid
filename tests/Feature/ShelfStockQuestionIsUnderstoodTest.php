@@ -2,10 +2,10 @@
 
 declare(strict_types=1);
 
+use App\DTO\Agent\QueryPlan;
 use App\DTO\ToolCall;
 use App\Services\Agent\AgentService;
 use App\Services\Agent\IntentClassifier;
-use App\Services\Agent\QueryPlan;
 use App\Services\Agent\QueryPlanner;
 use App\Services\Agent\SubjectResolver;
 use App\Services\Agent\WarehouseResolver;
@@ -309,4 +309,124 @@ test('only a question about the sum gets the calculation as the answer', functio
 
     expect(stockValueAnswerOf('магазин 11 сколько товаров на полках', $arguments, storeWithoutVirtualStock()))->toBeNull()
         ->and(stockValueAnswerOf('какие остатки по магазинам', $arguments, storeWithoutVirtualStock()))->toBeNull();
+});
+
+/**
+ * Вопросы, заданные живым разговорным языком: порядковые числительные вместо номера, уточнение после вопросительного знака,
+ * окно времени, названное один раз на две части фразы, и разрез, спрошенный отдельной частью.
+ */
+test('a store named by an ordinal word is the same store as the one named by its number', function (string $question): void {
+    $plans = shelfPlans($question);
+
+    expect($plans)->not->toBeEmpty()
+        ->and(json_encode($plans[0]->arguments, JSON_UNESCAPED_UNICODE))->toContain(SHELF_STORE);
+})->with([
+    'sales' => ['что лучше всего продаётся в одиннадцатом магазине за последнюю неделю'],
+    'prepositional case' => ['какая выручка в одиннадцатом магазине за ноябрь'],
+    'genitive case' => ['выручка одиннадцатого магазина за ноябрь'],
+]);
+
+test('an ordinal that is not a store of the network is not answered by the whole network', function (): void {
+    expect(shelfPlans('какая выручка в сороковом магазине за ноябрь'))->toBe([]);
+});
+
+test('a name of a store chain is not read as an ordinal', function (): void {
+    expect(WarehouseResolver::withNumberedStores('в пятёрочка магазин'))->toBe('в пятёрочка магазин')
+        ->and(WarehouseResolver::withNumberedStores('первая закупка магазина'))->toBe('первая закупка магазина')
+        ->and(WarehouseResolver::withNumberedStores('в пятнадцатом магазине'))->toBe('в 15-й магазине')
+        ->and(WarehouseResolver::withNumberedStores('двадцать первый магазин'))->toBe('21-й магазин');
+});
+
+test('the window named once covers the part of the question that names none', function (): void {
+    $plans = shelfPlans('а средний чек в магазине 12 за вчерашний день какой? и сколько было чеков');
+
+    expect($plans)->not->toBeEmpty();
+
+    foreach ($plans as $plan) {
+        expect($plan->arguments['period'])->toBe('yesterday');
+    }
+});
+
+test('a clarification after the question mark is one question with it and not a second one', function (): void {
+    $plans = shelfPlans('какой магазин сейчас самый богатый по товару? ну по остаткам в деньгах');
+
+    expect($plans)->toHaveCount(1)
+        ->and($plans[0]->tool)->toBe('inventory_analytics')
+        ->and($plans[0]->arguments['action'])->toBe('overview')
+        ->and($plans[0]->arguments['include_warehouses'])->toBeTrue();
+});
+
+test('last month and the month before it are compared as two named months', function (): void {
+    $plans = shelfPlans('в магазине 11 за прошлый месяц сколько мы выручили и чем это отличается от позапрошлого');
+
+    expect($plans)->not->toBeEmpty()
+        ->and($plans[0]->arguments['period_start'])->toBe('2026-10-01')
+        ->and($plans[0]->arguments['period_end'])->toBe('2026-11-30');
+});
+
+test('since a month is the span from its start up to the last loaded day', function (): void {
+    $plans = shelfPlans('покажи динамику продаж лимонада по неделям с октября');
+
+    expect($plans[0]->arguments['period_start'])->toBe('2026-10-01')
+        ->and($plans[0]->arguments['period_end'] >= '2026-12-08')->toBeTrue();
+});
+
+test('the days of the week are a weekday split and not a list of calendar days', function (): void {
+    $plans = shelfPlans('в какие дни недели у нас больше всего продаж в магазине 11');
+
+    expect($plans[0]->arguments['dimensions'])->toBe(['weekday']);
+});
+
+test('what is not selling in a named store is dead stock of that store', function (): void {
+    $plans = shelfPlans('в двенадцатом магазине какие товары вообще не продаются уже месяц, а лежат');
+
+    expect($plans[0]->tool)->toBe('inventory_analytics')
+        ->and($plans[0]->arguments['action'])->toBe('dead_stock')
+        ->and($plans[0]->arguments['warehouse'])->toBe('Магазин Амид- 12 (8 мкр.)');
+});
+
+test('a debt to suppliers reads the settlements and not the purchases', function (): void {
+    $plans = shelfPlans('каким поставщикам мы сейчас должны и сколько');
+
+    expect($plans[0]->arguments['table'])->toBe('supplier_settlements')
+        ->and($plans[0]->arguments['dimensions'])->toBe(['supplier']);
+});
+
+test('who we buy from is a split by supplier inside the window named in the question', function (): void {
+    $plans = shelfPlans('у кого мы закупаем лимонад и сколько денег на это ушло за последние три месяца');
+
+    expect($plans[0]->arguments['table'])->toBe('purchases')
+        ->and($plans[0]->arguments['dimensions'])->toBe(['supplier'])
+        ->and($plans[0]->arguments['period'])->toBe('last_90_days');
+});
+
+test('the products of the returns are asked by a separate part of the question and still reach the returns', function (): void {
+    $plans = shelfPlans('сколько возвратов от покупателей было в магазине 11 на прошлой неделе и по каким товарам');
+    $dimensions = array_map(static fn (QueryPlan $plan): array => (array) ($plan->arguments['dimensions'] ?? []), $plans);
+
+    expect($dimensions)->toContain(['product_name'])
+        ->and($plans[0]->arguments['table'])->toBe('customer_returns');
+});
+
+test('the stores of a product are asked by a separate part and are not the directory of the stores', function (): void {
+    $plans = shelfPlans('сколько мы продали молока за ноябрь и по каким магазинам больше всего');
+    $tools = array_map(static fn (QueryPlan $plan): string => $plan->tool, $plans);
+
+    expect($tools)->not->toContain('store_directory')
+        ->and(array_map(static fn (QueryPlan $plan): array => (array) ($plan->arguments['dimensions'] ?? []), $plans))->toContain(['warehouse']);
+});
+
+test('the shortage of the stocktaking is split by store when asked who has the most', function (): void {
+    $plans = shelfPlans('у какого магазина больше всего недостач по инвентаризации за последние три месяца');
+
+    expect($plans[0]->arguments['table'])->toBe('inventory_counts')
+        ->and($plans[0]->arguments['dimensions'])->toBe(['warehouse']);
+});
+
+test('a transfer from the central warehouse to a store keeps both sides', function (): void {
+    $plans = shelfPlans('перемещения с центрального склада в магазин 11 за декабрь, какие товары и на какую сумму');
+    $filters = collect($plans[0]->arguments['filters'])->mapWithKeys(fn (array $filter): array => [$filter['column'] => $filter['value']]);
+
+    expect($filters['from_warehouse'])->toBe('Центральный склад')
+        ->and($filters['to_warehouse'])->toBe(SHELF_STORE);
 });

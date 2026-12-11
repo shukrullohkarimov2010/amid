@@ -381,6 +381,17 @@ final class PeriodResolver
             return $this->calendarSpan('range', $start, $end, $this->monthLabel($from, $startYear).' — '.$this->monthLabel($to, $year));
         });
 
+        // «С октября» без конца — от начала месяца до последней загруженной даты. Месяц в родительном падеже: «с ноябрём»
+        // («сравни с ноябрём») — предлог другого смысла, он сюда не относится.
+        $take('/(?<![\p{L}])(?:с|со)\s+(?:начала\s+)?('.$genitive.')(?![\p{L}])(?!\s+по(?![\p{L}]))(?:\s+((?:19|20)\d{2}))?/u', function (array $g) use ($group, $anchor, $dayLabel): ?array {
+            $month = self::MONTH_GENITIVE[$g[1]];
+            $year = $group($g, 2) !== null ? (int) $g[2] : $this->latestYearFor($month, null, $anchor);
+            $start = sprintf('%04d-%02d-01', $year, $month);
+            $end = $anchor->format('Y-m-d');
+
+            return $start <= $end ? $this->calendarSpan('range', $start, $end, 'с '.$dayLabel($start).' по '.$dayLabel($end)) : null;
+        });
+
         // «За квартал по 28 сентября»: от начала квартала, в котором стоит названная дата, по неё саму. Без
         // этого правила «28 сентября» разбиралось как один день, и ответ был выручкой за день вместо квартала.
         $take('/(?<![\p{L}])(?:за\s+)?(?:текущ\p{L}*\s+|этот\s+|последн\p{L}*\s+)?квартал\s+по\s+(\d{1,2})\s+('.$genitive.')(?:\s+((?:19|20)\d{2}))?/u', function (array $g) use ($group, $anchor, $dayLabel): ?array {
