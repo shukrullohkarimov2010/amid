@@ -786,25 +786,110 @@ class AgentService
      * Вопрос о стоимости остатков отвечается расчётом целиком, без пересказа.
      *
      * Модель, получив прямое указание, всё равно начинала с суммы вместе с условным остатком 1С («806 486 165»),
-     * хотя товара на полках там в несколько раз меньше.
+     * хотя товара на полках там в несколько раз меньше. Без условного остатка (магазин, где его нет) сводка содержит
+     * рядом со стоимостью запаса и «продано за период» — и на «на какую сумму есть товары» отвечалась выручка.
+     *
+     * Область расчёта называется в тексте: «магазин 11» и вся сеть дают разные суммы, и число без области читается как
+     * относящееся ко всему, о чём спрашивали.
      *
      * @param  list<ToolCall>  $toolCalls
      */
     private function stockValueAnswer(string $query, array $toolCalls): ?string
     {
+        if (count($toolCalls) !== 1 || $toolCalls[0]->name !== 'inventory_analytics') {
+            return null;
+        }
+
+        $arguments = $toolCalls[0]->arguments;
+        $namesAPlace = ! empty($arguments['warehouse']) || ! empty($arguments['warehouses']);
+
         $asksValue = preg_match(
             '/стоимост\p{L}*\s+(?:\p{L}+\s+){0,2}?(?:остат|запас|товар)|(?:остат|запас)\p{L}*\s+(?:\p{L}+\s+){0,3}?в\s+деньгах'
             .'|на\s+какую\s+сумму\s+(?:\p{L}+\s+){0,2}?(?:остат|запас|товар)|сколько\s+денег\s+(?:\p{L}+\s+){0,2}?(?:остат|запас|товар|склад)/u',
             mb_strtolower($query),
-        ) === 1;
+        ) === 1 || ShelfStockQuestion::asksValue($query, $namesAPlace);
 
-        if (! $asksValue || count($toolCalls) !== 1 || $toolCalls[0]->name !== 'inventory_analytics') {
+        if (! $asksValue) {
             return null;
         }
 
         $data = $toolCalls[0]->result['data'] ?? [];
+        $scope = $this->stockScopeLabel($arguments, $data);
 
-        return ($data['appendix_title'] ?? null) === 'Стоимость запаса' ? (string) $data['answer_appendix'] : null;
+        if (($data['appendix_title'] ?? null) === 'Стоимость запаса') {
+            $appendix = (string) $data['answer_appendix'];
+
+            return $scope === null ? $appendix : '*Область расчёта:* '.$scope.".\n\n".$appendix;
+        }
+
+        return $this->plainStockValueAnswer($data, $scope);
+    }
+
+    /**
+     * Область расчёта запаса словами: магазин, магазины, вся сеть; null — область не названа (прежний текст без подписи).
+     *
+     * @param  array<string, mixed>  $arguments
+     * @param  array<string, mixed>  $data
+     */
+    private function stockScopeLabel(array $arguments, array $data): ?string
+    {
+        $parts = [];
+
+        if (is_string($arguments['warehouse'] ?? null) && $arguments['warehouse'] !== '') {
+            $parts[] = '«'.$arguments['warehouse'].'»';
+        } elseif (is_array($arguments['warehouses'] ?? null) && $arguments['warehouses'] !== []) {
+            $names = array_map(static fn (mixed $name): string => '«'.(string) $name.'»', array_values($arguments['warehouses']));
+            $parts[] = 'магазины '.implode(', ', array_slice($names, 0, 5)).(count($names) > 5 ? ' и ещё '.(count($names) - 5) : '');
+        } elseif (($arguments['warehouse_kind'] ?? null) === 'stores') {
+            $parts[] = 'все магазины сети (без распределительных центров)';
+        } elseif (($arguments['warehouse_kind'] ?? null) === 'distribution_centers') {
+            $parts[] = 'распределительные центры';
+        }
+
+        if (is_string($arguments['category'] ?? null) && $arguments['category'] !== '') {
+            $parts[] = 'категория «'.$arguments['category'].'»';
+        }
+
+        if (is_array($data['category_scope'] ?? null) && $data['category_scope'] !== []) {
+            $parts[] = 'в пределах закреплённых за вами категорий: «'.implode('», «', array_map('strval', $data['category_scope'])).'»';
+        }
+
+        return $parts === [] ? null : implode(', ', $parts);
+    }
+
+    /**
+     * Стоимость остатка готовым текстом, когда условного остатка 1С нет и разбивки у инструмента не было.
+     *
+     * Числа берутся из итогов инструмента как есть и ничего не пересчитывается. Если условный остаток есть, а разбивки
+     * нет, готового ответа не строится: сумма без разбивки была бы той самой ошибкой, от которой разбивка заведена.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private function plainStockValueAnswer(array $data, ?string $scope): ?string
+    {
+        $totals = $data['totals'] ?? null;
+
+        if (($data['action'] ?? null) !== 'overview' || ! is_array($totals)
+            || ! is_numeric($totals['stock_value'] ?? null)
+            || (float) ($totals['stock_virtual_value'] ?? 0) > 0) {
+            return null;
+        }
+
+        $money = static fn (mixed $value): string => number_format((float) $value, 2, ',', ' ');
+        $units = static fn (mixed $value): string => number_format((float) $value, 0, ',', ' ');
+        $cost = (float) ($totals['stock_real_cost'] ?? 0);
+
+        $text = sprintf(
+            '%s: товара на %s ₽ по цене последней продажи%s. Остаток — %s ед. (часть товара весовая, поэтому это не штуки), доступно за вычетом резерва — %s ед. '
+                .'Данные на момент последней выгрузки остатков.',
+            $scope === null ? 'По всей сети (магазины и распределительные центры)' : mb_strtoupper(mb_substr($scope, 0, 1)).mb_substr($scope, 1),
+            $money($totals['stock_value']),
+            $cost > 0 ? sprintf(', %s ₽ по себестоимости', $money($cost)) : '',
+            $units($totals['stock_quantity'] ?? 0),
+            $units($totals['stock_available'] ?? 0),
+        );
+
+        return Currency::localize($text);
     }
 
     /**
@@ -1493,9 +1578,12 @@ class AgentService
 
         foreach ($this->streamAnswer($query, $user, $options) as $event) {
             // Строка «понял … как …» стоит перед первым куском ответа и перед каждой его заменой целиком.
-            if (preg_match('/^event: (token|replace)?
-data: (.*?)?
-?
+            if (preg_match('/^event: (token|replace)
+?
+data: (.*?)
+?
+
+?
 $/s', $event, $parts) === 1
                 && ($parts[1] === 'replace' || ! $noted)
                 && ($note = TypoCorrector::note($this->typoCorrections)) !== '') {
