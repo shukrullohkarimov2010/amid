@@ -555,6 +555,28 @@ final class QueryPlanner
      */
     public function planAll(string $query, ?Audience $audience = null, ?string $previousQuery = null, array $earlierQueries = []): array
     {
+        // Слова живой речи («слушай, скажи пожалуйста», «ну», «если честно») ничего не спрашивают, а правила писались на чистых
+        // формулировках. Сначала разбирается фраза без них; если плана нет, — как была: названия и обороты, которые
+        // правило узнаёт именно в таком виде, не пропадают.
+        $clean = SpokenNoise::strip($query);
+
+        if ($clean !== $query) {
+            $plans = $this->planAllAsAsked($clean, $audience, $previousQuery, $earlierQueries);
+
+            if ($plans !== []) {
+                return $plans;
+            }
+        }
+
+        return $this->planAllAsAsked($query, $audience, $previousQuery, $earlierQueries);
+    }
+
+    /**
+     * @param  list<string>  $earlierQueries
+     * @return list<QueryPlan>
+     */
+    private function planAllAsAsked(string $query, ?Audience $audience = null, ?string $previousQuery = null, array $earlierQueries = []): array
+    {
         // Реплика о самом разговоре данных не спрашивает — плана у неё нет, ответит модель по истории.
         if ($this->asksAboutTheConversation($query)) {
             return [];
@@ -618,6 +640,16 @@ final class QueryPlanner
                 fn (QueryPlan $plan): QueryPlan => $this->withoutExcluded($plan, $exclusion),
                 $this->planAllIncluding($exclusion['rest'], $audience, $previousQuery, $earlierQueries),
             );
+
+        // Правила плана не дали: показатель, который есть в данных, можно спросить по его названию. Отказы выше («такого магазина
+        // нет», «такого товара нет») не обходятся: их проверки — те же, что у разбора по частям.
+        if ($plans === [] && $this->unknownStoreNamed($query) === null && $this->missingEntity($query) === null && $this->unknownObjectNamed($query) === null) {
+            $bySchema = $this->planFromSchema($query);
+
+            if ($bySchema !== null) {
+                $plans = [$bySchema];
+            }
+        }
 
         // Две части одной фразы, давшие один и тот же запрос, — это один запрос.
         $unique = [];
@@ -9096,6 +9128,89 @@ final class QueryPlanner
         }
 
         return $clauses === [] ? [$normalized] : $clauses;
+    }
+
+    /**
+     * План по названию показателя из схемы данных: «сумма оплат за прошлый месяц», «пришло на склад в ноябре».
+     *
+     * Срабатывает, только когда правила плана не дали и показатель назван однозначно (SchemaVocabulary). Период, разрез,
+     * отбор по магазину берутся теми же разборами, что и у остальных вопросов.
+     */
+    private function planFromSchema(string $query): ?QueryPlan
+    {
+        $t = str_replace('ё', 'е', mb_strtolower($query));
+
+        if ($this->isFragmentOrReference($t)) {
+            return null;
+        }
+
+        $named = (new SchemaVocabulary($this->schema))->measureNamedIn(
+            (string) preg_replace('/(?<![\p{L}\p{N}])по\s+[\p{L}\p{N}-]+/u', ' ', $t),
+        );
+
+        if ($named === null) {
+            return null;
+        }
+
+        $table = $named['table'];
+        $definition = $this->schema->table($table);
+        $arguments = ['table' => $table, 'measures' => [$named['measure']]];
+
+        if ($definition['date_column'] !== null) {
+            $arguments += $this->supplyPeriodArguments($query, $t, $table);
+        }
+
+        $dimension = $this->dimension($t);
+        $grain = $definition['date_column'] !== null ? $this->grain($query) : null;
+
+        if ($dimension !== null && $this->schema->hasColumn($table, $dimension)) {
+            $arguments['dimensions'] = [$dimension];
+            $arguments['order_by'] = $named['measure'];
+            $arguments['order_direction'] = $this->orderDirection($query);
+            $arguments['limit'] = $this->explicitTopN($query) ?? 20;
+        } elseif ($grain !== null) {
+            $arguments['dimensions'] = [$grain];
+            $arguments['order_by'] = $grain;
+            $arguments['order_direction'] = 'asc';
+            $arguments['limit'] = self::CLOSED_LIST_LIMIT;
+        }
+
+        $unavailableBreakdown = $dimension !== null && ! isset($arguments['dimensions']) && $grain === null;
+        $stores = $this->schema->hasColumn($table, 'warehouse') ? ($this->warehouses?->namedIn($query) ?? []) : [];
+
+        if ($stores !== []) {
+            $arguments['filters'] = [['column' => 'warehouse', 'operator' => count($stores) > 1 ? 'in' : 'eq', 'value' => count($stores) > 1 ? $stores : $stores[0]]];
+        }
+
+        return new QueryPlan(
+            tool: 'run_pivot_query',
+            arguments: $arguments,
+            stage: 'Смотрю '.mb_strtolower((string) $definition['label']),
+            rationale: sprintf('показатель «%s» назван в вопросе — таблица «%s»', $definition['measures'][$named['measure']]['label'], $definition['label']),
+            focus: sprintf('Источник — таблица «%s». Назови число с единицей измерения и укажи период и отбор, по которым оно посчитано.', $definition['label'])
+                .($unavailableBreakdown ? ' Спрошена разбивка, которой в этой таблице нет: это общий итог — скажи об этом прямо и не выдавай его за разбивку.' : ''),
+            periodIsDeliberate: $definition['date_column'] !== null,
+        );
+    }
+
+    /**
+     * Обрывок или ссылка на сказанное раньше: «а по складам», «из них неактивных», «что у неё с маржой».
+     *
+     * Такую реплику по названию показателя не разобрать: смысл ей даёт предыдущий вопрос, а не слова в ней самой.
+     */
+    private function isFragmentOrReference(string $normalized): bool
+    {
+        $words = preg_split('/[^\p{L}\p{N}-]+/u', $normalized, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+
+        if (count($words) < 2) {
+            return true;
+        }
+
+        if (preg_match('/^(?:а|и|ну|ещ[её]|тогда|кстати|тоже)(?![\p{L}])/u', $normalized) === 1 && count($words) < 5) {
+            return true;
+        }
+
+        return preg_match('/(?<![\p{L}])(?:он|она|оно|они|его|ее|их|ним|ней|нее|него|ними|нем|этого|этой|этом|этих|такой|такая|такое|такие|там|тут|оттуда|из\s+них|из\s+этих|из\s+него|из\s+неё|из\s+нее)(?![\p{L}])/u', $normalized) === 1;
     }
 
     /**

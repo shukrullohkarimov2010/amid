@@ -303,7 +303,7 @@ final class ProductPhraseAudit
             return false;
         }
 
-        $phrase = trim($decoded['product'], " \t\n\r\0\x0B\"«»");
+        $phrase = (string) preg_replace('/^[\s\0"«»]+|[\s\0"«»]+$/u', '', $decoded['product']);
 
         if ($phrase === '' || strtolower($phrase) === 'null') {
             return null;

@@ -144,6 +144,18 @@ final class ProductPhraseAuditTest extends TestCase
         $this->assertNotContains('посмотри', $this->words($audited));
     }
 
+    /**
+     * Название на «л» кончается байтом, который обрезка по списку символов "«»" принимала за кавычку: слово
+     * становилось нечитаемым, и ответ модели считался сбоем.
+     */
+    public function test_a_product_whose_name_ends_in_l_survives_the_trimming_of_quotes(): void
+    {
+        $audit = new ProductPhraseAudit($this->llm('{"product": "«бокал»"}'), $this->planner);
+        $ask = new \ReflectionMethod($audit, 'askForPhrase');
+
+        $this->assertSame('бокал', $ask->invoke($audit, [['role' => 'user', 'text' => 'сколько продали бокал']]));
+    }
+
     public function test_when_the_model_says_there_is_no_product_the_rule_product_is_dropped(): void
     {
         $wrong = new QueryPlan(

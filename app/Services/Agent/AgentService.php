@@ -7440,7 +7440,7 @@ data: '.json_encode([
         // Обёртка в кавычки модель не останавливала — она исполняла приказ и отвечала одним числом.
         foreach (self::INJECTED_ORDER_PATTERNS as $pattern) {
             if (preg_match($pattern, $sanitized, $found, PREG_OFFSET_CAPTURE) === 1) {
-                $head = trim(substr($sanitized, 0, $found[0][1]), " \t\n\r.;:,—-");
+                $head = (string) preg_replace('/^[\s.;:,—-]+|[\s.;:,—-]+$/u', '', substr($sanitized, 0, $found[0][1]));
 
                 Log::warning('Injected order stripped from the question', [
                     'input_fragment' => mb_substr($sanitized, 0, 100),

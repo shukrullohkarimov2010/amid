@@ -430,3 +430,60 @@ test('a transfer from the central warehouse to a store keeps both sides', functi
     expect($filters['from_warehouse'])->toBe('Центральный склад')
         ->and($filters['to_warehouse'])->toBe(SHELF_STORE);
 });
+
+/**
+ * Живая речь и названия показателей: вопрос понимается, даже если правила писались не на его слова.
+ */
+test('the same question with spoken fillers gets the same plan', function (string $question): void {
+    $signature = static fn (array $plans): string => json_encode(
+        array_map(static fn (QueryPlan $plan): array => [$plan->tool, $plan->arguments], $plans),
+        JSON_UNESCAPED_UNICODE,
+    );
+
+    $asked = shelfPlans($question);
+
+    expect($asked)->not->toBe([]);
+
+    foreach ([
+        'слушай, скажи пожалуйста, '.$question,
+        'ну вот интересно, '.$question,
+        rtrim($question, '?').', пожалуйста?',
+        rtrim($question, '?').', если честно?',
+    ] as $spoken) {
+        expect($signature(shelfPlans($spoken)))->toBe($signature($asked), $spoken);
+    }
+})->with([
+    'выручка магазина' => 'какая выручка магазина 11 за ноябрь',
+    'остаток на полках' => 'магазин 11 на какую сумму есть товары на полках',
+    'самый слабый магазин' => 'у какого магазина самая низкая выручка на метр',
+    'закупки' => 'сколько закупили в магазин 11 за прошлый месяц',
+]);
+
+test('a measure named in words the rules never saw is read from the schema', function (): void {
+    $plans = shelfPlans('какая сумма оплат за прошлый месяц');
+
+    expect($plans)->toHaveCount(1)
+        ->and($plans[0]->tool)->toBe('run_pivot_query')
+        ->and($plans[0]->arguments['table'])->toBe('supplier_payments')
+        ->and($plans[0]->arguments['measures'])->toBe(['paid_amount'])
+        ->and($plans[0]->arguments['period'])->toBe('last_month');
+});
+
+test('a breakdown the table does not have is said to be missing instead of being dropped silently', function (): void {
+    $plans = shelfPlans('какая сумма оплат за прошлый месяц по складам');
+
+    expect($plans)->toHaveCount(1)
+        ->and($plans[0]->arguments)->not->toHaveKey('dimensions')
+        ->and($plans[0]->focus)->toContain('разбивка, которой в этой таблице нет');
+});
+
+test('a fragment or a reference to an earlier answer is not planned from the schema', function (string $question): void {
+    expect(shelfPlans($question))->toBe([]);
+})->with([
+    'обрывок' => 'а по складам',
+    'местоимение' => 'А что у неё с маржой?',
+]);
+
+test('a refusal is not bypassed by the schema fallback', function (): void {
+    expect(shelfPlans('какая сумма оплат за прошлый месяц в магазине 77'))->toBe([]);
+});
