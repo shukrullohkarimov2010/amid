@@ -50,6 +50,44 @@ final class SchemaVocabulary
     /** @var array<string, list<array{table: string, measure: string, words: list<string>, table_words: list<string>}>>|null */
     private ?array $entries = null;
 
+    /**
+     * @return array{table:string,measure:string}|null
+     */
+    public function registerNamedIn(string $question): ?array
+    {
+        $words = preg_split('/[^\p{L}]+/u', str_replace('ё', 'е', mb_strtolower($question)), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $has = static function (array $stems) use ($words): bool {
+            foreach ($stems as $stem) {
+                foreach ($words as $word) {
+                    if (str_starts_with($word, $stem)) {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        };
+
+        $matches = [];
+        foreach (config('semantic-layer.registers', []) as $table => $register) {
+            if (! $this->schema->hasTable($table) || count(array_filter($register['source'], $has)) !== count($register['source'])) {
+                continue;
+            }
+            foreach ($register['measures'] as $measure => $stems) {
+                if ($has($stems) && $this->schema->hasMeasure($table, $measure)) {
+                    $matches[] = compact('table', 'measure');
+                }
+            }
+        }
+
+        if ($matches === [] && $has(['дисконтн', 'лояльност', 'скидочн']) && $has(['карт']) && $has(['продаж', 'реализац'])
+            && ! $has(['возврат', 'скидок', 'скидк', 'банковск', 'платежн'])) {
+            return ['table' => 'discount_card_sales', 'measure' => 'discount_sales'];
+        }
+
+        return count($matches) === 1 ? $matches[0] : null;
+    }
+
     public function __construct(private readonly AnalyticsSchema $schema = new AnalyticsSchema) {}
 
     /**

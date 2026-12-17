@@ -161,7 +161,8 @@ final class UnappliedConditionGuard
      */
     public function isRefusal(string $content): bool
     {
-        return str_starts_with(trim($content), self::REFUSAL_PREFIX);
+        return str_starts_with(trim($content), self::REFUSAL_PREFIX)
+            || str_starts_with(trim($content), 'Не получилось применить все условия');
     }
 
     /**

@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace App\Services\Analytics;
 
+use App\Exceptions\DataSourceUnavailableException;
 use App\Exceptions\InvalidAnalyticsQueryException;
 use DateTimeImmutable;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Разбор периодов анализа.
@@ -81,7 +83,9 @@ final class PeriodResolver
 
         try {
             $range = $this->freshness->tableRange($table);
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            $this->reportUnavailable('loaded range of '.$table, $e);
+
             return null;
         }
 
@@ -266,6 +270,259 @@ final class PeriodResolver
     public function explicitSpansIn(string $question): array
     {
         return $this->scanExplicitSpans($question)[0];
+    }
+
+    /**
+     * Все периоды, названные в вопросе, одним списком: календарные отрезки, месяцы, половины месяца и относительные дни.
+     *
+     * Единственное место, где складываются четыре источника. Половина месяца забирает свой месяц себе: целый месяц
+     * рядом с ней склеил бы две половины обратно в одно число. Результат отсортирован по началу; у каждого отрезка
+     * есть `kind` (`year`, `quarter`, `month`, `range`, `day`, `half`) и подпись для ответа.
+     *
+     * `explicitSpansIn` и `monthsNamedIn` остаются прежними: их вызывают в десятках мест как «период назван?», и
+     * половины месяца с относительными днями меняли бы ответ там, где раньше они разбирались отдельно.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function namedSpansIn(string $question): array
+    {
+        $halves = $this->monthHalvesIn($question);
+        $consumedMonths = array_column($halves, 'parent_month');
+
+        $spans = array_values(array_filter(
+            $this->explicitSpansIn($question),
+            static fn (array $span): bool => $span['kind'] !== 'month',
+        ));
+
+        foreach ($this->monthsNamedIn($question) as $month) {
+            $month = ['kind' => 'month'] + $month;
+
+            if (in_array(substr($month['start'], 0, 7), $consumedMonths, true)) {
+                continue;
+            }
+
+            $spans[] = $month;
+        }
+
+        $spans = [...$spans, ...$halves, ...$this->relativeDaysIn($question)];
+
+        usort($spans, static fn (array $a, array $b): int => [$a['start'], $a['end']] <=> [$b['start'], $b['end']]);
+
+        return $spans;
+    }
+
+    /**
+     * Какая половина месяца названа: «первая половина октября», «первую и вторую половину октября», «первая
+     * половина октября и вторая» (месяц у второй не повторён — он тот же), «1-я половина октября 2025».
+     *
+     * Первая половина — с 1-го по 15-е, вторая — с 16-го до конца месяца. Год не назван — последнее вхождение месяца не
+     * позже загруженной даты, как у `monthsNamedIn`. Подгонка под загруженные данные — общая с остальными названными
+     * отрезками: половина, целиком лежащая за данными, возвращается как есть (пустота и есть ответ), а не пропадает.
+     * Порядковое слово без «половины» («первый квартал», «вторая неделя», «первого октября» — дата) половиной не
+     * считается; без названного месяца половина не определена.
+     *
+     * @return list<array{kind: string, start: string, end: string, label: string, days: int, shifted: bool, pos: int, parent_month: string}>
+     */
+    public function monthHalvesIn(string $question): array
+    {
+        $q = (string) preg_replace('/\s+/u', ' ', mb_strtolower($question));
+        $q = (string) preg_replace_callback(
+            '/(?<![\p{L}\d.,\-])([12])\s*-?\s*(?:я|ая|ую|й|ой|ю|е|ое)?\s+(?=половин\p{L}*)/u',
+            static fn (array $m): string => $m[1] === '1' ? 'перв ' : 'втор ',
+            $q,
+        );
+
+        $ending = '(?:ая|ую|ой|ое|ые|ых|ым|ого|ому|ом|ый)?';
+        $monthWord = '(?:(?:январ|феврал|март|апрел|июн|июл|август|сентябр|октябр|ноябр|декабр)\p{L}*|ма[йея](?![\p{L}]))';
+        $pattern = '/(?<![\p{L}\d])(перв|втор)('.$ending.')(?![\p{L}])(\s+половин\p{L}*)?(?:\s+(?:за\s+)?(?:месяца\s+)?('.$monthWord.')(?:\s+((?:19|20)\d{2}))?)?/u';
+
+        if (preg_match_all($pattern, $q, $found, PREG_SET_ORDER | PREG_OFFSET_CAPTURE) < 1) {
+            return [];
+        }
+
+        $mentions = [];
+        $previousEnd = null;
+
+        foreach ($found as $set) {
+            $named = ($set[3][0] ?? '') !== '';
+            $monthText = ($set[4][0] ?? '') !== '' ? $set[4][0].(($set[5][0] ?? '') !== '' ? ' '.$set[5][0] : '') : null;
+            $offset = $set[0][1];
+            $after = substr($q, $offset + strlen($set[0][0]));
+            $between = $previousEnd === null ? null : substr($q, $previousEnd, $offset - $previousEnd);
+            $connected = $between !== null && preg_match('/^\s*(?:,|и|а|или|со|с|к|против|vs)?\s*(?:за\s+)?$/u', $between) === 1;
+            $introducesNamedHalf = preg_match('/^\s*(?:,|и|а|или)\s*(?:за\s+)?(?:перв|втор)\p{L}*\s+половин/u', $after) === 1;
+            $endsCleanly = preg_match('/^\s*(?:$|[,.;:?!)]|(?:и|а|или|за|по|в|во|на|к|с|со|против|vs|для|от|до)(?![\p{L}]))/u', $after) === 1;
+            $feminine = in_array($set[2][0] ?? '', ['', 'ая', 'ую', 'ой'], true);
+
+            $accepted = match (true) {
+                $named => true,
+                $monthText === null => $introducesNamedHalf || ($connected && $endsCleanly),
+                default => $connected && $feminine,
+            };
+
+            if (! $accepted) {
+                continue;
+            }
+
+            $mentions[] = ['which' => $set[1][0] === 'перв' ? 1 : 2, 'month' => $monthText, 'pos' => $offset];
+            $previousEnd = $offset + strlen($set[0][0]);
+        }
+
+        if ($mentions === [] || array_filter($mentions, static fn (array $mention): bool => $mention['month'] !== null) === []) {
+            return [];
+        }
+
+        // Месяц у половины без названия — месяц ближайшей названной: следующей, а если следующей нет, предыдущей.
+        foreach ($mentions as $index => $mention) {
+            if ($mention['month'] !== null) {
+                continue;
+            }
+
+            for ($next = $index + 1; $next < count($mentions); $next++) {
+                if ($mentions[$next]['month'] !== null) {
+                    $mentions[$index]['month'] = $mentions[$next]['month'];
+
+                    continue 2;
+                }
+            }
+
+            for ($previous = $index - 1; $previous >= 0; $previous--) {
+                if ($mentions[$previous]['month'] !== null) {
+                    $mentions[$index]['month'] = $mentions[$previous]['month'];
+
+                    continue 2;
+                }
+            }
+        }
+
+        $anchor = $this->anchorDate();
+        $genitive = array_flip(self::MONTH_GENITIVE);
+        $halves = [];
+        $seen = [];
+
+        foreach ($mentions as $mention) {
+            if (preg_match('/^(\p{L}+)(?:\s+((?:19|20)\d{2}))?$/u', (string) $mention['month'], $parts) !== 1) {
+                continue;
+            }
+
+            $month = $this->monthOfWord($parts[1]);
+
+            if ($month === null) {
+                continue;
+            }
+
+            $year = ($parts[2] ?? '') !== '' ? (int) $parts[2] : $this->latestYearFor($month, 1, $anchor);
+            $first = new DateTimeImmutable(sprintf('%04d-%02d-01', $year, $month));
+            $last = $first->modify('last day of this month');
+            [$start, $end] = $mention['which'] === 1
+                ? [$first, $first->modify('+14 days')]
+                : [$first->modify('+15 days'), $last];
+
+            if (isset($seen[$start->format('Y-m-d')])) {
+                continue;
+            }
+
+            $seen[$start->format('Y-m-d')] = true;
+            $span = $this->calendarSpan(
+                'half',
+                $start->format('Y-m-d'),
+                $end->format('Y-m-d'),
+                sprintf('%d–%d %s %d', (int) $start->format('j'), (int) $end->format('j'), $genitive[$month], $year),
+            );
+
+            $halves[] = $span + ['pos' => $mention['pos'], 'parent_month' => $first->format('Y-m')];
+        }
+
+        return $halves;
+    }
+
+    /**
+     * Относительные дни, названные в вопросе: «вчера и позавчера», «сегодня и вчера», «позавчера, вчера и сегодня»
+     * (по одному окну на день) и «последние 3 дня без сегодня» (одно окно, кончающееся вчера).
+     *
+     * Один названный день сюда не попадает: «вчера» — именованный период `yesterday`. Дни считаются от одного
+     * основания, а не каждый от своего сдвига: при отставании выгрузки «сегодня» и «вчера» оба сдвинулись бы на
+     * последний загруженный день и стали одним числом. Основание — самый поздний из названных дней, подогнанный под
+     * данные, остальные лежат от него на столько же дней, на сколько в календаре. Окно «без сегодня» подгоняется под
+     * данные как любое скользящее: длина сохраняется, подмена названа в подписи.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function relativeDaysIn(string $question): array
+    {
+        $q = (string) preg_replace('/\s+/u', ' ', mb_strtolower($question));
+        $spans = [];
+
+        $numbers = ['один' => 1, 'одну' => 1, 'два' => 2, 'две' => 2, 'три' => 3, 'четыре' => 4, 'пять' => 5, 'шесть' => 6,
+            'семь' => 7, 'восемь' => 8, 'девять' => 9, 'десять' => 10, 'четырнадцать' => 14, 'тридцать' => 30];
+        $number = '(\d{1,3}|'.implode('|', array_keys($numbers)).')';
+        $excluding = '(?:без|кроме|исключая|не\s+считая|не\s+включая|не\s+учитывая)\s+(?:сегодня\p{L}*(?:\s+дн\p{L}*)?|текущ\p{L}*\s+дн\p{L}*|этого\s+дня)';
+
+        // «Последние 3 дня без сегодня»: окно из N полных дней, кончающееся вчера.
+        $pattern = '/(?<![\p{L}])(?:за\s+)?последн\p{L}*\s+(?:'.$number.'\s+)?(дн\p{L}*|день|недел\p{L}*)\s*,?\s*'.$excluding.'/u';
+
+        if (preg_match_all($pattern, $q, $all, PREG_SET_ORDER | PREG_OFFSET_CAPTURE) > 0) {
+            foreach ($all as $set) {
+                $isWeeks = str_starts_with($set[2][0], 'недел');
+                $count = ($set[1][0] ?? '') === '' ? null : (ctype_digit($set[1][0]) ? (int) $set[1][0] : ($numbers[$set[1][0]] ?? null));
+
+                if ($count === null && ! $isWeeks) {
+                    continue;
+                }
+
+                $length = ($count ?? 1) * ($isWeeks ? 7 : 1);
+
+                if ($length < 1 || $length > 366) {
+                    continue;
+                }
+
+                $end = Carbon::now()->copy()->subDay()->format('Y-m-d');
+                $start = (new DateTimeImmutable($end))->modify('-'.($length - 1).' days')->format('Y-m-d');
+                $label = sprintf('последние %d %s без сегодня', $length, $this->daysWord($length));
+                $range = $this->alignToData($this->build($start, $end, $label), null);
+
+                $spans[] = ['kind' => 'range'] + $range + ['pos' => $set[0][1]];
+                $q = substr_replace($q, str_repeat(' ', strlen($set[0][0])), $set[0][1], strlen($set[0][0]));
+            }
+        }
+
+        // Несколько относительных дней: по окну на каждый.
+        $offsets = ['today' => 0, 'yesterday' => -1, 'before' => -2];
+        $words = ['today' => 'сегодня', 'yesterday' => 'вчера', 'before' => 'позавчера'];
+        $kinds = [];
+
+        foreach (['today' => 'сегодня\p{L}*', 'yesterday' => 'вчера\p{L}*', 'before' => 'позавчера\p{L}*'] as $kind => $stem) {
+            if (preg_match('/(?<![\p{L}])'.$stem.'/u', $q, $m, PREG_OFFSET_CAPTURE) === 1) {
+                $kinds[$kind] = $m[0][1];
+            }
+        }
+
+        if (count($kinds) >= 2) {
+            $latest = array_key_exists('today', $kinds) ? 'today' : 'yesterday';
+            $base = $this->resolve($latest);
+            $carried = array_intersect_key($base, array_flip(['shifted', 'requested_label', 'shift_days', 'partial_days_excluded']));
+
+            foreach ($kinds as $kind => $position) {
+                $date = (new DateTimeImmutable($base['start']))->modify(($offsets[$kind] - $offsets[$latest]).' days')->format('Y-m-d');
+                $day = $kind === $latest ? $base : [...$this->build($date, $date, $words[$kind]), ...$carried];
+                $day['label'] = $words[$kind].($day['shifted'] ? ' (по загруженным данным: '.$date.')' : '');
+
+                $spans[] = ['kind' => 'day'] + $day + ['pos' => $position];
+            }
+        }
+
+        usort($spans, static fn (array $a, array $b): int => $a['start'] <=> $b['start']);
+
+        return $spans;
+    }
+
+    private function daysWord(int $count): string
+    {
+        if ($count % 10 === 1 && $count % 100 !== 11) {
+            return 'день';
+        }
+
+        return in_array($count % 10, [2, 3, 4], true) && ! in_array($count % 100, [12, 13, 14], true) ? 'дня' : 'дней';
     }
 
     private const MONTH_GENITIVE = [
@@ -727,26 +984,39 @@ final class PeriodResolver
         }
 
         $last = substr($lastAvailable, 0, 10);
-
-        if ($range['end'] <= $last) {
-            return $range;
-        }
-
+        $complete = $this->completeThroughDate($last);
         $shiftable = $period === null || $period === '' || in_array($period, self::SHIFTABLE, true);
 
         if ($shiftable) {
-            $end = new DateTimeImmutable($last);
-            $start = $end->modify('-'.($range['days'] - 1).' days');
+            // Окно из одного дня («сегодня», «вчера») на неполный день не подменяется предыдущим:
+            // день остаётся тем, о котором спросили, а его неполнота называется в ответе.
+            $target = $range['days'] === 1 ? $last : $complete;
 
-            return $this->markShifted(
+            if ($range['end'] <= $target) {
+                return $range;
+            }
+
+            $end = new DateTimeImmutable($target);
+            $start = $end->modify('-'.($range['days'] - 1).' days');
+            $skipped = $this->daysAfter($target, $last);
+
+            return $this->withSkippedDays($this->markShifted(
                 $this->build(
                     $start->format('Y-m-d'),
-                    $last,
-                    sprintf('%s по загруженным данным (по %s)', $range['label'], $last),
+                    $target,
+                    $skipped === []
+                        ? sprintf('%s по загруженным данным (по %s)', $range['label'], $target)
+                        : sprintf('%s по загруженным полным дням (по %s; неполный день %s не учтён)', $range['label'], $target, implode(', ', $skipped)),
                 ),
                 $range['label'],
                 $range['end'],
-            );
+            ), $skipped);
+        }
+
+        // Явно названное окно внутри загруженного не трогается; если оно захватило неполный день,
+        // это видно по `provenance.checks` результата и называется в ответе.
+        if ($range['end'] <= $last) {
+            return $range;
         }
 
         if ($range['start'] > $last) {
@@ -755,15 +1025,32 @@ final class PeriodResolver
             return $range;
         }
 
-        return $this->markShifted(
+        $cut = $range['start'] <= $complete ? $complete : $last;
+        $skipped = $this->daysAfter($cut, $last);
+
+        return $this->withSkippedDays($this->markShifted(
             $this->build(
                 $range['start'],
-                $last,
-                sprintf('%s, урезано до загруженных данных (по %s)', $range['label'], $last),
+                $cut,
+                $skipped === []
+                    ? sprintf('%s, урезано до загруженных данных (по %s)', $range['label'], $cut)
+                    : sprintf('%s, урезано до загруженных полных дней (по %s; неполный день %s не учтён)', $range['label'], $cut, implode(', ', $skipped)),
             ),
             $range['label'],
             $range['end'],
-        );
+        ), $skipped);
+    }
+
+    /**
+     * Пометить окно днями, которые не вошли в него как неполные.
+     *
+     * @param  array<string, mixed>  $range
+     * @param  list<string>  $skipped
+     * @return array<string, mixed>
+     */
+    private function withSkippedDays(array $range, array $skipped): array
+    {
+        return $skipped === [] ? $range : $range + ['partial_days_excluded' => $skipped];
     }
 
     /**
@@ -782,7 +1069,9 @@ final class PeriodResolver
             $first = $this->dataset === 'orders' ? ($this->freshness->ordersRange()['first'] ?? null) : $this->freshness->probe()['sales_first_date'];
 
             return is_string($first) && $first !== '' ? substr($first, 0, 10) : null;
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            $this->reportUnavailable('first available date', $e);
+
             return null;
         }
     }
@@ -795,9 +1084,67 @@ final class PeriodResolver
 
         try {
             return $this->dataset === 'orders' ? ($this->freshness->ordersRange()['last'] ?? null) : $this->freshness->probe()['sales_last_date'];
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            $this->reportUnavailable('last available date', $e);
+
             return null;
         }
+    }
+
+    /**
+     * Последний ПОЛНЫЙ день продаж: не позже последней загруженной даты.
+     *
+     * Крайний день выгрузки нередко загружен наполовину; окно, закончившееся на нём, занижает итог
+     * и даёт ложный минус в сравнении с предыдущим периодом. Определить полноту не удалось —
+     * берётся последняя загруженная дата, как и прежде (сбой записан в журнал).
+     */
+    private function completeThroughDate(string $last): string
+    {
+        if ($this->dataset !== 'sales' || $this->freshness === null) {
+            return $last;
+        }
+
+        try {
+            $through = $this->freshness->completeThrough();
+        } catch (\Throwable $e) {
+            $this->reportUnavailable('complete-through date', $e);
+
+            return $last;
+        }
+
+        return is_string($through) && $through !== '' && substr($through, 0, 10) <= $last ? substr($through, 0, 10) : $last;
+    }
+
+    /**
+     * Даты после последнего полного дня и по последний загруженный включительно.
+     *
+     * @return list<string>
+     */
+    private function daysAfter(string $complete, string $last): array
+    {
+        $days = [];
+        $day = new DateTimeImmutable($complete);
+
+        while (count($days) < 31) {
+            $day = $day->modify('+1 day');
+
+            if ($day->format('Y-m-d') > $last) {
+                break;
+            }
+
+            $days[] = $day->format('Y-m-d');
+        }
+
+        return $days;
+    }
+
+    private function reportUnavailable(string $what, \Throwable $e): void
+    {
+        // Окно без границ данных остаётся календарным (это сознательное поведение), но молча оно не подменяется.
+        Log::warning('Period resolver: '.$what.' unavailable, falling back to the calendar window', [
+            'reason' => $e instanceof DataSourceUnavailableException ? $e->reason() : 'unknown',
+            'error' => $e->getMessage(),
+        ]);
     }
 
     /**

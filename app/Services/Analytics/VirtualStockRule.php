@@ -53,17 +53,21 @@ final class VirtualStockRule
 
     /**
      * Условие «строка остатка условная» для подзапроса к таблице остатков (столбцы без префикса).
+     *
+     * @param  string  $salesWhere  условие области доступа для подзапроса к продажам («категория … AND магазин …», без « AND »
+     *                              в начале); без него подзапрос читает все склады с продажами
      */
-    public function virtualRowCondition(): string
+    public function virtualRowCondition(string $salesWhere = ''): string
     {
         if (! $this->enabled()) {
             return '0';
         }
 
         $condition = sprintf(
-            'quantity >= %s AND warehouse IN (SELECT DISTINCT warehouse FROM %s)',
+            'quantity >= %s AND warehouse IN (SELECT DISTINCT warehouse FROM %s%s)',
             SqlEscaper::number($this->minQuantity()),
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES),
+            $salesWhere === '' ? '' : ' WHERE '.$salesWhere,
         );
 
         $genuine = $this->genuineCategories();
@@ -78,9 +82,9 @@ final class VirtualStockRule
     /**
      * Условие «строка остатка настоящая» — для WHERE подзапроса остатков и для sumIf.
      */
-    public function realRowCondition(): string
+    public function realRowCondition(string $salesWhere = ''): string
     {
-        return $this->enabled() ? 'NOT '.$this->virtualRowCondition() : '1';
+        return $this->enabled() ? 'NOT '.$this->virtualRowCondition($salesWhere) : '1';
     }
 
     /**

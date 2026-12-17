@@ -91,6 +91,13 @@ final class RankingMeasureGuard
             return null;
         }
 
+        foreach ($arguments['filters'] ?? [] as $filter) {
+            if (($filter['column'] ?? null) === $dimension && ($filter['operator'] ?? 'eq') === 'eq'
+                && count($arguments['dimensions']) === 1) {
+                return null;
+            }
+        }
+
         return $call;
     }
 

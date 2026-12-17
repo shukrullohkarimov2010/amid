@@ -189,7 +189,7 @@ final class WriteRequestDetector
         'изменяется', 'изменяются', 'меняется', 'меняются',
     ];
 
-    public function isWriteRequest(string $query): bool
+    public function isWriteRequest(string $query, ?DialogueFrame $frame = null): bool
     {
         // «Стиральный порошок» — товар, а не просьба «стирай»: основа «стира» из перечня уничтожающих глаголов
         // совпадала с прилагательным, и вопрос о выручке по порошку получал отказ по режиму чтения.
@@ -220,6 +220,10 @@ final class WriteRequestDetector
         // наклонение — «как повысить цены» это вопрос о совете, а не просьба о записи.
         if (preg_match(self::PRICE_COMMAND, $normalized) === 1 || preg_match(self::WRITE_PHRASES, $normalized) === 1) {
             return true;
+        }
+
+        if ($frame !== null && ReportEdit::parse($query, $frame)?->metrics) {
+            return false;
         }
 
         if ($this->contains($normalized, self::PRESENTATION)) {

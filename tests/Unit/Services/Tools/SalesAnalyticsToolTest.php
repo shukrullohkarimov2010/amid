@@ -101,6 +101,8 @@ class SalesAnalyticsToolTest extends TestCase
         $this->assertStringContainsString("date >= '2026-09-01' AND date <= '2026-09-28'", $comparison);
         $this->assertStringContainsString("date >= '2026-08-04' AND date <= '2026-08-31'", $comparison);
         $this->assertStringNotContainsString('2026-09-30', $comparison, 'Период вышел за последнюю загруженную дату.');
+        $this->assertStringContainsString('4,23 %', $result['data']['conclusion']);
+        $this->assertStringContainsString('4,26 %', $result['data']['conclusion']);
         $this->assertTrue($result['success'] ?? false);
     }
 
@@ -169,5 +171,70 @@ class SalesAnalyticsToolTest extends TestCase
         Carbon::setTestNow();
 
         parent::tearDown();
+    }
+
+    private function emptySelectionTool(bool $confirm): SalesAnalyticsTool
+    {
+        Cache::flush();
+        $warehouse = new class($confirm) extends ClickHouseService
+        {
+            public function __construct(private readonly bool $confirm) {}
+
+            public function readQuery(string $query): array
+            {
+                if (str_contains($query, 'min(date)')) {
+                    return [['first_date' => '2025-01-01', 'last_date' => '2026-09-28', 'rows' => 100]];
+                }
+                if (str_contains($query, 'matching_rows')) {
+                    return $this->confirm && str_contains($query, "date >= '2026-08-01'") ? [['matching_rows' => '0']] : [];
+                }
+                if (str_contains($query, 'period_label') && substr_count($query, 'count() AS source_row_count') === 2) {
+                    return [
+                        ['source_row_count' => 1, 'period_label' => 'current', 'revenue' => 0, 'margin' => 0],
+                        ['source_row_count' => 0, 'period_label' => 'comparison', 'revenue' => 0, 'margin' => 0],
+                    ];
+                }
+                if (str_contains($query, 'source_row_count')) {
+                    return [['is_summary' => 1, 'source_row_count' => 0]];
+                }
+                if (str_contains($query, 'GROUP BY')) {
+                    return [];
+                }
+
+                return [['updated_at' => '2026-09-28 07:50:03']];
+            }
+        };
+        $this->app->instance(ClickHouseService::class, $warehouse);
+        $health = $this->createMock(ClickHouseHealthCheck::class);
+        $health->method('isAvailable')->willReturn(true);
+
+        return new SalesAnalyticsTool($health);
+    }
+
+    public function test_comparison_preserves_a_real_zero_but_never_computes_against_an_empty_side(): void
+    {
+        $data = $this->emptySelectionTool(true)->execute(['metric' => 'comparison',
+            'period_start' => '2026-09-01', 'period_end' => '2026-09-28',
+            'compare_start' => '2026-08-01', 'compare_end' => '2026-08-28'])['data'];
+        $this->assertSame('partial', $data['status']);
+        $this->assertSame(0.0, $data['current_period_only']['revenue']);
+        $this->assertArrayNotHasKey('changes', $data);
+        $this->assertArrayNotHasKey('comparison', $data);
+    }
+
+    public function test_a_failed_empty_probe_is_a_system_failure(): void
+    {
+        $this->expectException(DataSourceUnavailableException::class);
+        $this->emptySelectionTool(false)->execute(['metric' => 'revenue', 'period_start' => '2026-08-01', 'period_end' => '2026-08-28']);
+    }
+
+    public function test_empty_sales_metrics_are_verified_with_the_same_dates(): void
+    {
+        $tool = $this->emptySelectionTool(true);
+        foreach (['revenue', 'margin', 'average_check', 'summary', 'top_products'] as $metric) {
+            $data = $tool->execute(['metric' => $metric, 'period_start' => '2026-08-01', 'period_end' => '2026-08-28'])['data'];
+            $this->assertSame('no_data', $data['status']);
+            $this->assertArrayNotHasKey('total', $data);
+        }
     }
 }

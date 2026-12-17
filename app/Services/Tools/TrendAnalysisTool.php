@@ -10,6 +10,7 @@ use App\Exceptions\InvalidAnalyticsQueryException;
 use App\Models\User;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\Metrics;
+use App\Services\Analytics\SemanticLayer;
 
 /**
  * Динамика показателя во времени: ряд значений, сглаживание, тренд.
@@ -106,10 +107,34 @@ final class TrendAnalysisTool extends AnalyticsBaseTool
             $filters = $this->buildFilters($arguments['filters'] ?? [], $table);
             $rows = $this->fetch($this->buildQuery($table, $measure, $grain, $period, $filters));
 
+            $diagnosis = null;
+            if ($rows === []) {
+                [$diagnosis, $message] = $this->emptySelectionReason($table, $period, $filters);
+                if ($diagnosis === 'inconsistent') {
+                    return $this->error($message, 'tool_failed');
+                }
+            }
+            $truncated = count($rows) > self::MAX_POINTS;
+            $data = $this->analyze(array_slice($rows, 0, self::MAX_POINTS), $table, $measure, $grain, $arguments, $period);
+            if ($diagnosis !== null) {
+                $data['diagnosis'] = $diagnosis;
+                $data['status'] = 'no_data';
+                $data['conclusion'] = $message;
+            } elseif ($truncated) {
+                $data['truncated'] = true;
+                $data['summary']['total'] = null;
+                $data['conclusion'] = 'Показаны только первые '.self::MAX_POINTS.' точек. Расчёты относятся к показанной части ряда. '.$data['conclusion'];
+            } elseif ($rows !== [] && ! (new SemanticLayer($this->schema))->isAdditive($table, $measure, [$grain])) {
+                $totalRows = $this->fetch(sprintf('SELECT %s AS period_value FROM %s WHERE %s',
+                    $this->schema->measureExpression($table, $measure), $this->schema->qualifiedName($table),
+                    $this->compiler->compileWhere($table, $period, $filters)));
+                $total = $this->nullableFloat($totalRows[0]['period_value'] ?? null);
+                $data['summary']['total'] = $total === null ? null : Metrics::round($total, 2);
+            }
+
             return $this->success(
-                $this->analyze($rows, $table, $measure, $grain, $arguments, $period)
-                + $this->sourceMeta($period),
-                'Динамика показателя рассчитана',
+                $data + $this->sourceMeta($period, table: $table),
+                $message ?? 'Динамика показателя рассчитана',
             );
         });
     }
@@ -131,7 +156,7 @@ final class TrendAnalysisTool extends AnalyticsBaseTool
             $this->schema->measureExpression($table, $measure),
             $this->schema->qualifiedName($table),
             $this->compiler->compileWhere($table, $period, $filters),
-            self::MAX_POINTS,
+            self::MAX_POINTS + 1,
         );
     }
 
@@ -160,31 +185,35 @@ final class TrendAnalysisTool extends AnalyticsBaseTool
                 'unit' => $meta['unit'],
                 'grain' => $grain,
                 'points' => [],
-                'conclusion' => 'За выбранный период данных нет. Это достоверный результат — '
-                    .'сообщи об отсутствии данных, не описывай динамику по памяти.',
             ];
         }
 
-        $values = array_map(fn (array $row): float => $this->floatOrZero($row['value'] ?? null), $rows);
+        $values = array_map(fn (array $row): ?float => $this->nullableFloat($row['value'] ?? null), $rows);
         $buckets = array_map(static fn (array $row): string => (string) ($row['bucket'] ?? ''), $rows);
 
         $window = isset($arguments['moving_average_window'])
             ? max(2, min((int) $arguments['moving_average_window'], 30))
             : null;
 
-        $movingAverage = $window !== null ? Metrics::movingAverage($values, $window) : null;
+        $partial = $this->partialEdges($buckets, $grain, $period);
+        $observed = array_filter($values, static fn (?float $value): bool => $value !== null);
+        $comparable = array_values(array_diff(array_keys($observed), $partial));
 
         $points = [];
 
         foreach ($values as $index => $value) {
-            $previous = $index > 0 ? $values[$index - 1] : null;
+            $previous = in_array($index, $comparable, true) && in_array($index - 1, $comparable, true) ? $values[$index - 1] : null;
+            $average = null;
+            if ($window !== null && $index + 1 >= $window && ! array_diff(range($index + 1 - $window, $index), $comparable)) {
+                $average = Metrics::round(array_sum(array_slice($values, $index + 1 - $window, $window)) / $window, 2);
+            }
 
             $points[] = [
                 'period' => $buckets[$index],
-                'value' => Metrics::round($value, 2),
+                'value' => $value === null ? null : Metrics::round($value, 2),
                 'change_absolute' => $previous !== null ? Metrics::delta($value, $previous) : null,
                 'change_percent' => $previous !== null ? Metrics::growth($value, $previous) : null,
-                'moving_average' => $movingAverage[$index] ?? null,
+                'moving_average' => $average,
             ];
         }
 
@@ -196,22 +225,18 @@ final class TrendAnalysisTool extends AnalyticsBaseTool
         // август (14 514 992,21)» — величина настоящая, вывод ложный: в этом
         // августе пять дней данных против тридцати одного у остальных.
         // Экстремумы считаются только по полным шагам.
-        $partial = $this->partialEdges($buckets, $grain, $period);
-        $complete = array_values(array_diff(array_keys($values), $partial));
-
-        $comparable = $complete === [] ? array_keys($values) : $complete;
         $comparableValues = array_map(static fn (int $i): float => $values[$i], $comparable);
 
         // Тренд, разброс и «с первого к последнему» — по полным шагам. Окно «август» по неделям
         // начинается с недели 27 июля (в ней два августовских дня) и кончается неделей 31 августа
         // (один день): «снижение на 62,6 %» и «худшая неделя — последняя» были числом дней, а не
         // спадом, и тенденцию «снижение» ряд из четырёх ровных недель не давал.
-        $trend = Metrics::linearTrend($comparableValues);
-        $firstComplete = $comparableValues[0];
-        $lastComplete = $comparableValues[count($comparableValues) - 1];
+        $trend = count($comparableValues) >= 2 ? Metrics::linearTrend($comparableValues) : null;
+        $firstComplete = $comparableValues[0] ?? null;
+        $lastComplete = $comparableValues[count($comparableValues) - 1] ?? null;
 
-        $maxIndex = $comparable[(int) array_search(max($comparableValues), $comparableValues, true)];
-        $minIndex = $comparable[(int) array_search(min($comparableValues), $comparableValues, true)];
+        $maxIndex = $comparable === [] ? null : $comparable[(int) array_search(max($comparableValues), $comparableValues, true)];
+        $minIndex = $comparable === [] ? null : $comparable[(int) array_search(min($comparableValues), $comparableValues, true)];
 
         return [
             'measure' => $measure,
@@ -221,24 +246,24 @@ final class TrendAnalysisTool extends AnalyticsBaseTool
             'points_count' => count($points),
             'points' => $points,
             'summary' => [
-                'total' => Metrics::round(array_sum($values), 2),
+                'total' => $observed === [] ? null : Metrics::round(array_sum($observed), 2),
                 // До копеек, как и соседние величины: среднее уходит модели
                 // и пересказывается дословно — живой ответ сообщал «при
                 // средней величине 102 769 917,0246 рублей в месяц».
                 // Метрика считает с четырьмя знаками для статистики,
                 // но в ответ идёт показанное значение.
-                'average' => ($mean = Metrics::mean($values)) === null
+                'average' => ($mean = Metrics::mean(array_values($observed))) === null
                     ? null
                     : Metrics::round($mean, 2),
-                'first_value' => Metrics::round($firstComplete, 2),
-                'last_value' => Metrics::round($lastComplete, 2),
+                'first_value' => $firstComplete === null ? null : Metrics::round($firstComplete, 2),
+                'last_value' => $lastComplete === null ? null : Metrics::round($lastComplete, 2),
                 // Какие именно шаги сравниваются: окно «последние 12 месяцев» начинается и кончается неполными месяцами,
                 // и «снижение на 3,15%» без названия шагов читалось как изменение за всё окно.
-                'first_complete_period' => $this->readable($buckets[$comparable[0]], $grain),
-                'last_complete_period' => $this->readable($buckets[$comparable[count($comparable) - 1]], $grain),
-                'change_percent_first_to_last' => Metrics::growth($lastComplete, $firstComplete),
-                'best_period' => ['period' => $buckets[$maxIndex], 'value' => Metrics::round($values[$maxIndex], 2)],
-                'worst_period' => ['period' => $buckets[$minIndex], 'value' => Metrics::round($values[$minIndex], 2)],
+                'first_complete_period' => $firstComplete === null ? null : $this->readable($buckets[$comparable[0]], $grain),
+                'last_complete_period' => $lastComplete === null ? null : $this->readable($buckets[$comparable[count($comparable) - 1]], $grain),
+                'change_percent_first_to_last' => count($comparable) < 2 ? null : Metrics::growth($lastComplete, $firstComplete),
+                'best_period' => $maxIndex === null ? null : ['period' => $buckets[$maxIndex], 'value' => Metrics::round($values[$maxIndex], 2)],
+                'worst_period' => $minIndex === null ? null : ['period' => $buckets[$minIndex], 'value' => Metrics::round($values[$minIndex], 2)],
                 // Неполные шаги названы поимённо: они остаются в ряду и на
                 // графике — выбрасывать данные нельзя, — но из сравнения
                 // «лучший и худший» исключены.
@@ -250,6 +275,7 @@ final class TrendAnalysisTool extends AnalyticsBaseTool
             'conclusion' => $this->conclusion($trend['slope'] ?? null, $comparableValues, $meta['label'])
                 .$this->changeNote($buckets, $comparable, $comparableValues, $grain, $partial, count($values))
                 .$this->partialNote($buckets, $partial)
+                .($observed === $values ? '' : ' Для части шагов показатель не определён.')
                 .$this->stepsNote($buckets, $values, $partial, $grain),
         ];
     }
@@ -328,12 +354,13 @@ final class TrendAnalysisTool extends AnalyticsBaseTool
      * Неполный шаг называется со своей величиной и с оговоркой, что она неполная, но не пропадает.
      *
      * @param  list<string>  $buckets
-     * @param  list<float>  $values
+     * @param  list<float|null>  $values
      * @param  list<int>  $partial
      */
     private function stepsNote(array $buckets, array $values, array $partial, string $grain): string
     {
-        if (count($values) < 2 || count($values) > 24) {
+        // До тридцати одного шага: ряд по дням за месяц называется целиком, как и остальные перечни по строкам.
+        if (count($values) > 31) {
             return '';
         }
 
@@ -343,7 +370,7 @@ final class TrendAnalysisTool extends AnalyticsBaseTool
             $steps[] = sprintf(
                 '%s — %s%s',
                 $this->readable($buckets[$index], $grain),
-                number_format((float) $value, 2, ',', ' '),
+                $value === null ? 'не определено' : number_format($value, 2, ',', ' '),
                 in_array($index, $partial, true) ? ' (неполный)' : '',
             );
         }

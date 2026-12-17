@@ -41,7 +41,8 @@ class UnderperformanceToolTest extends TestCase
                     ['first_date' => '2023-08-14', 'last_date' => '2026-08-13', 'rows' => 500000],
                 ],
                 str_contains($sql, 'max(updated_at)') => [['updated_at' => '2026-08-13 03:15:00']],
-                str_contains($sql, 'weak_months') => $rows,
+                str_contains($sql, 'grouping_level') => $this->overviewRows($rows),
+                str_contains($sql, 'any(sku) AS sku') => $this->detailRows($rows),
                 str_contains($sql, 'network_price') => [
                     ['product_name' => 'Виски «Купаж» 0,5 л', 'network_price' => $networkPrice],
                 ],
@@ -62,6 +63,45 @@ class UnderperformanceToolTest extends TestCase
                 $answer,
             )));
         });
+    }
+
+    /**
+     * Ответ общего запроса: пары, магазины и итог приходят одним набором строк, уровень — в grouping_level.
+     *
+     * @param  array<int, array<string, mixed>>  $pairs
+     * @return array<int, array<string, mixed>>
+     */
+    private function overviewRows(array $pairs): array
+    {
+        $shortfall = array_sum(array_column($pairs, 'shortfall'));
+        $stores = array_values(array_unique(array_column($pairs, 'warehouse')));
+
+        $rows = array_map(
+            static fn (array $pair): array => ['grouping_level' => 0] + array_diff_key($pair, ['sku' => 1, 'category' => 1]),
+            $pairs,
+        );
+
+        foreach ($stores as $store) {
+            $rows[] = ['grouping_level' => 2, 'warehouse' => $store, 'pairs' => count($pairs), 'shortfall' => $shortfall];
+        }
+
+        $rows[] = ['grouping_level' => 3, 'pairs' => count($pairs), 'stores' => count($stores), 'shortfall' => $shortfall];
+
+        return $rows;
+    }
+
+    /**
+     * Ответ запроса артикулов и категорий названных пар.
+     *
+     * @param  array<int, array<string, mixed>>  $pairs
+     * @return array<int, array<string, mixed>>
+     */
+    private function detailRows(array $pairs): array
+    {
+        return array_map(
+            static fn (array $pair): array => array_intersect_key($pair, ['product_name' => 1, 'warehouse' => 1, 'sku' => 1, 'category' => 1]),
+            $pairs,
+        );
     }
 
     /**

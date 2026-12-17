@@ -8,6 +8,7 @@ use App\Exceptions\CategoryScopeViolationException;
 use App\Models\User;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\SqlEscaper;
+use Illuminate\Support\Facades\Auth;
 
 /**
  * Ограничение чтения витрины закреплёнными за пользователем категориями.
@@ -111,10 +112,51 @@ final class CategoryScope
         self::$on = false;
 
         try {
-            return $action();
+            // Сведения о самой витрине не принадлежат ни категории, ни магазину: снимается и ограничение по магазинам.
+            return StoreScope::withoutScope($action);
         } finally {
             self::$on = $previous;
         }
+    }
+
+    /**
+     * Область для кода, который не получает пользователя параметром (справочники планировщика).
+     *
+     * Действующая `run()` главнее; иначе — область вошедшего пользователя запроса; без пользователя
+     * (консоль, очередь, проверки) ограничения нет.
+     *
+     * @return list<string>|null
+     */
+    public static function forCurrentRequest(): ?array
+    {
+        $active = self::active();
+
+        if ($active !== null) {
+            return $active;
+        }
+
+        // Защита, в которой вошёл пользователь, задана middleware запроса (`auth:*` делает её основной),
+        // поэтому спрашивается именно основная; запрос — запасной путь.
+        $user = Auth::user() ?? (app()->bound('request') ? request()->user() : null);
+
+        return $user instanceof User ? self::forUser($user) : null;
+    }
+
+    /**
+     * Стабильный отпечаток области: входит в ключ любого кэша, содержимое которого зависит от прав.
+     *
+     * @param  list<string>|null  $categories  null — без ограничения
+     */
+    public static function fingerprint(?array $categories): string
+    {
+        if ($categories === null) {
+            return 'all';
+        }
+
+        $unique = array_values(array_unique(array_map('strval', $categories)));
+        sort($unique);
+
+        return substr(sha1((string) json_encode($unique, JSON_UNESCAPED_UNICODE)), 0, 16);
     }
 
     /**

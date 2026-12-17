@@ -8,6 +8,7 @@ use App\Models\ChatMessage;
 use App\Models\Conversation;
 use App\Models\ConversationExport;
 use App\Models\User;
+use App\Services\Authorization\AccessScope;
 use App\Services\Authorization\CategoryScope;
 use App\Services\Tools\BaseTool;
 use App\Services\Tools\ToolRegistry;
@@ -162,6 +163,17 @@ final class ConversationExportService
             if ($tool instanceof BaseTool) {
                 $scopes[] = [$tool->allowedCategories($sender), $tool->allowedCategories($recipient)];
             }
+        }
+
+        // Область доступа сравнивается целиком (DATA-006): магазины — так же, как категории. Получатель, ограниченный
+        // магазинами, не получает диалог отправителя, видевшего больше его магазинов (или всю сеть).
+        $senderStores = AccessScope::forUser($sender)->stores;
+        $recipientStores = AccessScope::forUser($recipient)->stores;
+
+        if ($recipientStores !== null && ($senderStores === null || array_diff($senderStores, $recipientStores) !== [])) {
+            $this->refuse($conversation, $sender, $recipient, 'category_scope', [],
+                'Диалог не передан: получателю доступны только отдельные магазины, а в диалоге могут быть данные по другим. '
+                .'Передать такой диалог можно тому, кому доступны все ваши магазины, или администратору.');
         }
 
         foreach ($scopes as [$senderCategories, $recipientCategories]) {

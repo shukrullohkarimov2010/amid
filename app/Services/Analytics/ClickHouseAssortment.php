@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace App\Services\Analytics;
 
 use App\Contracts\KnowsTheAssortment;
+use App\Services\Authorization\AccessScope;
+use App\Services\Authorization\CategoryScope;
+use App\Services\Authorization\StoreScope;
 use App\Services\Data\ClickHouseService;
 use App\Support\WordStart;
 use Illuminate\Support\Facades\Cache;
@@ -46,6 +49,34 @@ final class ClickHouseAssortment implements KnowsTheAssortment
     ) {}
 
     /**
+     * Справочник под областью доступа вошедшего пользователя.
+     *
+     * Названия товаров и категорий — тоже данные: подсказка «похожие категории» или число позиций с таким
+     * словом, посчитанные по всему ассортименту, показывают ограниченному пользователю то, чего он видеть не должен
+     * (NLP-001, QA-003). Поэтому справочник строится в области доступа: условие по категории ставит сам запрос, а
+     * ключ кэша включает отпечаток области — результат одного пользователя другому не достаётся.
+     *
+     * Область берётся из действующей `CategoryScope::run` либо из вошедшего пользователя запроса: на стадии
+     * планирования области ещё нет, а справочник уже читается. Без пользователя (консоль, очередь) ограничения нет.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $load
+     * @return T
+     */
+    private function remember(string $key, callable $load): mixed
+    {
+        $access = AccessScope::forCurrentRequest();
+
+        // Отпечаток области — категории и магазины вместе (`AccessScope::hash`): справочник одного пользователя другому не достаётся.
+        return Cache::remember(
+            $key.':scope:'.$access->hash,
+            self::CACHE_TTL_SECONDS,
+            fn (): mixed => $access->isRestricted() ? AccessScope::run($access, $load) : CategoryScope::withoutScope($load),
+        );
+    }
+
+    /**
      * @param  list<string>  $stems
      * @return array<string, int>
      */
@@ -60,7 +91,7 @@ final class ClickHouseAssortment implements KnowsTheAssortment
         $key = 'analytics:assortment:stems:'.self::MATCH_RULE.':'.md5(implode('|', $stems));
 
         /** @var array<string, int> */
-        return Cache::remember($key, self::CACHE_TTL_SECONDS, function () use ($stems): array {
+        return $this->remember($key, function () use ($stems): array {
             $selects = [];
 
             foreach ($stems as $i => $stem) {
@@ -72,9 +103,10 @@ final class ClickHouseAssortment implements KnowsTheAssortment
             }
 
             $sql = sprintf(
-                'SELECT %s FROM %s WHERE is_active = 1',
+                'SELECT %s FROM %s WHERE is_active = 1%s',
                 implode(', ', $selects),
                 $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
+                CategoryScope::andCondition('category'),
             );
 
             $row = $this->clickHouse->readQuery($sql)[0] ?? [];
@@ -101,7 +133,7 @@ final class ClickHouseAssortment implements KnowsTheAssortment
 
         $key = 'analytics:assortment:all-stems:'.self::MATCH_RULE.':'.md5(implode('|', $stems));
 
-        return Cache::remember($key, self::CACHE_TTL_SECONDS, function () use ($stems): int {
+        return $this->remember($key, function () use ($stems): int {
             $conditions = [];
 
             foreach ($stems as $stem) {
@@ -112,9 +144,10 @@ final class ClickHouseAssortment implements KnowsTheAssortment
             }
 
             $sql = sprintf(
-                'SELECT count() AS n FROM %s WHERE is_active = 1 AND %s',
+                'SELECT count() AS n FROM %s WHERE is_active = 1 AND %s%s',
                 $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
                 implode(' AND ', $conditions),
+                CategoryScope::andCondition('category'),
             );
 
             return (int) ($this->clickHouse->readQuery($sql)[0]['n'] ?? 0);
@@ -131,7 +164,7 @@ final class ClickHouseAssortment implements KnowsTheAssortment
         $key = 'analytics:assortment:names:'.self::MATCH_RULE.':'.md5($quoted.'|'.implode('|', $stems).'|'.$suffix);
 
         /** @var list<string> */
-        return Cache::remember($key, self::CACHE_TTL_SECONDS, function () use ($quoted, $stems, $suffix): array {
+        return $this->remember($key, function () use ($quoted, $stems, $suffix): array {
             $conditions = [sprintf('positionCaseInsensitiveUTF8(name, %s) > 0', SqlEscaper::literal('«'.$quoted.'»'))];
 
             foreach ($stems as $stem) {
@@ -143,9 +176,10 @@ final class ClickHouseAssortment implements KnowsTheAssortment
             }
 
             $sql = sprintf(
-                'SELECT name FROM %s WHERE is_active = 1 AND %s ORDER BY name LIMIT 5',
+                'SELECT name FROM %s WHERE is_active = 1 AND %s%s ORDER BY name LIMIT 5',
                 $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
                 implode(' AND ', $conditions),
+                CategoryScope::andCondition('category'),
             );
 
             return array_values(array_map(static fn (array $row): string => (string) $row['name'], $this->clickHouse->readQuery($sql)));
@@ -167,7 +201,7 @@ final class ClickHouseAssortment implements KnowsTheAssortment
         $key = 'analytics:assortment:endings:'.md5(implode('|', $suffixes));
 
         /** @var array<string, int> */
-        return Cache::remember($key, self::CACHE_TTL_SECONDS, function () use ($suffixes): array {
+        return $this->remember($key, function () use ($suffixes): array {
             $selects = [];
 
             foreach ($suffixes as $i => $suffix) {
@@ -184,9 +218,10 @@ final class ClickHouseAssortment implements KnowsTheAssortment
             }
 
             $sql = sprintf(
-                'SELECT %s FROM %s WHERE is_active = 1',
+                'SELECT %s FROM %s WHERE is_active = 1%s',
                 implode(', ', $selects),
                 $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
+                CategoryScope::andCondition('category'),
             );
 
             $row = $this->clickHouse->readQuery($sql)[0] ?? [];
@@ -234,12 +269,13 @@ final class ClickHouseAssortment implements KnowsTheAssortment
         $key = 'analytics:assortment:category-of:'.self::MATCH_RULE.':'.md5(mb_strtolower($stem));
 
         /** @var string|null */
-        return Cache::remember($key, self::CACHE_TTL_SECONDS, function () use ($stem): ?string {
+        return $this->remember($key, function () use ($stem): ?string {
             $sql = sprintf(
                 'SELECT category, count() AS n FROM %s WHERE is_active = 1 '
-                    .'AND match(lowerUTF8(name), %s) GROUP BY category ORDER BY n DESC LIMIT 2',
+                    .'AND match(lowerUTF8(name), %s)%s GROUP BY category ORDER BY n DESC LIMIT 2',
                 $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
                 SqlEscaper::literal($this->wordStartPattern($stem)),
+                CategoryScope::andCondition('category'),
             );
 
             $rows = $this->clickHouse->readQuery($sql);
@@ -312,11 +348,12 @@ final class ClickHouseAssortment implements KnowsTheAssortment
         $key = 'analytics:assortment:sku-prefix:'.$prefix;
 
         /** @var list<string> */
-        return Cache::remember($key, self::CACHE_TTL_SECONDS, function () use ($prefix): array {
+        return $this->remember($key, function () use ($prefix): array {
             $sql = sprintf(
-                'SELECT DISTINCT sku AS value FROM %s WHERE is_active = 1 AND upper(sku) LIKE %s',
+                'SELECT DISTINCT sku AS value FROM %s WHERE is_active = 1 AND upper(sku) LIKE %s%s',
                 $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
                 SqlEscaper::literal($prefix.'%'),
+                CategoryScope::andCondition('category'),
             );
 
             $skus = [];
@@ -341,11 +378,14 @@ final class ClickHouseAssortment implements KnowsTheAssortment
      */
     public function warehouses(): array
     {
+        // Названия чужих магазинов — тоже данные: перечень по области пользователя, и ключ кэша несёт её отпечаток.
+        $allowed = AccessScope::forCurrentRequest()->stores;
+
         /** @var list<string> */
         return Cache::remember(
-            'analytics:assortment:warehouses',
+            'analytics:assortment:warehouses:stores:'.StoreScope::fingerprint($allowed),
             self::CACHE_TTL_SECONDS,
-            function (): array {
+            fn (): array => CategoryScope::withoutScope(function () use ($allowed): array {
                 $sql = sprintf(
                     'SELECT DISTINCT warehouse AS value FROM ('
                         .'SELECT warehouse FROM %s UNION ALL SELECT warehouse FROM %s'
@@ -360,13 +400,13 @@ final class ClickHouseAssortment implements KnowsTheAssortment
                 foreach ($this->clickHouse->readQuery($sql) as $row) {
                     $value = (string) ($row['value'] ?? '');
 
-                    if ($value !== '') {
+                    if ($value !== '' && ($allowed === null || in_array($value, $allowed, true))) {
                         $warehouses[] = $value;
                     }
                 }
 
                 return $warehouses;
-            },
+            }),
         );
     }
 
@@ -376,14 +416,14 @@ final class ClickHouseAssortment implements KnowsTheAssortment
     public function categories(): array
     {
         /** @var list<string> */
-        return Cache::remember(
+        return $this->remember(
             'analytics:assortment:categories',
-            self::CACHE_TTL_SECONDS,
             function (): array {
                 $sql = sprintf(
-                    'SELECT DISTINCT category AS value FROM %s WHERE category != %s ORDER BY value',
+                    'SELECT DISTINCT category AS value FROM %s WHERE category != %s%s ORDER BY value',
                     $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES),
                     SqlEscaper::literal(''),
+                    AccessScope::andCondition(AnalyticsSchema::TABLE_SALES),
                 );
 
                 $categories = [];

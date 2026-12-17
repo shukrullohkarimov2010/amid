@@ -59,6 +59,12 @@ function stockScopeMart(): ClickHouseService
         {
             CategoryScope::assertScoped($query);
             app(ReadOnlyQueryGuard::class)->assertReadOnly($query);
+
+            // Полнота последних дней (DATA-010) — сведения о самой витрине, читаются вне ограничения и не данные ответа.
+            if (str_contains($query, 'AS day, count() AS lines')) {
+                return [];
+            }
+
             $this->queries[] = $query;
 
             // Запрос с условием по категориям получает только названные в нём; без условия — всё.
@@ -277,6 +283,12 @@ test('the stock value split into virtual and real stock is read under the catego
         {
             CategoryScope::assertScoped($query);
             app(ReadOnlyQueryGuard::class)->assertReadOnly($query);
+
+            // Полнота последних дней (DATA-010) — сведения о самой витрине, читаются вне ограничения и не данные ответа.
+            if (str_contains($query, 'AS day, count() AS lines')) {
+                return [];
+            }
+
             $this->queries[] = $query;
 
             if (str_contains($query, 'AS stock_virtual_value')) {
@@ -385,6 +397,12 @@ test('the stock value by category lists categories with the virtual stock apart,
         {
             CategoryScope::assertScoped($query);
             app(ReadOnlyQueryGuard::class)->assertReadOnly($query);
+
+            // Полнота последних дней (DATA-010) — сведения о самой витрине, читаются вне ограничения и не данные ответа.
+            if (str_contains($query, 'AS day, count() AS lines')) {
+                return [];
+            }
+
             $this->queries[] = $query;
 
             if (str_contains($query, 'AS stock_virtual_value')) {

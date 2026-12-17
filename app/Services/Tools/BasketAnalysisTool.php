@@ -11,6 +11,8 @@ use App\Models\User;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\Metrics;
 use App\Services\Analytics\SqlEscaper;
+use App\Services\Authorization\AccessScope;
+use App\Services\Authorization\CategoryScope;
 
 /**
  * Анализ состава чека: с чем товар покупают вместе и что с ним
@@ -69,7 +71,7 @@ final class BasketAnalysisTool extends AnalyticsBaseTool implements RequiresGrou
      */
     public function groundedTextArguments(): array
     {
-        return ['query', 'sku', 'category', 'warehouse'];
+        return ['query', 'sku', 'category', 'other_category', 'warehouse'];
     }
 
     public function definition(): ToolCallDefinition
@@ -94,12 +96,19 @@ final class BasketAnalysisTool extends AnalyticsBaseTool implements RequiresGrou
                             .'top_pairs — самые частые пары по всему ассортименту, товар называть не нужно. '
                             .'Режим top_pairs отвечает на вопрос «какие товары чаще всего покупают вместе» '
                             .'вообще, без названного товара.',
-                        'enum' => ['together', 'exclusive', 'top_pairs'],
+                        'enum' => ['together', 'exclusive', 'top_pairs', 'intersection', 'difference'],
                     ],
                     'query' => [
                         'type' => 'string',
                         'description' => 'Слово в наименовании, задающее целевую группу: «лимонад», «сок». '
                             .'Поиск регистронезависимый по вхождению.',
+                    ],
+                    'other_category' => ['type' => 'string', 'description' => 'Вторая точная категория. Для intersection обе в чеке, для difference первая без второй.'],
+                    'partner_dimension' => ['type' => 'string', 'enum' => ['category', 'product_name'], 'description' => 'Группировка сопутствующих покупок.'],
+                    'order_by' => [
+                        'type' => 'string',
+                        'enum' => ['lift', 'baskets_together'],
+                        'description' => 'В режиме together сортировать по силе связи или по числу разных общих чеков.',
                     ],
                     'sku' => [
                         'type' => 'string',
@@ -140,9 +149,9 @@ final class BasketAnalysisTool extends AnalyticsBaseTool implements RequiresGrou
         return $this->guarded(function () use ($arguments, $user): array {
             $mode = (string) ($arguments['mode'] ?? 'together');
 
-            if (! in_array($mode, ['together', 'exclusive', 'top_pairs'], true)) {
+            if (! in_array($mode, ['together', 'exclusive', 'top_pairs', 'intersection', 'difference'], true)) {
                 throw InvalidAnalyticsQueryException::invalidFilter(
-                    'режим должен быть together, exclusive или top_pairs',
+                    'неизвестная операция над чеками',
                 );
             }
 
@@ -165,6 +174,11 @@ final class BasketAnalysisTool extends AnalyticsBaseTool implements RequiresGrou
             $period = $this->periodFor($arguments);
             $scope = $this->scopeCondition($arguments, $period);
 
+            $scope .= AccessScope::andCondition(AnalyticsSchema::TABLE_SALES);
+            if (in_array($mode, ['intersection', 'difference'], true)) {
+                return $this->categoryCounts($arguments, $scope, $period, $mode);
+            }
+
             $baskets = $this->basketCounts($scope, $target);
 
             if ($baskets['documents_usable'] === false) {
@@ -181,8 +195,9 @@ final class BasketAnalysisTool extends AnalyticsBaseTool implements RequiresGrou
                     'found' => false,
                     'mode' => $mode,
                     'selection' => $this->selectionDescription($arguments),
-                    'conclusion' => 'За период нет ни одного чека с этим товаром. Это достоверный '
-                        .'результат: сообщи об отсутствии продаж и не описывай корзину по памяти.',
+                    'conclusion' => isset($arguments['query']) && ! isset($arguments['sku'])
+                        ? 'По переданному фрагменту названия чеков не найдено. Проверь написание товара или категории через resolve_entity и повтори с точным sku или category. Не описывай корзину по памяти.'
+                        : 'За период нет ни одного чека с этим товаром. Сообщи об отсутствии продаж и не описывай корзину по памяти.',
                 ] + $this->sourceMeta($period), 'Чеков с этим товаром нет');
             }
 
@@ -190,6 +205,10 @@ final class BasketAnalysisTool extends AnalyticsBaseTool implements RequiresGrou
             $pairs = $found['pairs'];
             $considered = $found['considered'];
             $limit = $this->rowLimit($user, $arguments['limit'] ?? null, 15, 50);
+
+            $shown = array_slice($pairs, 0, $limit);
+            $ranking = ($arguments['partner_dimension'] ?? '') === 'category' && $mode === 'together' && ($arguments['order_by'] ?? '') === 'baskets_together';
+            $rows = array_map(static fn (array $pair): array => ['category' => $pair['partner'], 'receipt_count' => $pair['baskets_together']], $shown);
 
             return $this->success([
                 'found' => $pairs !== [],
@@ -203,15 +222,57 @@ final class BasketAnalysisTool extends AnalyticsBaseTool implements RequiresGrou
                         (float) $baskets['total_baskets'],
                     ),
                 ],
-                'min_baskets_together' => self::MIN_BASKETS_TOGETHER,
+                'min_baskets_together' => $mode === 'together' && ($arguments['order_by'] ?? '') === 'baskets_together' ? 1 : self::MIN_BASKETS_TOGETHER,
                 'pairs_found' => count($pairs),
                 'partners_considered' => $considered,
                 'partners_limit' => self::MAX_PARTNERS,
-                'pairs' => array_slice($pairs, 0, $limit),
+                'pairs' => $shown,
+                ...($ranking ? ['rows' => $rows, 'row_count' => count($rows), 'dimensions' => ['category']] : []),
                 'method_note' => $this->methodNote($mode),
-                'conclusion' => $this->conclusion($mode, $pairs, $baskets, $considered),
+                'conclusion' => $pairs !== [] && $mode === 'together' && ($arguments['order_by'] ?? '') === 'baskets_together'
+                    ? implode(' ', array_map(static fn (array $pair): string => sprintf('«%s» — %d общих чеков.', $pair['partner'], $pair['baskets_together']), array_slice($pairs, 0, $limit)))
+                    : $this->conclusion($mode, $pairs, $baskets, $considered),
             ] + $this->sourceMeta($period), $this->summary($mode, count($pairs)));
         });
+    }
+
+    /**
+     * @param  array<string,mixed>  $arguments
+     * @param  array<string,mixed>  $period
+     * @return array<string,mixed>
+     */
+    private function categoryCounts(array $arguments, string $scope, array $period, string $mode): array
+    {
+        $a = $this->stringOrNull($arguments['category'] ?? null);
+        $b = $this->stringOrNull($arguments['other_category'] ?? null);
+        if ($a === null || $b === null || $a === $b || isset($arguments['sku']) || isset($arguments['query'])) {
+            throw InvalidAnalyticsQueryException::invalidFilter('Укажите две разные категории без отбора по товару.');
+        }
+        $allowed = CategoryScope::active();
+        if ($allowed !== null && array_diff([$a, $b], $allowed) !== []) {
+            return $this->error('Нет доступа к одной из запрошенных категорий.', 'access_denied');
+        }
+        $left = SqlEscaper::literal($a);
+        $right = SqlEscaper::literal($b);
+        $table = $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
+        $sql = 'SELECT countIf(has_a AND has_b) AS both_count, countIf(has_a AND NOT has_b) AS only_count, '
+            ."countIf(has_b) AS b_count, countIf(document_id = '') AS missing_id FROM "
+            ."(SELECT document_id, countIf(category = $left) > 0 AS has_a, countIf(category = $right) > 0 AS has_b "
+            ."FROM $table WHERE $scope AND category IN ($left, $right) GROUP BY document_id)";
+        $row = $this->fetch($sql)[0] ?? [];
+        if (! isset($row['both_count'], $row['only_count'], $row['b_count'], $row['missing_id']) || (int) $row['missing_id'] > 0) {
+            return $this->error('Невозможно проверить состав чеков по номерам документов.', 'baskets_unavailable');
+        }
+        if ((int) $row['b_count'] === 0 || (int) $row['both_count'] + (int) $row['only_count'] === 0) {
+            return $this->error('Уточните категории и период. Для одной из категорий нет подтверждённых чеков в этом отборе.', 'clarification_needed');
+        }
+        $count = (int) $row[$mode === 'intersection' ? 'both_count' : 'only_count'];
+        $label = "«{$a}»".($mode === 'intersection' ? ' и ' : ' без ')."«{$b}»";
+        $conclusion = "Уникальных чеков ($label) — $count.";
+
+        return $this->success(['mode' => $mode, 'found' => true, 'selection' => ['category' => $a, 'other_category' => $b],
+            'label' => $label, 'receipt_count' => $count, 'conclusion' => $conclusion,
+            'row_count' => 1, 'rows' => [['receipt_count' => $count]], 'status' => $count === 0 ? 'ok_zero' : 'ok'] + $this->sourceMeta($period), $conclusion);
     }
 
     /**
@@ -490,14 +551,17 @@ final class BasketAnalysisTool extends AnalyticsBaseTool implements RequiresGrou
         // '...') разрешалось ClickHouse в псевдоним any(category) и запрос
         // падал с ILLEGAL_AGGREGATION. Разбор чеков по категории не работал
         // вовсе — «с чем берут напитки» отвечалось «витрина недоступна».
+        $byFrequency = $mode === 'together' && ($arguments['order_by'] ?? '') === 'baskets_together';
         $sql = sprintf(
             'WITH target_docs AS (SELECT DISTINCT document_id FROM %1$s WHERE %2$s AND %3$s) '
-                .'SELECT product_name AS partner, any(sku) AS sku, any(category) AS partner_category, '
+            .(($arguments['partner_dimension'] ?? '') === 'category'
+                ? "SELECT category AS partner, '' AS partner_sku, any(category) AS partner_category, "
+                : 'SELECT product_name AS partner, any(sku) AS partner_sku, any(category) AS partner_category, ')
                 .'uniqExact(document_id) AS partner_baskets, '
                 .'uniqExactIf(document_id, document_id IN (SELECT document_id FROM target_docs)) AS together '
                 .'FROM %1$s WHERE %4$s AND NOT %3$s '
                 .'GROUP BY partner HAVING partner_baskets > 0 '
-                .'ORDER BY partner_baskets DESC LIMIT %5$d',
+                .'ORDER BY '.($byFrequency ? 'together DESC, partner ASC' : 'partner_baskets DESC').' LIMIT %5$d',
             $table,
             $scope,
             $target,
@@ -515,6 +579,10 @@ final class BasketAnalysisTool extends AnalyticsBaseTool implements RequiresGrou
             if ($pair !== null) {
                 $pairs[] = $pair;
             }
+        }
+
+        if ($byFrequency) {
+            return ['pairs' => array_values(array_filter($pairs, static fn (array $pair): bool => $pair['baskets_together'] > 0)), 'considered' => $considered];
         }
 
         return ['pairs' => $this->orderForMode($pairs, $mode), 'considered' => $considered];
@@ -551,7 +619,7 @@ final class BasketAnalysisTool extends AnalyticsBaseTool implements RequiresGrou
 
         return [
             'partner' => $partner,
-            'sku' => (string) ($row['sku'] ?? ''),
+            'sku' => (string) ($row['partner_sku'] ?? ''),
             'category' => (string) ($row['partner_category'] ?? ''),
             'baskets_together' => $together,
             'baskets_with_partner' => $partnerBaskets,

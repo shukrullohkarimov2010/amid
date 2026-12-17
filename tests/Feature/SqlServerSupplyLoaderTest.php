@@ -282,3 +282,19 @@ it('loads every new entity next to the live table and swaps it once after the su
     'barcodes', 'packaging', 'assembly', 'transfer_orders', 'warehouse_orders', 'store_schedules', 'supplier_payments', 'contracts',
     'accounting_writeoffs', 'vat_sales_book', 'accounting_returns', 'ledger',
 ]);
+
+it('keeps the 400-day window guard by default and lets a one-off full-history load raise it by setting', function (): void {
+    $today = new DateTimeImmutable('2026-12-05');
+
+    expect(fn () => supplyLoader(supplySource(), supplyClickHouse())->load(supplySettings(), 401, $today, ['purchases']))
+        ->toThrow(InvalidArgumentException::class, 'от 1 до 400 дней');
+
+    config(['one-c-exchange.sqlserver_retail.supply.max_window_days' => 800]);
+    $clickHouse = supplyClickHouse();
+
+    $report = supplyLoader(supplySource(), $clickHouse)->load(supplySettings(), 731, $today, ['purchases']);
+
+    expect($report['rows']['purchases'])->toBeGreaterThan(0)
+        ->and(fn () => supplyLoader(supplySource(), supplyClickHouse())->load(supplySettings(), 801, $today, ['purchases']))
+        ->toThrow(InvalidArgumentException::class, 'от 1 до 800 дней');
+});

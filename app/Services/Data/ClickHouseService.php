@@ -7,7 +7,8 @@ namespace App\Services\Data;
 use App\Exceptions\DataSourceUnavailableException;
 use App\Exceptions\UnsafeQueryException;
 use App\Exceptions\WriteAccessDeniedException;
-use App\Services\Authorization\CategoryScope;
+use App\Services\Analytics\SourceHealth;
+use App\Services\Authorization\AccessScope;
 use App\Support\TabSeparated;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Cache;
@@ -54,6 +55,9 @@ class ClickHouseService
 
     /** Потолок ожидания соединения: сервер либо отзывается сразу, либо недоступен. */
     private const CONNECT_TIMEOUT_SECONDS = 3;
+
+    /** Пауза перед единственным повтором чтения после случайного отказа. */
+    private const RETRY_PAUSE_MICROSECONDS = 400_000;
 
     private string $host;
 
@@ -245,9 +249,16 @@ class ClickHouseService
                 // её контракт «пустой массив вместо исключения» намеренный
                 // и задокументирован отдельно.
                 if ($throwOnFailure) {
+                    $reason = DataSourceUnavailableException::classifyClickHouse(
+                        $response->status(),
+                        $response->body(),
+                        $response->header('X-ClickHouse-Exception-Code') ?: null,
+                    );
+
                     throw DataSourceUnavailableException::clickHouse(
                         'ClickHouse отклонил запрос (HTTP '.$response->status().'): '
                             .mb_substr($response->body(), 0, 300),
+                        $reason,
                     );
                 }
 
@@ -322,7 +333,7 @@ class ClickHouseService
     public function readQuery(string $query): array
     {
         // Под ограничением по категориям запрос без условия по ним не уходит в витрину вовсе.
-        CategoryScope::assertScoped($query);
+        AccessScope::assertScoped($query);
 
         $safeQuery = $this->guard->assertReadOnly($query).' FORMAT JSONEachRow';
 
@@ -347,9 +358,47 @@ class ClickHouseService
         $user = $this->readonlyUsername();
 
         if ($this->outageIsRecent()) {
-            throw DataSourceUnavailableException::clickHouse();
+            $failure = DataSourceUnavailableException::clickHouse();
+            app(SourceHealth::class)->note($failure);
+
+            throw $failure;
         }
 
+        // Случайный отказ под нагрузкой (обрыв, нехватка памяти, нет места для запроса) не должен менять смысл
+        // ответа: поиск сущностей глотает отказ и продолжает «сущности нет». Один повтор, и только для таких отказов.
+        try {
+            return $this->sendRead($url, $user, $safeQuery);
+        } catch (DataSourceUnavailableException $first) {
+            $health = app(SourceHealth::class);
+
+            if (! $first->retryable || ! $health->mayRetry() || $this->outageIsRecent()) {
+                $health->note($first);
+
+                throw $first;
+            }
+
+            $health->retryStarted();
+            usleep(self::RETRY_PAUSE_MICROSECONDS);
+
+            try {
+                return $this->sendRead($url, $user, $safeQuery);
+            } catch (DataSourceUnavailableException $second) {
+                app(SourceHealth::class)->note($second);
+
+                throw $second;
+            }
+        }
+    }
+
+    /**
+     * Одна попытка чтения: запрос, разбор отказа и ответа.
+     *
+     * @return array<int, array<string, mixed>>
+     *
+     * @throws DataSourceUnavailableException
+     */
+    private function sendRead(string $url, string $user, string $safeQuery): array
+    {
         try {
             $response = Http::withBasicAuth($user, $this->readonlyPassword())
                 ->connectTimeout(self::CONNECT_TIMEOUT_SECONDS)
@@ -364,9 +413,15 @@ class ClickHouseService
                 'query' => mb_substr($safeQuery, 0, 500),
             ]);
 
-            throw str_contains($e->getMessage(), 'cURL error 28') && ! str_contains($e->getMessage(), 'Connection timed out') && ! str_contains($e->getMessage(), 'Failed to connect')
-                ? DataSourceUnavailableException::clickHouseTimeout()
-                : DataSourceUnavailableException::clickHouse();
+            if (str_contains($e->getMessage(), 'cURL error 28') && ! str_contains($e->getMessage(), 'Connection timed out') && ! str_contains($e->getMessage(), 'Failed to connect')) {
+                throw DataSourceUnavailableException::clickHouseTimeout();
+            }
+
+            $failure = DataSourceUnavailableException::clickHouse();
+            // Сервер не принимает соединений (6, 7) или не успел ответить (28) — повтор ничего не изменит; обрыв посреди ответа — может.
+            $failure->retryable = preg_match('/cURL error (6|7|28)\D/', $e->getMessage().' ') !== 1;
+
+            throw $failure;
         }
 
         if (! $response->successful()) {
@@ -376,9 +431,13 @@ class ClickHouseService
                 'query' => mb_substr($safeQuery, 0, 500),
             ]);
 
-            throw str_contains($response->body(), 'TIMEOUT_EXCEEDED')
-                ? DataSourceUnavailableException::clickHouseTimeout()
-                : DataSourceUnavailableException::clickHouse();
+            // Причина берётся из кода ошибки ClickHouse: нет таблицы, лимит строк, память, таймаут и синтаксис —
+            // разные отказы, и «витрина недоступна» верно только для сети.
+            throw DataSourceUnavailableException::fromClickHouseResponse(
+                $response->status(),
+                $response->body(),
+                $response->header('X-ClickHouse-Exception-Code') ?: null,
+            );
         }
 
         return $this->parseJsonEachRow($response->body());

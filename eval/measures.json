@@ -1,0 +1,137 @@
+[
+  [
+    "card_payments",
+    "sum(sales_amount)",
+    "Сумма продаж по платёжным картам"
+  ],
+  [
+    "card_payments",
+    "sum(returns_amount)",
+    "Сумма возвратов по платёжным картам"
+  ],
+  [
+    "delivery_cost",
+    "sum(amount)",
+    "Стоимость поставок в магазины"
+  ],
+  [
+    "discount_card_sales",
+    "sum(amount)",
+    "Сумма продаж по дисконтным картам"
+  ],
+  [
+    "customer_settlements",
+    "sumIf(amount,movement='Приход')",
+    "Приход по расчётам с клиентами"
+  ],
+  [
+    "supplier_orders",
+    "sumIf(quantity,movement='Приход')",
+    "Количество товаров в заказах поставщикам по приходу"
+  ],
+  [
+    "pending_surplus_shortage",
+    "sum(to_acts)",
+    "Сумма к оформлению актами излишков и недостач"
+  ],
+  [
+    "recounts",
+    "sum(greatest(amount_book-amount_fact,0))",
+    "Сумма недостач по пересчётам товаров"
+  ],
+  [
+    "inventory_counts",
+    "sum(greatest(amount_fact-amount_book,0))",
+    "Сумма излишков по инвентаризациям"
+  ],
+  [
+    "supplier_payments",
+    "sum(vat)",
+    "Сумма НДС по платежам поставщикам"
+  ],
+  [
+    "customer_returns",
+    "sum(amount)",
+    "Сумма возвратов от покупателей"
+  ],
+  [
+    "cash_shifts",
+    "sum(unsent_documents)",
+    "Количество неотправленных фискальных документов по кассовым сменам"
+  ],
+  [
+    "sales",
+    "100*sum(margin)/sum(cost)",
+    "Наценка в процентах"
+  ],
+  [
+    "sales",
+    "100*sum(margin)/sum(revenue)",
+    "Рентабельность продаж в процентах"
+  ],
+  [
+    "sales",
+    "sum(cost)",
+    "Себестоимость проданных товаров"
+  ],
+  [
+    "sales",
+    "sum(margin)",
+    "Валовая маржа"
+  ],
+  [
+    "writeoffs",
+    "sum(amount)",
+    "Сумма списаний"
+  ],
+  [
+    "stock_surpluses",
+    "sum(amount)",
+    "Сумма оприходований"
+  ],
+  [
+    "purchases",
+    "sum(amount)",
+    "Сумма закупок"
+  ],
+  [
+    "receipts",
+    "sum(amount)",
+    "Сумма поступлений по накладным"
+  ],
+  [
+    "transfers",
+    "sum(amount)",
+    "Сумма внутренних перемещений"
+  ],
+  [
+    "supplier_returns",
+    "sum(amount)",
+    "Сумма возвратов поставщикам"
+  ],
+  [
+    "supplier_settlements",
+    "sumIf(amount,movement='Расход')",
+    "Расход по взаиморасчётам с поставщиками"
+  ],
+  [
+    "ledger",
+    "sum(amount)",
+    "Сумма проводок"
+  ],
+  [
+    "price_history",
+    "uniqExact(sku)",
+    "Число артикулов в истории цен"
+  ],
+  [
+    "cost_history",
+    "uniqExact(sku)",
+    "Число артикулов в истории себестоимости"
+  ],
+  [
+    "stock_movements",
+    "sum(received)",
+    "Количество поступивших товаров по движениям запасов"
+  ]
+]

@@ -7,6 +7,7 @@ namespace App\Services\Agent;
 use App\DTO\ToolCall;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Support\Currency;
+use App\Support\NumberFormat;
 
 /**
  * Строка «Проверено: источник, период, фильтры, формула» под ответом.
@@ -17,7 +18,14 @@ use App\Support\Currency;
  */
 final class VerifiedLine
 {
+    /** Сколько фраз оговорок слоя показывается в строке. */
+    private const CAVEATS_SHOWN = 2;
+
+    /** Начало строки; ключ перевода в `lang/<язык>.json` (по-русски — как записан). */
     private const PREFIX = 'Проверено: источник — ';
+
+    /** Языки, на которых строка могла быть написана: вырезать её нужно на любом. */
+    private const LANGUAGES = ['ru', 'tg', 'en'];
 
     /** Сколько значений отбора перечислять; остальные названы числом. */
     private const VALUES_SHOWN = 3;
@@ -26,7 +34,7 @@ final class VerifiedLine
     private const FORMULAS_SHOWN = 3;
 
     private const SALES_FORMULAS = [
-        'revenue' => 'выручка = сумма по строкам чеков, возвраты вычтены',
+        'revenue' => 'выручка = сумма по строкам чеков, возвраты покупателей учтены отдельно и не вычтены',
         'cost' => 'себестоимость = сумма по строкам чеков',
         'margin' => 'маржа = выручка − себестоимость',
         'margin_percent' => 'рентабельность = маржа / выручка × 100',
@@ -68,7 +76,101 @@ final class VerifiedLine
         'sku' => 'артикул',
     ];
 
+    /** Язык строки и фраз оговорок (`provenance.metrics[].caveat_texts`): ru, tg или en. */
+    private string $language = 'ru';
+
     public function __construct(private readonly AnalyticsSchema $schema) {}
+
+    /**
+     * Та же строка с оговорками на языке ответа; язык вне ru/tg/en остаётся русским.
+     */
+    public function forLanguage(string $language): self
+    {
+        $copy = clone $this;
+        $copy->language = in_array($language, ['ru', 'tg', 'en'], true) ? $language : 'ru';
+
+        return $copy;
+    }
+
+    /**
+     * Перевод фразы строки на язык ответа; ключ — русская фраза, нет перевода — она же.
+     *
+     * @param  array<string, string|int>  $replace
+     */
+    private function t(string $key, array $replace = []): string
+    {
+        return (string) __($key, $replace, $this->language);
+    }
+
+    /**
+     * Оговорки показателей результата дословно из слоя (`caveat_texts`): текст не придумывается приложением.
+     *
+     * @param  list<string>|null  $spoken  показатели, о которых говорит ответ; null — все показатели результата
+     * @return list<string>
+     */
+    private function caveatsOf(mixed $metrics, ?array $spoken): array
+    {
+        $texts = [];
+
+        foreach ((array) $metrics as $metric) {
+            if (! is_array($metric) || ($spoken !== null && ! in_array($metric['id'] ?? null, $spoken, true))) {
+                continue;
+            }
+
+            foreach ((array) ($metric['caveat_texts'] ?? []) as $byLanguage) {
+                $text = is_array($byLanguage) ? ($byLanguage[$this->language] ?? ($byLanguage['ru'] ?? '')) : '';
+
+                if (is_string($text) && trim($text) !== '') {
+                    $texts[] = trim($text);
+                }
+            }
+        }
+
+        return $texts;
+    }
+
+    /**
+     * Проверки данных, не пройденные (`provenance.checks[]` со статусом fail): пояснение проверки, а без него её идентификатор.
+     *
+     * @return list<string>
+     */
+    private function failedChecksOf(mixed $checks): array
+    {
+        $failed = [];
+
+        foreach ((array) $checks as $check) {
+            if (is_array($check) && ($check['status'] ?? null) === 'fail') {
+                $detail = trim((string) ($check['detail'] ?? ''));
+                $failed[] = $detail !== '' ? $detail : (string) ($check['id'] ?? $this->t('проверка'));
+            }
+        }
+
+        return $failed;
+    }
+
+    /**
+     * Чем ограничен доступ пользователя по `provenance.scope` результата: «ваших категорий (3)», «ваших магазинов (2)».
+     *
+     * @return list<string>
+     */
+    private function accessLimitsOf(mixed $scope): array
+    {
+        if (! is_array($scope) || ($scope['limited'] ?? false) !== true) {
+            return [];
+        }
+
+        $limits = [];
+
+        if ((int) ($scope['categories_count'] ?? 0) > 0) {
+            $limits[] = $this->t('ваших категорий (:count)', ['count' => (int) $scope['categories_count']]);
+        }
+
+        if (is_numeric($scope['stores_count'] ?? null)) {
+            $limits[] = $this->t('ваших магазинов (:count)', ['count' => (int) $scope['stores_count']]);
+        }
+
+        return $limits === [] ? [$this->t('вашего доступа')] : $limits;
+    }
 
     /**
      * Строка по выполненным расчётам; пусто, если расчёта по витрине не было.
@@ -80,6 +182,9 @@ final class VerifiedLine
     {
         $sources = $periods = $filters = $formulas = [];
         $scoped = false;
+        $limits = [];
+        $partialDay = false;
+        $caveats = $failedChecks = $blockedBy = [];
 
         foreach ($toolCalls as $call) {
             $call = $call instanceof ToolCall ? ['name' => $call->name, 'arguments' => $call->arguments, 'result' => $call->result] : $call;
@@ -97,12 +202,20 @@ final class VerifiedLine
                 continue;
             }
 
-            $sources[] = $pivot ? (string) $this->schema->table($table)['label'] : self::ANALYSIS_SOURCES[$name];
+            $sources[] = $this->t($pivot ? (string) $this->schema->table($table)['label'] : self::ANALYSIS_SOURCES[$name]);
             // У запасов период — окно спроса: сам остаток берётся текущий.
             $periods[] = $name === 'inventory_analytics'
-                ? 'спрос за '.$this->period($table, $data).', остатки на момент последней выгрузки'
+                ? $this->t('спрос за :period, остатки на момент последней выгрузки', ['period' => $this->period($table, $data)])
                 : $this->period($table, $data);
             $scoped = $scoped || isset($data['category_scope']);
+            $limits = [...$limits, ...$this->accessLimitsOf($call['result']['provenance']['scope'] ?? null)];
+            $partialDay = $partialDay || ($call['result']['provenance']['period']['is_partial'] ?? false) === true;
+            $failedChecks = [...$failedChecks, ...$this->failedChecksOf($call['result']['provenance']['checks'] ?? [])];
+            $blockedBy = [...$blockedBy, ...array_map('strval', (array) ($call['result']['provenance']['conclusion_blocked_by'] ?? []))];
+            $caveats = [...$caveats, ...$this->caveatsOf(
+                $call['result']['provenance']['metrics'] ?? [],
+                $pivot ? $this->measuresSpokenOf((array) ($data['measures'] ?? []), (array) ($call['arguments'] ?? []), $answer) : null,
+            )];
 
             foreach ($this->filtersOf((array) ($call['arguments'] ?? [])) as $filter) {
                 $filters[] = $this->filter($table, $filter);
@@ -118,9 +231,9 @@ final class VerifiedLine
                     $formulas[] = $this->formula($table, $measure);
                 }
             } elseif ($name === 'analyze_average_check') {
-                $formulas[] = self::SALES_FORMULAS['average_check'];
+                $formulas[] = $this->t(self::SALES_FORMULAS['average_check']);
             } elseif (is_string($data['measure_label'] ?? null)) {
-                $formulas[] = 'показатель «'.mb_strtolower($data['measure_label']).'»';
+                $formulas[] = $this->t('показатель «:label»', ['label' => mb_strtolower($this->t($data['measure_label']))]);
             }
         }
 
@@ -130,27 +243,53 @@ final class VerifiedLine
 
         $filters = array_values(array_unique(array_filter($filters)));
 
-        if ($scoped) {
-            $filters[] = 'только закреплённые за вами категории';
+        // Область доступа берётся из provenance результата (C4): итог посчитан не по всей сети, и читатель обязан это
+        // видеть. Прежняя строка о закреплённых категориях остаётся, пока область в результате не названа.
+        if ($limits !== []) {
+            $filters[] = $this->t('в пределах :limits', ['limits' => implode(' '.$this->t('и').' ', array_values(array_unique($limits)))]);
+        } elseif ($scoped) {
+            $filters[] = $this->t('только закреплённые за вами категории');
         }
 
         $parts = [
-            self::PREFIX.implode(', ', array_unique($sources)),
-            'период — '.implode(', ', array_unique($periods)),
-            'отбор — '.($filters === [] ? 'нет' : implode(', ', $filters)),
+            $this->t(self::PREFIX).implode(', ', array_unique($sources)),
+            $this->t('период — :value', ['value' => implode(', ', array_unique($periods))]),
+            $this->t('отбор — :value', ['value' => $filters === [] ? $this->t('нет') : implode(', ', $filters)]),
         ];
+
+        // Последний день окна загружен не целиком (C4, `provenance.period.is_partial`): итог за него занижен.
+        if ($partialDay) {
+            $parts[] = $this->t('в период входит неполно загруженный день — итог за него занижен');
+        }
+
+        // Оговорки слоя (нулевая себестоимость, условный остаток) и непройденные проверки — рядом с числом, дословно.
+        $caveats = array_slice(array_values(array_unique($caveats)), 0, self::CAVEATS_SHOWN);
+
+        if ($caveats !== []) {
+            $parts[] = $this->t('оговорка — :value', ['value' => implode(' ', $caveats)]);
+        }
+
+        $failedChecks = array_values(array_unique($failedChecks));
+
+        if ($failedChecks !== []) {
+            $parts[] = $this->t('проверка данных не пройдена — :value', ['value' => implode('; ', $failedChecks)]);
+        }
+
+        if ($blockedBy !== []) {
+            $parts[] = $this->t('вывод по этим данным нельзя считать установленным фактом (:value)', ['value' => implode(', ', array_values(array_unique($blockedBy)))]);
+        }
 
         $formulas = array_slice(array_values(array_unique(array_filter($formulas))), 0, self::FORMULAS_SHOWN);
 
         if ($formulas !== []) {
-            $parts[] = 'формула — '.implode(', ', $formulas);
+            $parts[] = $this->t('формула — :value', ['value' => implode(', ', $formulas)]);
         }
 
         // Суммы в ответах шли без единицы: валюта называется один раз для всего расчёта.
         $currency = Currency::connectedSymbol();
 
-        if ($currency !== null && preg_match('/выручк|себестоим|маржа|сумм|чек|цен|стоим/u', implode(' ', $formulas)) === 1) {
-            $parts[] = 'суммы — в '.($currency === 'сомони' ? 'сомони' : $currency);
+        if ($currency !== null && preg_match('/выручк|себестоим|маржа|сумм|чек|цен|стоим|revenue|cost|margin|sum|check|price|value|даромад|арзиш|маржа|маблағ|чек|нарх/ui', implode(' ', $formulas)) === 1) {
+            $parts[] = $this->t('суммы — в :currency', ['currency' => Currency::connectedSymbol($this->language)]);
         }
 
         return implode('; ', $parts).'.';
@@ -212,7 +351,7 @@ final class VerifiedLine
 
         // Товар без названия в базе показан своим кодом: без пояснения «00000007683» читался как ошибка.
         if (preg_match('/(?<![\d.,])0{3,}\d{4,}(?![\d.,]\d)/', $answer.implode(' ', $appendices)) === 1) {
-            $appendices[] = 'Числа вида 00000007683 — это товары, у которых в базе вместо названия записан код.';
+            $appendices[] = $this->t('Числа вида 00000007683 — это товары, у которых в базе вместо названия записан код.');
         }
 
         // Тот же вопрос второй раз не дописывается: ответ уже мог пройти этим путём.
@@ -230,7 +369,9 @@ final class VerifiedLine
      */
     public static function strip(string $answer): string
     {
-        return (string) preg_replace('/\n*'.preg_quote(self::PREFIX, '/').'[^\n]*\s*\z/u', '', $answer);
+        $prefixes = array_unique(array_map(static fn (string $language): string => (string) __(self::PREFIX, [], $language), self::LANGUAGES));
+
+        return (string) preg_replace('/\n*(?:'.implode('|', array_map(static fn (string $prefix): string => preg_quote($prefix, '/'), $prefixes)).')[^\n]*\s*\z/u', '', $answer);
     }
 
     /**
@@ -289,16 +430,16 @@ final class VerifiedLine
     private function threshold(string $table, array $threshold): string
     {
         $words = ['max_value' => 'меньше', 'min_value' => 'больше', 'at_most' => 'не больше', 'at_least' => 'не меньше'];
-        $label = mb_strtolower((string) ($this->schema->table($table)['measures'][$threshold['measure'] ?? '']['label'] ?? ''));
+        $label = mb_strtolower($this->t((string) ($this->schema->table($table)['measures'][$threshold['measure'] ?? '']['label'] ?? '')));
 
         foreach ($words as $key => $word) {
             if ($label !== '' && isset($threshold[$key])) {
-                return 'только позиции, где '.$label.' '.$word.' '.str_replace('.', ',', (string) $threshold[$key]);
+                return $this->t('только позиции, где :label :word :value', ['label' => $label, 'word' => $this->t($word), 'value' => NumberFormat::localizedDecimal((string) $threshold[$key], $this->language)]);
             }
         }
 
         if ($label !== '' && isset($threshold['min_share_percent'])) {
-            return 'без позиций, где '.$label.' меньше '.str_replace('.', ',', (string) $threshold['min_share_percent']).'% итога';
+            return $this->t('без позиций, где :label меньше :value% итога', ['label' => $label, 'value' => NumberFormat::localizedDecimal((string) $threshold['min_share_percent'], $this->language)]);
         }
 
         return '';
@@ -313,7 +454,7 @@ final class VerifiedLine
         $end = $data['period']['end'] ?? null;
 
         if ($this->schema->dateColumn($table) === null || ! is_string($start) || ! is_string($end)) {
-            return 'на момент последней выгрузки';
+            return $this->t('на момент последней выгрузки');
         }
 
         $text = $start === $end ? $this->date($start) : $this->date($start).'–'.$this->date($end);
@@ -322,26 +463,26 @@ final class VerifiedLine
 
         // Период может начинаться раньше данных и кончаться позже них: без этой оговорки итог читался бы как полный.
         if (preg_match('/загружены только с (\d{4}-\d{2}-\d{2})/u', (string) ($data['period_warning'] ?? ''), $first) === 1) {
-            $loaded[] = 'с '.$this->date($first[1]);
+            $loaded[] = $this->t('с :date', ['date' => $this->date($first[1])]);
         }
 
         if (is_string($last) && $last < $end) {
-            $loaded[] = 'по '.$this->date($last);
+            $loaded[] = $this->t('по :date', ['date' => $this->date($last)]);
         }
 
         // Последний загруженный день обычно неполон: выручка «за вчера» впятеро ниже обычной читалась как провал.
         if ($table === AnalyticsSchema::TABLE_SALES && $start === $end && $end === $last) {
-            $loaded[] = 'это последний загруженный день, он может быть неполным';
+            $loaded[] = $this->t('это последний загруженный день, он может быть неполным');
 
             return $text.' ('.implode(', ', $loaded).')';
         }
 
-        return $loaded === [] ? $text : $text.' (данные '.implode(' ', $loaded).')';
+        return $loaded === [] ? $text : $text.' ('.$this->t('данные :value', ['value' => implode(' ', $loaded)]).')';
     }
 
     private function date(string $iso): string
     {
-        return implode('.', array_reverse(explode('-', substr($iso, 0, 10))));
+        return NumberFormat::date($iso, $this->language);
     }
 
     /**
@@ -361,25 +502,25 @@ final class VerifiedLine
 
         // Условие-признак («выходные», «штучные товары») называется своим именем: значение 1 читателю ничего не говорит.
         if ($derived !== null && $operator === 'eq' && in_array($values[0], [0, 1, '0', '1'], true)) {
-            return ((int) $values[0] === 1 ? '' : 'не ').mb_strtolower((string) $derived['label']);
+            return ((int) $values[0] === 1 ? '' : $this->t('не').' ').mb_strtolower($this->t((string) $derived['label']));
         }
 
-        $label = self::COLUMNS[$column] ?? mb_strtolower((string) ($this->schema->columns($table)[$column]['label'] ?? $derived['label'] ?? $column));
+        $label = isset(self::COLUMNS[$column]) ? $this->t(self::COLUMNS[$column]) : mb_strtolower($this->t((string) ($this->schema->columns($table)[$column]['label'] ?? $derived['label'] ?? $column)));
         $quoted = '«'.implode('», «', array_slice($values, 0, self::VALUES_SHOWN)).'»'
-            .(count($values) > self::VALUES_SHOWN ? ' и ещё '.(count($values) - self::VALUES_SHOWN) : '');
+            .(count($values) > self::VALUES_SHOWN ? ' '.$this->t('и ещё :count', ['count' => count($values) - self::VALUES_SHOWN]) : '');
 
         return match ($operator) {
             'eq', 'in' => $label.' '.$quoted,
-            'ne', 'not_in' => $label.' кроме '.$quoted,
-            'word_starts', 'words_start' => $label.' по словам в названии '.$quoted,
-            'contains' => $label.' содержит '.$quoted,
-            'starts_with' => $label.' начинается с '.$quoted,
-            'ends_with' => $label.' оканчивается на '.$quoted,
-            'gt' => $label.' больше '.$values[0],
-            'gte' => $label.' не меньше '.$values[0],
-            'lt' => $label.' меньше '.$values[0],
-            'lte' => $label.' не больше '.$values[0],
-            'between' => $label.' от '.$values[0].' до '.($values[1] ?? $values[0]),
+            'ne', 'not_in' => $this->t(':label кроме :value', ['label' => $label, 'value' => $quoted]),
+            'word_starts', 'words_start' => $this->t(':label по словам в названии :value', ['label' => $label, 'value' => $quoted]),
+            'contains' => $this->t(':label содержит :value', ['label' => $label, 'value' => $quoted]),
+            'starts_with' => $this->t(':label начинается с :value', ['label' => $label, 'value' => $quoted]),
+            'ends_with' => $this->t(':label оканчивается на :value', ['label' => $label, 'value' => $quoted]),
+            'gt' => $this->t(':label больше :value', ['label' => $label, 'value' => $values[0]]),
+            'gte' => $this->t(':label не меньше :value', ['label' => $label, 'value' => $values[0]]),
+            'lt' => $this->t(':label меньше :value', ['label' => $label, 'value' => $values[0]]),
+            'lte' => $this->t(':label не больше :value', ['label' => $label, 'value' => $values[0]]),
+            'between' => $this->t(':label от :from до :to', ['label' => $label, 'from' => $values[0], 'to' => $values[1] ?? $values[0]]),
             default => $label.' '.$quoted,
         };
     }
@@ -387,19 +528,19 @@ final class VerifiedLine
     private function formula(string $table, string $measure): string
     {
         if ($table === AnalyticsSchema::TABLE_SALES && isset(self::SALES_FORMULAS[$measure])) {
-            return self::SALES_FORMULAS[$measure];
+            return $this->t(self::SALES_FORMULAS[$measure]);
         }
 
         if (! $this->schema->hasMeasure($table, $measure)) {
             return '';
         }
 
-        $label = mb_strtolower((string) $this->schema->measure($table, $measure)['label']);
+        $label = mb_strtolower($this->t((string) $this->schema->measure($table, $measure)['label']));
         $expression = $this->schema->measureExpression($table, $measure);
 
         return match (true) {
-            str_starts_with($expression, 'sum(') && ! str_contains($expression, '/') => $label.' = сумма по строкам',
-            str_starts_with($expression, 'uniqExact(') => $label.' = число разных значений',
+            str_starts_with($expression, 'sum(') && ! str_contains($expression, '/') => $this->t(':label = сумма по строкам', ['label' => $label]),
+            str_starts_with($expression, 'uniqExact(') => $this->t(':label = число разных значений', ['label' => $label]),
             default => $label,
         };
     }

@@ -107,6 +107,7 @@ final class TypoCorrectorTest extends TestCase
         $streamed = '';
 
         foreach ($agent->streamQuery($question) as $event) {
+            $this->assertStringNotContainsString("\r\n", $event);
             if (preg_match('/^event: token\ndata: (.*)\n\n$/s', $event, $match) === 1) {
                 $streamed .= json_decode($match[1], true)['token'];
             }

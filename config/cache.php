@@ -2,6 +2,16 @@
 
 use Illuminate\Support\Str;
 
+$connectionUrl = (string) env('DB_URL', '');
+$databaseUrl = $connectionUrl === '' ? [] : (parse_url($connectionUrl) ?: []);
+$databaseScope = substr(hash('sha256', json_encode([
+    $databaseUrl['scheme'] ?? env('DB_CONNECTION', 'sqlite'),
+    $databaseUrl['host'] ?? env('DB_HOST'),
+    $databaseUrl['port'] ?? env('DB_PORT'),
+    $databaseUrl['path'] ?? env('DB_DATABASE', database_path('database.sqlite')),
+], JSON_THROW_ON_ERROR)), 0, 20);
+$fileCachePath = storage_path('framework/cache/data/'.$databaseScope);
+
 return [
 
     /*
@@ -49,8 +59,8 @@ return [
 
         'file' => [
             'driver' => 'file',
-            'path' => storage_path('framework/cache/data'),
-            'lock_path' => storage_path('framework/cache/data'),
+            'path' => $fileCachePath,
+            'lock_path' => $fileCachePath,
         ],
 
         'memcached' => [
@@ -112,6 +122,6 @@ return [
     |
     */
 
-    'prefix' => env('CACHE_PREFIX', Str::slug((string) env('APP_NAME', 'laravel')).'-cache-'),
+    'prefix' => env('CACHE_PREFIX', Str::slug((string) env('APP_NAME', 'laravel')).'-cache-').$databaseScope.'-',
 
 ];

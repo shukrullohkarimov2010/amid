@@ -8,6 +8,7 @@ use App\Http\Controllers\Admin\UserManagementController;
 use App\Http\Controllers\AnalyticsController;
 use App\Http\Controllers\Api\AgentChatController;
 use App\Http\Controllers\ProfileController;
+use App\Http\Controllers\Web\CategoryProductsController;
 use App\Http\Controllers\Web\ConversationController;
 use App\Http\Controllers\Web\ConversationExportController;
 use App\Http\Controllers\Web\DashboardController;
@@ -190,7 +191,11 @@ Route::middleware(['auth', 'verified'])->prefix('chat')->name('chat.')->group(fu
     // Передача диалога другому пользователю. Стоит выше маршрута
     // с одним параметром намеренно: {conversation}/share иначе
     // разобрался бы как показ диалога с именем «share».
-    Route::get('/recipients', [ConversationExportController::class, 'recipients'])->name('recipients');
+    // Подсказка получателей ищет по именам и почте всех пользователей, а регистрация открыта: предел частоты
+    // с собственным счётчиком не даёт перебором двухбуквенных запросов быстро собрать список адресов.
+    Route::get('/recipients', [ConversationExportController::class, 'recipients'])
+        ->middleware('throttle:20,1,chat-recipients')
+        ->name('recipients');
     Route::post('/conversations/{conversation}/share', [ConversationExportController::class, 'store'])
         ->name('conversations.share');
 
@@ -205,6 +210,8 @@ Route::middleware(['auth', 'verified'])->prefix('chat')->name('chat.')->group(fu
     // Состояние наполнения витрины для плашки вверху чата: пока витрина заполняется, страница
     // опрашивает его и показывает оставшиеся минуты.
     Route::get('/source-status', SourceStatusController::class)->name('source-status');
+
+    Route::post('/category-products', CategoryProductsController::class)->name('category-products');
 
     // Окно «по магазинам» для строки товара в таблице показателей: цифры считает витрина, без языковой модели.
     Route::post('/product-stores', ProductStoresController::class)->name('product-stores');

@@ -507,7 +507,8 @@ trait PlansPinnedQuestions
             $dimension = ['дням' => 'day', 'неделям' => 'week', 'месяцам' => 'month'][$grain[1]];
             $tool = 'run_pivot_query';
             $span = array_intersect_key($arguments, ['period' => 0, 'period_start' => 0, 'period_end' => 0]);
-            [$span, $weeks] = $dimension === 'week' ? $this->fullWeeks($span) : [$span, ''];
+            $compareWeeks = $dimension === 'week' && preg_match('/менял|измен|динамик|сравн|сопостав|полн\p{L}*\s+недел/u', $q) === 1;
+            [$span, $weeks] = $compareWeeks ? $this->fullWeeks($span) : [$span, ''];
             $arguments = [
                 'measures' => ['average_check', 'orders_count', 'revenue'],
                 'dimensions' => [$dimension],

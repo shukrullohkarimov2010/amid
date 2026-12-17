@@ -17,7 +17,7 @@ beforeEach(function (): void {
     config(['testing.distinct_total' => 1135]);
 
     Http::fake(function (Request $request) {
-        if (str_contains($request->body(), 'uniqExact')) {
+        if (str_contains($request->body(), 'AS total')) {
             return Http::response(json_encode(['total' => config('testing.distinct_total')], JSON_THROW_ON_ERROR));
         }
 

@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Services\Analytics\DataFreshnessProbe;
 use App\Services\Analytics\MartOrigin;
 use App\Services\Data\ClickHouseHealthCheck;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -36,6 +37,10 @@ final class DataAvailabilityTool extends BaseTool implements DescribesTheAgent
      * только состояние источников и перечень доступных самому пользователю
      * возможностей. Ограничивать его правом на модуль означало бы оставить
      * без объяснения ровно те роли, у которых меньше всего доступа.
+     *
+     * Но сведения об устройстве данных — число строк, глубина истории, метка базы 1С —
+     * отдаются только тому, у кого есть право на аналитику (DATA-003, QA-002): остальным
+     * достаточно «данные загружены по <дата>».
      */
     protected string $permission = 'chat.query';
 
@@ -85,8 +90,10 @@ final class DataAvailabilityTool extends BaseTool implements DescribesTheAgent
         $includeTools = ! array_key_exists('include_tools', $arguments)
             || (bool) $arguments['include_tools'];
 
+        $detailed = $this->mayReadSourceDetails($user);
+
         $data = [
-            'sources' => $this->sources(),
+            'sources' => $detailed ? $this->sources() : $this->limitedSources(),
             'capabilities' => [
                 'read_only' => true,
                 'notes' => [
@@ -100,6 +107,12 @@ final class DataAvailabilityTool extends BaseTool implements DescribesTheAgent
             ],
         ];
 
+        if (! $detailed) {
+            $data['detail_level'] = 'limited';
+            $data['capabilities']['notes'][] = 'Подробные сведения об источниках (объём данных, глубина истории, база 1С) '
+                .'пользователю с этим доступом не показываются: назови только дату, по которую загружены данные.';
+        }
+
         if ($includeTools) {
             $data['available_tools'] = $this->toolsFor($user);
         }
@@ -112,6 +125,40 @@ final class DataAvailabilityTool extends BaseTool implements DescribesTheAgent
         }
 
         return $this->success($data, 'Состояние источников и доступные возможности');
+    }
+
+    /**
+     * Есть ли у пользователя право на аналитику: только оно открывает объём и происхождение данных.
+     */
+    private function mayReadSourceDetails(?User $user): bool
+    {
+        return $user !== null && $user->can('module.analytics');
+    }
+
+    /**
+     * Состояние источников для пользователя без права на аналитику: доступна ли витрина и по какую дату она загружена.
+     * Ни числа строк, ни начала истории, ни метки базы 1С, ни адресов.
+     *
+     * @return array<string, mixed>
+     */
+    private function limitedSources(): array
+    {
+        $available = $this->health->isAvailable();
+        $through = $available ? ($this->freshness->probe()['sales_last_date'] ?? null) : null;
+
+        return [
+            'data_mart' => [
+                'name' => 'Витрина данных',
+                'available' => $available,
+                'loaded_through' => $through,
+                'comment' => match (true) {
+                    ! $available => 'Витрина недоступна: аналитические вопросы сейчас ответить нельзя. Это сбой '
+                        .'источника, а не отсутствие данных — придумывать цифры вместо ответа нельзя.',
+                    $through !== null => 'Данные загружены по '.Carbon::parse($through)->format('d.m.Y').'.',
+                    default => 'Дата последней загрузки данных неизвестна.',
+                },
+            ],
+        ];
     }
 
     /**

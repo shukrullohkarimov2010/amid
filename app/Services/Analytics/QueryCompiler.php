@@ -8,7 +8,9 @@ use App\DTO\Analytics\AnalyticsFilter;
 use App\DTO\Analytics\PivotSpec;
 use App\Exceptions\CategoryScopeViolationException;
 use App\Exceptions\InvalidAnalyticsQueryException;
+use App\Services\Authorization\AccessScope;
 use App\Services\Authorization\CategoryScope;
+use App\Services\Authorization\StoreScope;
 use App\Support\WordStart;
 use DateTimeImmutable;
 
@@ -38,7 +40,7 @@ final class QueryCompiler
     /**
      * Скомпилировать сводный запрос.
      */
-    public function compile(PivotSpec $spec): string
+    public function compile(PivotSpec $spec, bool $includeSourceCount = false): string
     {
         $select = [];
         $groupBy = [];
@@ -52,6 +54,10 @@ final class QueryCompiler
         foreach ($spec->measures as $measure) {
             $select[] = $this->schema->measureExpression($spec->table, $measure)
                 .' AS '.$this->measureAlias($measure);
+        }
+
+        if ($includeSourceCount && $groupBy === []) {
+            $select[] = 'count() AS source_row_count';
         }
 
         $sql = 'SELECT '.implode(', ', $select)
@@ -250,9 +256,35 @@ final class QueryCompiler
             $conditions[] = CategoryScope::condition('category');
         }
 
+        // То же по магазинам (D-005): условие по столбцу магазина; таблица без него — только справочник сетевого уровня.
+        if (StoreScope::active() !== null) {
+            $storeColumns = AccessScope::storeColumns($table, $this->schema);
+
+            if ($storeColumns !== []) {
+                $conditions[] = StoreScope::condition($storeColumns);
+            } elseif (! AccessScope::isNetworkLevel($table)) {
+                throw CategoryScopeViolationException::tableHasNoStore($table);
+            }
+        }
+
         // Пустой WHERE недопустим синтаксически, а «1» читается в логах
         // однозначно как «отбор не задан».
         return $conditions === [] ? '1' : implode(' AND ', $conditions);
+    }
+
+    /**
+     * Условие «строка остатка условная» (eq 1) или «настоящая» (eq 0) по правилу VirtualStockRule.
+     *
+     * Подзапрос правила к продажам несёт то же ограничение области доступа, что и сам запрос: без метки проверка
+     * перед отправкой отклонила бы его у ограниченного пользователя, а без условия он читал бы чужие склады.
+     */
+    public function virtualStockCondition(bool $virtual): string
+    {
+        $rule = new VirtualStockRule($this->schema);
+        $salesWhere = ltrim(AccessScope::andCondition(AnalyticsSchema::TABLE_SALES), ' ');
+        $salesWhere = str_starts_with($salesWhere, 'AND ') ? substr($salesWhere, 4) : $salesWhere;
+
+        return '('.($virtual ? $rule->virtualRowCondition($salesWhere) : $rule->realRowCondition($salesWhere)).')';
     }
 
     public function dimensionAlias(string $dimension): string
@@ -274,7 +306,7 @@ final class QueryCompiler
      *
      * @param  array{start: string, end: string, label: string, days: int}  $period
      */
-    private function periodCondition(string $table, array $period): string
+    public function periodCondition(string $table, array $period): string
     {
         $column = $this->schema->dateColumn($table);
 
@@ -324,6 +356,14 @@ final class QueryCompiler
             ).')';
         }
 
+        if ($derived !== null && ($derived['rule'] ?? null) === 'virtual_stock') {
+            if ($filter->operator !== 'eq' || ! in_array((string) ($filter->values[0] ?? ''), ['1', '0'], true)) {
+                throw InvalidAnalyticsQueryException::invalidFilter(sprintf('отбор «%s» принимает только eq 1 или eq 0', $filter->column));
+            }
+
+            return $this->virtualStockCondition((string) $filter->values[0] === '1');
+        }
+
         if ($derived !== null && isset($derived['marks'])) {
             $conditions = [];
 
@@ -352,8 +392,8 @@ final class QueryCompiler
             }
 
             return '('.str_replace(
-                [':database', ':from', ':to'],
-                [(string) config('services.clickhouse.database', 'analytics'), "'".SqlEscaper::date((string) $filter->values[0])."'", "'".SqlEscaper::date((string) $filter->values[1])."'"],
+                [':database', ':from', ':to', ':scope_and'],
+                [(string) config('services.clickhouse.database', 'analytics'), "'".SqlEscaper::date((string) $filter->values[0])."'", "'".SqlEscaper::date((string) $filter->values[1])."'", AccessScope::andCondition(AnalyticsSchema::TABLE_SALES)],
                 $derived['range_sql'],
             ).')';
         }
@@ -377,7 +417,11 @@ final class QueryCompiler
                 throw InvalidAnalyticsQueryException::invalidFilter(sprintf('отбор «%s» принимает только eq 1 или eq 0', $filter->column));
             }
 
-            $sql = str_replace(':database', (string) config('services.clickhouse.database', 'analytics'), $derived['sql']);
+            $sql = str_replace(
+                [':database', ':scope_and'],
+                [(string) config('services.clickhouse.database', 'analytics'), AccessScope::andCondition(AnalyticsSchema::TABLE_SALES)],
+                $derived['sql'],
+            );
 
             return $wanted === '1' ? "({$sql})" : "NOT ({$sql})";
         }
@@ -422,7 +466,16 @@ final class QueryCompiler
                 fn (string|int|float $value): string => "match(lowerUTF8({$column}), ".$this->wordStartPattern($value).')',
                 $filter->values,
             )).')',
-            // Конец строки проверяется endsWith по приведённым к нижнему
+            // Отрицательные отборы («без табака»): то же правило границы слова, что и у положительных. «Хоть одно слово» —
+            // исключается наименование с любым из них; «все слова» — только наименование, где есть каждое.
+            'not_word_starts' => 'NOT ('.implode(' OR ', array_map(
+                fn (string|int|float $value): string => "match(lowerUTF8({$column}), ".$this->wordStartPattern($value).')',
+                $filter->values,
+            )).')',
+            'not_words_start' => 'NOT ('.implode(' AND ', array_map(
+                fn (string|int|float $value): string => "match(lowerUTF8({$column}), ".$this->wordStartPattern($value).')',
+                $filter->values,
+            )).')',            // Конец строки проверяется endsWith по приведённым к нижнему
             // регистру значениям, а не позицией вхождения.
             //
             // Позицией было бы неверно: positionCaseInsensitiveUTF8 находит

@@ -43,6 +43,7 @@ final class StoreInDirectoryWithoutRowsTest extends TestCase
                 preg_match('/SELECT DISTINCT warehouse AS value FROM/', $body) === 1 => [['value' => 'Магазин Амид- 4 (Шелкокомбинат)'], ['value' => 'Магазин Амид-19 (Ф5 ДушанбеЦУМ)']],
                 str_contains($body, '.stores') => array_map(static fn (string $name): array => ['name' => $name], $directory),
                 str_contains($body, 'AS store_last_date') => [$lastRow],
+                str_contains($body, 'AS available_rows') => [['available_rows' => 1000, 'period_rows' => 0]],
                 str_contains($body, 'min(date) AS first_date') => [['first_date' => '2026-09-06', 'last_date' => '2026-12-04', 'rows' => 1000]],
                 str_contains($body, 'max(updated_at) AS updated_at') => [['updated_at' => '2026-12-04 03:00:00']],
                 default => [],

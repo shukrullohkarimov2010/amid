@@ -524,6 +524,22 @@ final class ConversationExportTest extends TestCase
         $this->assertNotContains('Иван Иванов', $names);
     }
 
+    public function test_the_recipient_search_cannot_be_run_in_bulk(): void
+    {
+        $user = User::factory()->create();
+        User::factory()->create(['name' => 'Пётр Петров']);
+
+        for ($attempt = 1; $attempt <= 20; $attempt++) {
+            $this->actingAs($user)
+                ->getJson('/chat/recipients?q='.urlencode('Пе'))
+                ->assertOk();
+        }
+
+        $this->actingAs($user)
+            ->getJson('/chat/recipients?q='.urlencode('Пе'))
+            ->assertStatus(429);
+    }
+
     public function test_the_recipient_list_cannot_be_walked_without_a_search_term(): void
     {
         $user = User::factory()->create();

@@ -1,4 +1,4 @@
-@props(['today' => 0, 'todayLabel' => 'Сегодня:'])
+@props(['today' => 0, 'todayLabel' => 'Сегодня:', 'variant' => null])
 
 {{--
     Главная карточка страницы: «Спросите ассистента». Поле — обычная форма GET на chat с ?prompt=…
@@ -9,21 +9,33 @@
 --}}
 @php
     $user = auth()->user();
+    $store = ['label' => 'Остатки по магазинам', 'prompt' => 'Остатки по магазинам', 'icon' => 'store'];
+    $trend = ['label' => 'Динамика продаж', 'prompt' => 'Динамика продаж за последний месяц', 'icon' => 'trend'];
+    $compare = ['label' => 'Сравнить месяцы', 'prompt' => 'Сравни октябрь и сентябрь', 'icon' => 'scale'];
+    $revenue = ['label' => 'Выручка за неделю', 'prompt' => 'Выручка за прошлую неделю', 'icon' => 'chart'];
     $chips = match (true) {
-        $user?->hasRole('client') => ['Какие продажи были за прошлую неделю?', 'Какие остатки по товару?', 'Найди информацию о возврате товара'],
-        $user?->hasRole('marketer') => ['Выручка за прошлую неделю', 'Какой товар больше продаётся за 2 недели', 'Сравни октябрь и сентябрь', 'Динамика продаж за последний месяц'],
-        $user?->hasRole('category-manager') => ['Остатки по магазинам', 'Какой товар больше продаётся за 2 недели', 'Выручка за прошлую неделю', 'Сравни октябрь и сентябрь'],
-        default => ['Выручка за прошлую неделю', 'Какой товар больше продаётся за 2 недели', 'Остатки по магазинам', 'Сравни октябрь и сентябрь'],
+        $user?->hasRole('client') => [
+            ['label' => 'Продажи за неделю', 'prompt' => 'Какие продажи были за прошлую неделю?', 'icon' => 'chart'],
+            ['label' => 'Остатки по товару', 'prompt' => 'Какие остатки по товару?', 'icon' => 'store'],
+            ['label' => 'Возврат товара', 'prompt' => 'Найди информацию о возврате товара', 'icon' => 'file'],
+        ],
+        $user?->hasRole('marketer') => [$revenue, ['label' => 'Топ товаров', 'prompt' => 'Какой товар больше продаётся за 2 недели', 'icon' => 'cart'], $compare, $trend],
+        $user?->hasRole('category-manager') => [$store, ['label' => 'Топ товаров', 'prompt' => 'Какой товар больше продаётся за 2 недели', 'icon' => 'cart'], $revenue, $compare],
+        default => [$store, $trend, $compare],
     };
 
     $count = (int) $today;
     $word = ($count % 10 === 1 && $count % 100 !== 11) ? 'запрос' : (in_array($count % 10, [2, 3, 4], true) && ! in_array($count % 100, [12, 13, 14], true) ? 'запроса' : 'запросов');
 @endphp
 
-<section {{ $attributes->class(['g-ask']) }} data-ask data-url="{{ route('chat.source-status') }}" aria-labelledby="ask-title">
-    <div class="max-w-4xl">
-        <h2 id="ask-title" class="g-ask-title">Спросите ассистента</h2>
-        <p class="g-ask-lead">Задайте вопрос своими словами: ответ придёт по данным компании.</p>
+<section {{ $attributes->class(['g-ask', 'g-ask--v2' => $variant === 'v2']) }} data-ask data-url="{{ route('chat.source-status') }}" aria-labelledby="ask-title">
+    <div class="{{ $variant === 'v2' ? '' : 'max-w-4xl' }}">
+        @if ($variant === 'v2')
+            <h2 id="ask-title" class="h-ask-title"><x-page.icon name="waveform" class="h-9 w-9" /> Спросите ассистента</h2>
+        @else
+            <h2 id="ask-title" class="g-ask-title">Спросите ассистента</h2>
+            <p class="g-ask-lead">Задайте вопрос своими словами: ответ придёт по данным компании.</p>
+        @endif
 
         <form action="{{ route('chat') }}" method="get" class="g-ask-form">
             <label for="ask-input" class="sr-only">Ваш вопрос ассистенту</label>
@@ -34,7 +46,7 @@
                 maxlength="500"
                 autocomplete="off"
                 class="g-ask-input"
-                placeholder="Например: выручка за прошлую неделю"
+                placeholder="Например, выручка за прошлую неделю"
             >
             <button type="submit" class="g-ask-send" aria-label="Открыть чат с этим вопросом" title="Спросить">
                 <x-page.icon name="arrow-right" class="h-5 w-5" />
@@ -50,7 +62,14 @@
 
             <ul class="g-ask-chips" data-ask-chips aria-label="Примеры вопросов" hidden>
                 @foreach ($chips as $chip)
-                    <li><a href="{{ route('chat', ['prompt' => $chip]) }}" class="g-chip">{{ $chip }}</a></li>
+                    <li>
+                        <a href="{{ route('chat', ['prompt' => $chip['prompt']]) }}" class="g-chip">
+                            @if ($variant === 'v2')
+                                <x-page.icon :name="$chip['icon']" class="h-5 w-5" />
+                            @endif
+                            {{ $chip['label'] }}
+                        </a>
+                    </li>
                 @endforeach
             </ul>
 

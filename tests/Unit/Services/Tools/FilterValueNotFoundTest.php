@@ -440,4 +440,134 @@ final class FilterValueNotFoundTest extends TestCase
             $this->assertStringStartsWith($categoryStart, $data['filter_resolutions'][0]['resolved'], "Слово «{$word}» разрешилось не в «{$categoryStart}…».");
         }
     }
+
+    public function test_missing_sales_count_is_scoped_to_active_stores_and_checked_category(): void
+    {
+        $this->fakeClickHouse(['category' => ['Крупы 5%']], static fn (string $sql): ?array => str_contains($sql, 'countIf(') ? [
+            ['warehouse' => 'Первый', 'matches_count' => 0], ['warehouse' => 'Второй', 'matches_count' => 8],
+        ] : null);
+        $args = ['measures' => ['orders_count'], 'dimensions' => ['warehouse'], 'missing_sales' => true,
+            'filters' => [['column' => 'category', 'operator' => 'eq', 'value' => 'Крупы 5%']],
+            'period_start' => '2026-09-01', 'period_end' => '2026-09-28'];
+        $result = app(PivotQueryTool::class)->execute($args);
+        $this->assertSame([['warehouse' => 'Первый', 'orders_count' => 0]], $result['data']['rows']);
+        $this->assertSame(2, $result['data']['stores_checked']);
+        $this->assertStringContainsString("countIf(category = 'Крупы 5%')", implode("\n", $this->queries));
+        $this->assertStringContainsString('GROUP BY warehouse', implode("\n", $this->queries));
+        $args['filters'][0]['operator'] = 'ne';
+        $this->assertFalse(app(PivotQueryTool::class)->execute($args)['success']);
+    }
+
+    public function test_mean_uses_distinct_sales_days_and_keeps_the_total(): void
+    {
+        $this->fakeClickHouse([], static fn (string $sql): array => [['m_revenue' => 200, 'm_days_count' => 3, 'source_row_count' => 20]]);
+        $result = app(PivotQueryTool::class)->execute(['measures' => ['revenue', 'days_count'], 'daily_mean' => true,
+            'period_start' => '2026-09-01', 'period_end' => '2026-09-28']);
+        $this->assertSame(66.67, $result['data']['rows'][0]['revenue_per_day']);
+        $this->assertEquals(200, $result['data']['totals']['revenue']);
+        $this->assertStringContainsString('uniqExact(date)', implode("\n", $this->queries));
+    }
+
+    public function test_ratio_is_in_requested_order_and_never_divides_by_zero(): void
+    {
+        $args = ['measures' => ['revenue'], 'dimensions' => ['category'], 'ratio_in_order' => true,
+            'filters' => [['column' => 'category', 'operator' => 'in', 'value' => ['Крупы', 'Соки']]],
+            'period_start' => '2026-09-01', 'period_end' => '2026-09-28'];
+        $this->fakeClickHouse(['category' => ['Соки', 'Крупы']], static fn (string $sql): array => [
+            ['d_category' => 'Соки', 'm_revenue' => 200], ['d_category' => 'Крупы', 'm_revenue' => 0],
+        ]);
+        $this->assertEquals(0, app(PivotQueryTool::class)->execute($args)['data']['ratio']);
+        $args['filters'][0]['value'] = ['Соки', 'Крупы'];
+        $this->assertArrayNotHasKey('ratio', app(PivotQueryTool::class)->execute($args)['data']);
+    }
+
+    public function test_last_page_is_not_a_new_ranking_or_denominator(): void
+    {
+        $this->fakeClickHouse([], static fn (string $sql): array => match (true) {
+            str_contains($sql, 'AS n FROM') => [['n' => 6]],
+            str_contains($sql, 'd_category') => [['d_category' => 'A', 'm_revenue' => 20]],
+            default => [['m_revenue' => 400]],
+        });
+        $data = $this->callTool([], ['dimensions' => ['category'], 'offset' => 5, 'limit' => 5]);
+        $this->assertTrue($data['truncated']);
+        $this->assertEquals(400, $data['totals']['revenue']);
+        $this->assertEquals(5, $data['rows'][0]['share_percent']);
+        $this->assertEquals(6, $data['rows_in_selection']);
+        $this->assertStringNotContainsString('Наибольшее', $data['conclusion']);
+    }
+
+    public function test_null_measure_does_not_become_zero(): void
+    {
+        $this->fakeClickHouse([], static fn (string $sql): array => [['m_revenue' => null, 'source_row_count' => 4]]);
+        $this->assertNull($this->callTool([])['totals']['revenue']);
+    }
+
+    public function test_daily_mean_rounds_only_after_division(): void
+    {
+        $this->fakeClickHouse([], static fn (string $sql): array => [['m_revenue' => 1.009, 'm_days_count' => 2, 'source_row_count' => 4]]);
+        $data = app(PivotQueryTool::class)->execute(['measures' => ['revenue', 'days_count'], 'daily_mean' => true,
+            'period_start' => '2026-09-01', 'period_end' => '2026-09-28'])['data'];
+        $this->assertEquals(1.01, $data['totals']['revenue']);
+        $this->assertEquals(0.50, $data['rows'][0]['revenue_per_day']);
+    }
+
+    public function test_sums_use_unrounded_group_values(): void
+    {
+        $this->fakeClickHouse([], static fn (string $sql): array => [
+            ['d_category' => 'A', 'm_revenue' => 3.004], ['d_category' => 'B', 'm_revenue' => 2.004],
+        ]);
+        $this->assertEquals(5.01, $this->callTool([], ['dimensions' => ['category']])['totals']['revenue']);
+    }
+
+    public function test_single_fixed_group_and_joint_axes_are_not_named_as_overall_leaders(): void
+    {
+        $this->fakeClickHouse(['category' => ['Чай']], static fn (string $sql): array => [
+            ['d_category' => 'Чай', 'd_warehouse' => 'A', 'm_revenue' => 25],
+        ]);
+        foreach ([['category'], ['category', 'warehouse']] as $dimensions) {
+            $result = $this->callTool([['column' => 'category', 'operator' => 'eq', 'value' => 'Чай']], ['dimensions' => $dimensions]);
+            $this->assertStringNotContainsString('Наибольшее', $result['conclusion']);
+            $this->assertEquals(25, $result['totals']['revenue']);
+        }
+    }
+
+    public function test_joint_breakdown_reports_each_amount_with_both_group_keys(): void
+    {
+        $this->fakeClickHouse([], static fn (string $sql): array => [
+            ['d_category' => 'Чай', 'd_warehouse' => 'Север', 'm_revenue' => 250],
+            ['d_category' => 'Чай', 'd_warehouse' => 'Юг', 'm_revenue' => 150],
+        ]);
+        $data = $this->callTool([], ['dimensions' => ['category', 'warehouse']]);
+        $this->assertStringContainsString('Чай → Север — выручка 250,00', $data['conclusion']);
+        $this->assertStringContainsString('Чай → Юг — выручка 150,00', $data['conclusion']);
+        $this->assertStringNotContainsString('Наибольшее', $data['conclusion']);
+    }
+
+    public function test_each_week_carries_all_asked_measures_in_the_conclusion(): void
+    {
+        $this->fakeClickHouse([], static fn (string $sql): array => [
+            ['d_week' => '2026-09-07', 'm_revenue' => 250.23, 'm_margin' => 41.12],
+            ['d_week' => '2026-09-14', 'm_revenue' => 155, 'm_margin' => 0],
+        ]);
+        $data = app(PivotQueryTool::class)->execute(['measures' => ['revenue', 'margin'],
+            'dimensions' => ['week'], 'order_by' => 'week', 'order_direction' => 'asc', 'list_measures' => true,
+            'period_start' => '2026-09-07', 'period_end' => '2026-09-20'])['data'];
+        $this->assertStringContainsString('выручка 250,23; маржа 41,12', $data['conclusion']);
+        $this->assertStringContainsString('выручка 155,00; маржа 0,00', $data['conclusion']);
+    }
+
+    public function test_translated_totals_use_the_metric_labels_and_integer_receipts(): void
+    {
+        $this->fakeClickHouse([], static fn (string $sql): array => [
+            ['m_revenue' => 155.22, 'm_orders_count' => 21, 'source_row_count' => 100],
+        ]);
+        foreach (['en' => ['Revenue', 'Number of receipts'], 'tg' => ['Даромад', 'Шумораи чекҳо']] as $locale => [$money, $count]) {
+            app()->setLocale($locale);
+            $data = app(PivotQueryTool::class)->execute(['measures' => ['revenue', 'orders_count'],
+                'summary_measures' => ['orders_count'], 'period_start' => '2026-09-07', 'period_end' => '2026-09-20'])['data'];
+            $this->assertStringContainsString($money.' — 155', $data['conclusion']);
+            $this->assertStringContainsString($count.' — 21.', $data['conclusion']);
+            $this->assertStringNotContainsString('шт.', $data['conclusion']);
+        }
+    }
 }

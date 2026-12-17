@@ -14,7 +14,9 @@ use App\Exceptions\UnsafeQueryException;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\DataFreshnessProbe;
 use App\Services\Analytics\PeriodResolver;
+use App\Services\Analytics\Provenance;
 use App\Services\Analytics\QueryCompiler;
+use App\Services\Analytics\SemanticLayer;
 use App\Services\Analytics\SqlEscaper;
 use App\Services\Data\ClickHouseHealthCheck;
 use App\Services\Data\ClickHouseService;
@@ -74,7 +76,7 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
         $this->filterNotes = ['resolutions' => [], 'not_found' => [], 'without_rows' => []];
 
         try {
-            return $this->withFilterNotes($callback());
+            return $this->withProvenance($this->withFilterNotes($callback()));
         } catch (FilterValueNotFoundException $e) {
             // Названия нет в данных: расчёт не выполнялся, нулей в ответе нет. Это ответ, а не сбой.
             $fields = (new FilterValueResolver($this->clickHouse, $this->schema))->notFoundFields($e->table, $e->check);
@@ -86,27 +88,31 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
                 'Значение отбора не найдено в данных, расчёт не выполнялся.',
             );
         } catch (InvalidAnalyticsQueryException $e) {
+            // Названо то, чего в данных нет вовсе («чистая прибыль», «скидки»): это пробел в данных, а не опечатка.
+            // Ответ — правило слоя (не подменять близким показателем), причина `not_defined` (C3).
+            $absent = $e->identifier === null ? null : (new SemanticLayer($this->schema))->absentMeasures()[$e->identifier] ?? null;
+
+            if ($absent !== null) {
+                return $this->error(
+                    sprintf('«%s» в данных нет. %s', $absent['label'], $absent['answer_policy']),
+                    'not_defined',
+                ) + ['reason' => 'not_defined', 'absent' => $absent];
+            }
+
             // Ошибка модели, а не сбой: возвращаем подсказку, чтобы она
             // построила корректный запрос со следующей попытки.
             return $this->error($e->getMessage(), 'invalid_query');
         } catch (DataSourceUnavailableException $e) {
-            Log::warning('Analytics tool: data source unavailable', [
+            Log::log($this->unavailabilityLogLevel($e), 'Analytics tool: data source refused the query', [
                 'tool' => $this->definition()->name,
+                'reason' => $e->reason(),
                 'error' => $e->getMessage(),
             ]);
 
-            // Тяжёлый запрос и лежащий сервер — разные отказы: первый лечится сужением периода или отбора.
-            if ($e->timedOut) {
-                return $this->error(
-                    'Запрос выполнялся дольше отведённого времени, поэтому проверить не удалось. Это не значит, что данных нет.',
-                    'data_source_timeout',
-                );
-            }
-
-            return $this->error(
-                'Витрина данных временно недоступна. Ответить по этому вопросу нельзя — повторите попытку позже.',
-                'data_source_unavailable',
-            );
+            // «Витрина недоступна» верно только для сети. Нет таблицы — пробел в данных, лимит и память —
+            // слишком тяжёлый запрос, таймаут — тяжёлый запрос на живом сервере, синтаксис — дефект кода.
+            // Причина идёт в результат отдельным ключом, по нему выбирается статус ответа (C1/C3).
+            return $this->unavailableResult($e);
         } catch (CategoryScopeViolationException $e) {
             // Запрос не ограничен закреплёнными категориями или таблица не делится по категориям:
             // данных не отдано, пользователю — честный отказ.
@@ -144,6 +150,71 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
     private function withFilterNotes(array $response): array
     {
         return (new FilterValueResolver($this->clickHouse, $this->schema))->withNotes($response, $this->filterNotes);
+    }
+
+    /**
+     * Дописать к успешному результату `provenance` (C4): период с признаком неполного дня, область доступа, проверки, причина пустоты.
+     *
+     * Ключ только добавляется: существующие ключи результата не меняются, а результат, где `provenance`
+     * уже задан самим инструментом, остаётся как есть.
+     *
+     * @param  array<string, mixed>  $response
+     * @return array<string, mixed>
+     */
+    private function withProvenance(array $response): array
+    {
+        if (($response['success'] ?? false) !== true || ! is_array($response['data'] ?? null) || isset($response['provenance'])) {
+            return $response;
+        }
+
+        $response['provenance'] = Provenance::build($this->definition()->name, $response['data']);
+
+        return $response;
+    }
+
+    /**
+     * Уровень записи в лог по причине отказа: ошибки запроса — дефект кода, остальное — состояние источника.
+     */
+    private function unavailabilityLogLevel(DataSourceUnavailableException $e): string
+    {
+        return in_array($e->reason(), [DataSourceUnavailableException::REASON_SYNTAX, DataSourceUnavailableException::REASON_UNKNOWN], true)
+            ? 'error'
+            : 'warning';
+    }
+
+    /**
+     * Результат инструмента при отказе источника: текст, код и машинная причина `reason` (C3).
+     *
+     * @return array<string, mixed>
+     */
+    private function unavailableResult(DataSourceUnavailableException $e): array
+    {
+        $reason = $e->reason();
+
+        [$message, $code] = match ($reason) {
+            DataSourceUnavailableException::REASON_SCHEMA_MISSING => [
+                'Такого вида данных в витрине нет: таблица или столбец не выгружаются в неё. Это не сбой источника и не значит, что событий не было — их просто нет в данных. Скажи прямо, что этих данных нет, и не называй витрину недоступной.',
+                'schema_missing',
+            ],
+            DataSourceUnavailableException::REASON_LIMIT_EXCEEDED, DataSourceUnavailableException::REASON_MEMORY => [
+                'Запрос оказался слишком тяжёлым для витрины (лимит строк или памяти), поэтому проверить не удалось. Это не значит, что данных нет: сузьте период или отбор.',
+                'data_source_limit',
+            ],
+            DataSourceUnavailableException::REASON_TIMEOUT => [
+                'Запрос выполнялся дольше отведённого времени, поэтому проверить не удалось. Это не значит, что данных нет.',
+                'data_source_timeout',
+            ],
+            DataSourceUnavailableException::REASON_SYNTAX, DataSourceUnavailableException::REASON_UNKNOWN => [
+                'Запрос к витрине выполнить не удалось из-за внутренней ошибки. Это не значит, что данных нет.',
+                'tool_failed',
+            ],
+            default => [
+                'Витрина данных временно недоступна. Ответить по этому вопросу нельзя — повторите попытку позже.',
+                'data_source_unavailable',
+            ],
+        };
+
+        return $this->error($message, $code) + ['reason' => $reason];
     }
 
     /**
@@ -243,6 +314,16 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
             }
         }
 
+        // Полнота последних дней продаж: по ней выбираются границы окна и называется неполный день в ответе.
+        if ($dataset === 'sales' && ($table === null || $table === AnalyticsSchema::TABLE_SALES)) {
+            $completeness = $this->freshness->completeness();
+
+            if ($completeness['available']) {
+                $meta['data_complete_through'] = $completeness['complete_through'];
+                $meta['data_partial_days'] = $completeness['partial_days'];
+            }
+        }
+
         if ($period !== null) {
             $meta['period'] = [
                 'start' => $period['start'],
@@ -257,6 +338,7 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
                 'shifted' => (bool) ($period['shifted'] ?? false),
                 'requested_label' => $period['requested_label'] ?? null,
                 'shift_days' => (int) ($period['shift_days'] ?? 0),
+                'partial_days_excluded' => array_values((array) ($period['partial_days_excluded'] ?? [])),
             ];
 
             // Проверка границ не прошла — это не то же самое, что пустая витрина: «нет данных о продажах» здесь ложь.
@@ -280,15 +362,13 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
     }
 
     /**
-     * Границы таблицы, у которой свой календарь, не совпадающий с чеками: главная книга, оплаты с расчётного счёта, кассовые смены.
-     *
-     * Для остальных таблиц — null: они, как и прежде, меряются по продажам.
-     *
      * @return array{first: string|null, last: string}|null
      */
     protected function ownCalendar(?string $table): ?array
     {
-        if ($table === null || ! in_array($table, [AnalyticsSchema::TABLE_LEDGER, AnalyticsSchema::TABLE_SUPPLIER_PAYMENTS, AnalyticsSchema::TABLE_CASH_SHIFTS], true)) {
+        if ($table === null || ! $this->schema->hasTable($table)
+            || in_array($table, [AnalyticsSchema::TABLE_SALES, AnalyticsSchema::TABLE_ORDERS], true)
+            || $this->schema->dateColumn($table) === null) {
             return null;
         }
 
@@ -515,7 +595,9 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
      */
     protected function partialEdges(array $buckets, string $grain, array $period): array
     {
-        // День не бывает неполным; остальные шаги — по длине: неделя, месяц, квартал, год.
+        // День неполон, только если он — недогруженный хвост выгрузки (его объём ниже нормы того же дня недели):
+        // календарного «неполного дня» не бывает, а недогруженный день выглядит провалом и становится «аномалией».
+        // Остальные шаги — по длине: неделя, месяц, квартал, год.
         // Прежде проверялся только месяц, и недельный ряд «за август» (первая неделя начинается
         // 27 июля, последняя — 31 августа) считал эти обрезки провалами.
         $endOf = match ($grain) {
@@ -526,8 +608,21 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
             default => null,
         };
 
-        if ($endOf === null || $buckets === []) {
+        if ($buckets === []) {
             return [];
+        }
+
+        if ($endOf === null) {
+            $tail = $this->freshness->partialTailDates();
+            $dayPartial = [];
+
+            foreach ($buckets as $index => $bucket) {
+                if (in_array(substr($bucket, 0, 10), $tail, true)) {
+                    $dayPartial[] = $index;
+                }
+            }
+
+            return $dayPartial;
         }
 
         $partial = [];
@@ -547,7 +642,7 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
             $partial[] = 0;
         }
 
-        $lastAvailable = $this->freshness->probe()['sales_last_date'];
+        $lastAvailable = $this->freshness->completeThrough() ?? $this->freshness->probe()['sales_last_date'];
         $lastEnd = (new \DateTimeImmutable(substr($buckets[$lastIndex], 0, 10)))
             ->modify($endOf)
             ->format('Y-m-d');
@@ -609,5 +704,28 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
         $list = $this->warehouseList($arguments);
 
         return $list === [] ? null : $column.' IN ('.implode(', ', array_map(SqlEscaper::literal(...), $list)).')';
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $window
+     * @param  list<AnalyticsFilter>  $filters
+     * @return array{string, string}
+     */
+    protected function emptySelectionReason(string $tableName, ?array $window, array $filters): array
+    {
+        $scope = $this->compiler->compileWhere($tableName, null, []);
+        $period = $this->compiler->compileWhere($tableName, $window, []);
+        $table = $this->schema->qualifiedName($tableName);
+        $diagnostic = $this->fetch("SELECT count() AS available_rows, countIf($period) AS period_rows FROM $table WHERE $scope LIMIT 1")[0] ?? [];
+        if (! isset($diagnostic['available_rows'], $diagnostic['period_rows'])) {
+            return ['inconsistent', 'Не удалось проверить полноту данных по источнику.'];
+        }
+
+        return match (true) {
+            (int) $diagnostic['available_rows'] === 0 => ['empty_source', 'В доступной части источника нет строк за всю историю.'],
+            (int) $diagnostic['period_rows'] === 0 => ['no_rows_in_period', 'За выбранный период данных нет. В источнике есть строки за другие даты.'],
+            $filters !== [] => ['empty_filter', 'За этот период есть данные, но ни одна строка не соответствует всем условиям отбора.'],
+            default => ['inconsistent', 'Результаты основной и контрольной выборки расходятся. Нужна повторная проверка.'],
+        };
     }
 }

@@ -1,4 +1,4 @@
-@props(['values', 'label' => 'Динамика по дням'])
+@props(['values', 'label' => 'Динамика по дням', 'accent' => false])
 
 {{--
     Мини-график тренда без скриптов. Значения — как пришли со страницы; null (нет данных за день)
@@ -39,9 +39,21 @@
 @endphp
 
 @if ($known->isNotEmpty())
-    <svg {{ $attributes->class(['g-spark']) }} viewBox="0 0 {{ $width }} {{ $height }}" preserveAspectRatio="none" role="img" aria-label="{{ $label }}">
+    @php($gradient = 'sg'.substr(md5(json_encode($runs).$label), 0, 8))
+    <svg {{ $attributes->class(['g-spark', 'g-spark-v2' => $accent]) }} viewBox="0 0 {{ $width }} {{ $height }}" preserveAspectRatio="none" role="img" aria-label="{{ $label }}">
+        @if ($accent)
+            <defs>
+                <linearGradient id="{{ $gradient }}" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" style="stop-color: var(--acc); stop-opacity: 0.28" />
+                    <stop offset="100%" style="stop-color: var(--acc); stop-opacity: 0" />
+                </linearGradient>
+            </defs>
+        @endif
         @foreach ($runs as $run)
             @if (count($run) > 1)
+                @if ($accent)
+                    <polygon points="{{ collect($run)->map(fn ($p) => $p[0].','.$p[1])->implode(' ') }} {{ $run[array_key_last($run)][0] }},{{ $height }} {{ $run[0][0] }},{{ $height }}" class="g-spark-area" fill="url(#{{ $gradient }})" />
+                @endif
                 <polyline points="{{ collect($run)->map(fn ($p) => $p[0].','.$p[1])->implode(' ') }}" class="g-spark-line" vector-effect="non-scaling-stroke" />
             @endif
         @endforeach

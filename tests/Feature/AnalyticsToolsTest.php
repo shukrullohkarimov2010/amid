@@ -208,7 +208,10 @@ class AnalyticsToolsTest extends TestCase
      */
     public function test_pivot_query_reports_no_data_as_a_valid_answer(): void
     {
-        $this->fakeClickHouse($this->freshnessRoutes());
+        $this->fakeClickHouse([
+            ...$this->freshnessRoutes(),
+            ['match' => 'AS available_rows', 'rows' => [['available_rows' => 120000, 'period_rows' => 0]]],
+        ]);
 
         $result = app(PivotQueryTool::class)->execute([
             'measures' => ['revenue'],
@@ -218,7 +221,11 @@ class AnalyticsToolsTest extends TestCase
 
         $this->assertTrue($result['success']);
         $this->assertSame(0, $result['data']['row_count']);
+        $this->assertSame('no_rows_in_period', $result['data']['diagnosis']);
         $this->assertStringContainsString('данных нет', $result['message']);
+        $trend = app(TrendAnalysisTool::class)->execute(['measure' => 'revenue', 'period' => 'last_month']);
+        $this->assertTrue($trend['success']);
+        $this->assertSame('no_rows_in_period', $trend['data']['diagnosis']);
     }
 
     /**
@@ -635,8 +642,10 @@ class AnalyticsToolsTest extends TestCase
 
         // Запрос к витрине, зонд актуальности (продажи, время загрузки остатков)
         // и отдельный запрос даты остатков: он отделён, чтобы витрина без этой
-        // колонки не лишала зонд остальных сведений.
-        Http::assertSentCount(4);
+        // колонки не лишала зонд остальных сведений. Ещё два запроса — измерение полноты последних дней
+        // (DATA-010): в рабочем режиме оно одно на пять минут и кэшируется, а здесь витрина отвечает пусто,
+        // удачей это не считается и не запоминается, поэтому оно повторяется при разборе периода и в метаданных.
+        Http::assertSentCount(6);
 
         Http::recorded(function (Request $request) use ($guard) {
             $sql = preg_replace('/\s+FORMAT JSONEachRow$/', '', $request->body());
@@ -651,5 +660,79 @@ class AnalyticsToolsTest extends TestCase
 
             return true;
         });
+    }
+
+    public function test_trend_uses_the_period_formula_for_non_additive_metrics_and_keeps_undefined_points(): void
+    {
+        $this->fakeClickHouse([
+            ...$this->freshnessRoutes(),
+            ['match' => 'AS bucket', 'rows' => [
+                ['bucket' => '2026-01-01', 'value' => 11],
+                ['bucket' => '2026-02-01', 'value' => null],
+                ['bucket' => '2026-03-01', 'value' => 0],
+                ['bucket' => '2026-04-01', 'value' => 15],
+            ]],
+            ['match' => 'AS period_value', 'rows' => [['period_value' => 13.22]]],
+        ]);
+        foreach (['average_check', 'margin_percent'] as $metric) {
+            $data = app(TrendAnalysisTool::class)->execute(['measure' => $metric, 'grain' => 'month',
+                'period_start' => '2026-01-01', 'period_end' => '2026-04-30', 'moving_average_window' => 2])['data'];
+            $this->assertEquals(13.22, $data['summary']['total']);
+            $this->assertNull($data['points'][1]['value']);
+            $this->assertSame(0.0, $data['points'][2]['value']);
+            $this->assertNull($data['points'][2]['change_absolute']);
+            $this->assertNull($data['points'][2]['moving_average']);
+            $this->assertSame(7.5, $data['points'][3]['moving_average']);
+            $this->assertStringContainsString('февраль 2026 — не определено', $data['conclusion']);
+        }
+    }
+
+    public function test_trend_does_not_rank_or_compare_two_partial_months(): void
+    {
+        $this->fakeClickHouse([
+            ...$this->freshnessRoutes(),
+            ['match' => 'AS bucket', 'rows' => [
+                ['bucket' => '2026-01-01', 'value' => 12],
+                ['bucket' => '2026-02-01', 'value' => 123],
+            ]],
+        ]);
+        $data = app(TrendAnalysisTool::class)->execute(['measure' => 'revenue', 'grain' => 'month',
+            'period_start' => '2026-01-30', 'period_end' => '2026-02-04'])['data'];
+        foreach (['best_period', 'worst_period', 'change_percent_first_to_last', 'last_complete_period', 'first_value'] as $key) {
+            $this->assertNull($data['summary'][$key]);
+        }
+        $this->assertNull($data['points'][1]['change_percent']);
+        $this->assertSame(135.0, $data['summary']['total']);
+        $this->assertStringContainsString('123,00 (неполный)', $data['conclusion']);
+    }
+
+    public function test_a_limited_series_does_not_call_its_subtotal_a_period_total(): void
+    {
+        $this->fakeClickHouse([
+            ...$this->freshnessRoutes(),
+            ['match' => 'AS bucket', 'rows' => array_map(static fn (int $day): array => [
+                'bucket' => date('Y-m-d', strtotime('2025-01-01 +'.$day.' days')), 'value' => 1,
+            ], range(0, 500))],
+        ]);
+        $data = app(TrendAnalysisTool::class)->execute(['measure' => 'revenue', 'grain' => 'day',
+            'period_start' => '2025-01-01', 'period_end' => '2026-06-01'])['data'];
+        $this->assertTrue($data['truncated']);
+        $this->assertNull($data['summary']['total']);
+        $this->assertCount(500, $data['points']);
+        $this->assertStringContainsString('первые 500', $data['conclusion']);
+    }
+
+    public function test_empty_response_without_diagnostic_counts_is_a_technical_error(): void
+    {
+        $this->fakeClickHouse($this->freshnessRoutes());
+        $result = app(PivotQueryTool::class)->execute([
+            'measures' => ['revenue'], 'dimensions' => ['category'], 'period' => 'last_month',
+        ]);
+        $this->assertFalse($result['success']);
+        $this->assertSame('tool_failed', $result['code']);
+        $this->assertStringNotContainsString('данных нет', $result['error']);
+        $trend = app(TrendAnalysisTool::class)->execute(['measure' => 'revenue', 'period' => 'last_month']);
+        $this->assertFalse($trend['success']);
+        $this->assertSame('tool_failed', $trend['code']);
     }
 }

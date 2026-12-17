@@ -43,6 +43,14 @@
         'lock' => 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1Z',
         'inbox' => 'M3 13h5l1.5 3h5L16 13h5M5.5 5h13L21 13v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-5l2.5-8Z',
         'terminal' => 'm5 8 4 4-4 4m7 0h7',
+        'scale' => 'M12 3v18M6 21h12M6 7h12M6 7 3 14a3 3 0 0 0 6 0L6 7Zm12 0-3 7a3 3 0 0 0 6 0l-3-7Z',
+        'store' => 'M4 9 5.5 4h13L20 9M4 9v11h16V9M4 9a3 3 0 0 0 5.3 1.8 3 3 0 0 0 5.4 0A3 3 0 0 0 20 9M10 20v-5h4v5',
+        'calendar' => 'M7 3v3m10-3v3M4 8h16M5 5h14a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Z',
+        'chevron-right' => 'm9 6 6 6-6 6',
+        'chevron-down' => 'm6 9 6 6 6-6',
+        'layers' => 'm12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5',
+        'waveform' => 'M4 10v4m4-8v12m4-15v18m4-14v10m4-7v4',
+        'pie' => 'M12 3v9h9a9 9 0 1 1-9-9Zm3 .5A9 9 0 0 1 20.5 9H15V3.5Z',
     ];
 @endphp
 <svg {{ $attributes->merge(['class' => $class]) }} fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="{{ $paths[$name] ?? $paths['info'] }}"/></svg>

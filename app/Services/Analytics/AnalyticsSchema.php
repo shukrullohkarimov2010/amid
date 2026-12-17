@@ -63,6 +63,20 @@ final class AnalyticsSchema
 
     public const TABLE_CASH_SHIFTS = 'cash_shifts';
 
+    public const TABLE_CARD_PAYMENTS = 'card_payments';
+
+    public const TABLE_CUSTOMER_SETTLEMENTS = 'customer_settlements';
+
+    public const TABLE_DELIVERY_COST = 'delivery_cost';
+
+    public const TABLE_DISCOUNT_CARD_SALES = 'discount_card_sales';
+
+    public const TABLE_PENDING_SURPLUS_SHORTAGE = 'pending_surplus_shortage';
+
+    public const TABLE_SUPPLIER_ITEMS = 'supplier_items';
+
+    public const TABLE_SUPPLIER_ORDERS = 'supplier_orders';
+
     public const TABLE_ASSORTMENT = 'assortment';
 
     public const TABLE_CURRENT_PRICES = 'current_prices';
@@ -89,6 +103,7 @@ final class AnalyticsSchema
         // числа от 1 до 7, читателю ничего не говорит, а раскладывать их
         // в дни недели на стороне модели значило бы отдать ей вычисление.
         'weekday' => "arrayElement(['Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота', 'Воскресенье'], toDayOfWeek(:column))",
+        'day_type' => "if(toDayOfWeek(:column) IN (6, 7), 'Выходные', 'Будни')",
     ];
 
     /**
@@ -193,6 +208,12 @@ final class AnalyticsSchema
                     // на единицу, которой не существует.
                     'mixed_units' => true,
                 ],
+                'average_line_price' => [
+                    'expression' => 'avg(revenue / nullIf(quantity, 0))',
+                    'label' => 'Средняя цена по строкам продажи',
+                    'unit' => 'RUB',
+                    'mixed_units' => true,
+                ],
                 'sku_count' => [
                     'expression' => 'uniqExact(sku)',
                     'label' => 'Количество артикулов',
@@ -213,6 +234,9 @@ final class AnalyticsSchema
                 ],
             ],
             // Производные отборы: условие, которого нет колонкой, но которое можно записать запросом к самой таблице.
+            // `:scope_and` в подзапросе — место условия по закреплённым категориям (« AND …» или пусто): без метки области
+            // подзапрос к sales отклоняется проверкой CategoryScope, и категорийному менеджеру такой отбор недоступен (DATA-004).
+            // Сужение подзапроса до его категорий результат не меняет: у артикула одна категория.
             // Только отбор: разрезом или показателем они не бывают, поэтому и в columns() их нет.
             'derived_filters' => [
                 // Штучный товар — тот, у которого в продажах нет дробных количеств. Количество у весовых — килограммы,
@@ -221,7 +245,7 @@ final class AnalyticsSchema
                 'piece_goods' => [
                     'type' => 'number',
                     'label' => 'Штучные товары (без дробных количеств)',
-                    'sql' => 'sku NOT IN (SELECT sku FROM :database.sales WHERE quantity != floor(quantity))',
+                    'sql' => 'sku NOT IN (SELECT sku FROM :database.sales WHERE quantity != floor(quantity):scope_and)',
                 ],
                 // Упаковки колонкой нет: она записана пометкой в названии («с/б», «т/п»).
                 'packaging' => [
@@ -249,7 +273,7 @@ final class AnalyticsSchema
                 'check_total' => [
                     'type' => 'number',
                     'label' => 'Сумма чека (выручка по всем позициям документа продажи)',
-                    'document_total_sql' => 'document_id IN (SELECT document_id FROM :database.sales WHERE :scope GROUP BY document_id HAVING sum(revenue) :op :value)',
+                    'document_total_sql' => 'document_id IN (SELECT document_id FROM :database.sales WHERE :scope GROUP BY document_id HAVING round(sum(revenue), 2) :op :value)',
                 ],
             ],
             'enumerable' => ['category', 'warehouse'],
@@ -332,6 +356,15 @@ final class AnalyticsSchema
                 ],
             ],
             'enumerable' => ['category', 'warehouse'],
+            // Условный слой остатка 1С (VirtualStockRule): строка остатка, которая не лежит на полке. Условие собирает компилятор из правила
+            // (порог и список настоящих партий — в config/chat.php), а не записывается здесь: eq 0 — настоящие строки, eq 1 — условные.
+            'derived_filters' => [
+                'virtual_stock_layer' => [
+                    'type' => 'number',
+                    'label' => 'Условный слой остатка 1С (1 — условный, 0 — настоящий)',
+                    'rule' => 'virtual_stock',
+                ],
+            ],
         ],
 
         self::TABLE_NOMENCLATURE => [
@@ -344,10 +377,11 @@ final class AnalyticsSchema
                 'unsold_in_period' => [
                     'type' => 'date',
                     'label' => 'Не продавался в периоде',
-                    'range_sql' => 'sku NOT IN (SELECT sku FROM :database.sales WHERE date >= :from AND date <= :to)',
+                    'range_sql' => 'sku NOT IN (SELECT sku FROM :database.sales WHERE date >= :from AND date <= :to:scope_and)',
                 ],
             ],
             'columns' => [
+                'is_folder' => ['type' => 'number', 'label' => 'Папка'],
                 'sku' => ['type' => 'string', 'label' => 'Артикул'],
                 'name' => ['type' => 'string', 'label' => 'Наименование'],
                 'category' => ['type' => 'string', 'label' => 'Категория'],
@@ -704,6 +738,8 @@ final class AnalyticsSchema
                 .'называй «начислено», «погашено» и «изменение долга за период» (начислено минус погашено), но не «долг на сегодня» и не «просрочку».',
             'date_column' => 'date',
             'columns' => [
+                'to_pay' => ['type' => 'number', 'label' => 'К оплате в движении'],
+                'to_receive' => ['type' => 'number', 'label' => 'К поступлению в движении'],
                 'date' => ['type' => 'date', 'label' => 'Дата движения'],
                 'warehouse' => ['type' => 'string', 'label' => 'Склад (магазин)'],
                 'supplier' => ['type' => 'string', 'label' => 'Поставщик'],
@@ -711,6 +747,16 @@ final class AnalyticsSchema
                 'amount' => ['type' => 'number', 'label' => 'Сумма движения'],
             ],
             'measures' => [
+                'to_pay' => [
+                    'expression' => 'sum(to_pay)',
+                    'label' => 'К оплате в движении',
+                    'unit' => 'RUB',
+                ],
+                'to_receive' => [
+                    'expression' => 'sum(to_receive)',
+                    'label' => 'К поступлению в движении',
+                    'unit' => 'RUB',
+                ],
                 'accrued_amount' => [
                     'expression' => "sumIf(amount, movement = 'Расход')",
                     'label' => 'Начислено поставщикам',
@@ -743,6 +789,7 @@ final class AnalyticsSchema
                 .'«Центральный склад» и «РЦС1» — не магазины. Окно — три месяца.',
             'date_column' => 'date',
             'columns' => [
+                'retail_amount' => ['type' => 'number', 'label' => 'Розничная сумма'],
                 'date' => ['type' => 'date', 'label' => 'Дата поступления'],
                 'document_id' => ['type' => 'string', 'label' => 'Документ поступления'],
                 'warehouse' => ['type' => 'string', 'label' => 'Склад получателя'],
@@ -755,9 +802,15 @@ final class AnalyticsSchema
                 'amount' => ['type' => 'number', 'label' => 'Сумма по строке'],
             ],
             'measures' => [
+                'retail_amount' => [
+                    'expression' => 'sum(retail_amount)',
+                    'label' => 'Розничная сумма',
+                    'unit' => 'RUB',
+                ],
                 'receipt_amount' => [
                     'expression' => 'sum(amount)',
                     'label' => 'Сумма поступлений',
+                    'price_basis' => 'Сумма строк документа поступления в закупочной оценке (amount). Розничная оценка хранится отдельно в retail_amount.',
                     'unit' => 'RUB',
                 ],
                 'quantity' => [
@@ -797,6 +850,8 @@ final class AnalyticsSchema
                 .'документа. Это возврат ОТ нас поставщику; возврат от покупателей — таблица customer_returns. Окно — три месяца.',
             'date_column' => 'date',
             'columns' => [
+                'price' => ['type' => 'number', 'label' => 'Цена строки'],
+                'retail_amount' => ['type' => 'number', 'label' => 'Розничная сумма'],
                 'date' => ['type' => 'date', 'label' => 'Дата возврата'],
                 'document_id' => ['type' => 'string', 'label' => 'Документ возврата'],
                 'warehouse' => ['type' => 'string', 'label' => 'Склад'],
@@ -808,9 +863,15 @@ final class AnalyticsSchema
                 'amount' => ['type' => 'number', 'label' => 'Сумма по строке'],
             ],
             'measures' => [
+                'retail_amount' => [
+                    'expression' => 'sum(retail_amount)',
+                    'label' => 'Розничная сумма',
+                    'unit' => 'RUB',
+                ],
                 'supplier_return_amount' => [
                     'expression' => 'sum(amount)',
                     'label' => 'Сумма возвратов поставщикам',
+                    'price_basis' => 'Сумма строк документа возврата поставщику в закупочной оценке (amount). Розничная оценка хранится отдельно в retail_amount.',
                     'unit' => 'RUB',
                 ],
                 'quantity' => [
@@ -845,6 +906,7 @@ final class AnalyticsSchema
                 .'в данных нет. Окно — три месяца.',
             'date_column' => 'date',
             'columns' => [
+                'price' => ['type' => 'number', 'label' => 'Цена строки'],
                 'date' => ['type' => 'date', 'label' => 'Дата возврата'],
                 'document_id' => ['type' => 'string', 'label' => 'Документ возврата'],
                 'warehouse' => ['type' => 'string', 'label' => 'Склад (магазин)'],
@@ -887,6 +949,7 @@ final class AnalyticsSchema
                 .'они не являются. Сумма — по цене документа. Окно — три месяца.',
             'date_column' => 'date',
             'columns' => [
+                'price' => ['type' => 'number', 'label' => 'Цена строки'],
                 'date' => ['type' => 'date', 'label' => 'Дата перемещения'],
                 'document_id' => ['type' => 'string', 'label' => 'Документ перемещения'],
                 'from_warehouse' => ['type' => 'string', 'label' => 'Склад-отправитель'],
@@ -984,6 +1047,7 @@ final class AnalyticsSchema
                 .'как в бухгалтерской базе. Условные остатки собственного производства не загружены. Окно — три месяца.',
             'date_column' => 'date',
             'columns' => [
+                'price' => ['type' => 'number', 'label' => 'Цена строки'],
                 'date' => ['type' => 'date', 'label' => 'Дата инвентаризации'],
                 'document_id' => ['type' => 'string', 'label' => 'Документ инвентаризации'],
                 'warehouse' => ['type' => 'string', 'label' => 'Склад'],
@@ -1031,6 +1095,8 @@ final class AnalyticsSchema
                 .'позиция. Сумма — по цене документа. Условные остатки собственного производства не загружены. Окно — три месяца.',
             'date_column' => 'date',
             'columns' => [
+                'price' => ['type' => 'number', 'label' => 'Цена строки'],
+                'retail_amount' => ['type' => 'number', 'label' => 'Розничная сумма'],
                 'date' => ['type' => 'date', 'label' => 'Дата оприходования'],
                 'document_id' => ['type' => 'string', 'label' => 'Документ оприходования'],
                 'warehouse' => ['type' => 'string', 'label' => 'Склад'],
@@ -1041,6 +1107,11 @@ final class AnalyticsSchema
                 'amount' => ['type' => 'number', 'label' => 'Сумма по строке'],
             ],
             'measures' => [
+                'retail_amount' => [
+                    'expression' => 'sum(retail_amount)',
+                    'label' => 'Розничная сумма',
+                    'unit' => 'RUB',
+                ],
                 'surplus_amount' => [
                     'expression' => 'sum(amount)',
                     'label' => 'Сумма оприходований',
@@ -1076,6 +1147,8 @@ final class AnalyticsSchema
                 .'Главная книга — это учёт бухгалтера, а не чеки: суммы с выручкой из таблицы sales не смешивай и называй источник. Окно — три месяца.',
             'date_column' => 'date',
             'columns' => [
+                'quantity_debit' => ['type' => 'number', 'label' => 'Количество по дебету'],
+                'quantity_credit' => ['type' => 'number', 'label' => 'Количество по кредиту'],
                 'date' => ['type' => 'date', 'label' => 'Дата оборота'],
                 'debit_account' => ['type' => 'string', 'label' => 'Счёт дебета (код)'],
                 'debit_account_name' => ['type' => 'string', 'label' => 'Счёт дебета (код и название)'],
@@ -1087,6 +1160,16 @@ final class AnalyticsSchema
                 'entries' => ['type' => 'number', 'label' => 'Проводок в обороте'],
             ],
             'measures' => [
+                'quantity_debit' => [
+                    'expression' => 'sum(quantity_debit)',
+                    'label' => 'Количество по дебету',
+                    'unit' => 'ед.',
+                ],
+                'quantity_credit' => [
+                    'expression' => 'sum(quantity_credit)',
+                    'label' => 'Количество по кредиту',
+                    'unit' => 'ед.',
+                ],
                 'ledger_amount' => [
                     'expression' => 'sum(amount)',
                     'label' => 'Сумма проводок',
@@ -1212,18 +1295,35 @@ final class AnalyticsSchema
 
         self::TABLE_CASH_SHIFTS => [
             'label' => 'Кассовые смены',
-            'description' => 'Кассовые смены по магазинам: номер смены, когда она открыта и закрыта. Число чеков смены и число фискальных документов в базе '
-                .'не заполнены (везде ноль) — на вопросы «сколько чеков за смену» отвечай по таблице sales (чеки — по документам продаж), а не по этой. '
-                .'Касса в данных не названа — разреза по кассам нет. Окно — три месяца.',
+            'description' => 'Смены по магазинам. Счётчики receipts, fiscal_documents и unsent_documents в исследованной выгрузке не заполнены. Нули не подтверждают отсутствие событий. Чеки продаж доступны отдельно в sales.',
             'date_column' => 'date',
             'columns' => [
+                'cash_register' => ['type' => 'string', 'label' => 'Касса'],
+                'receipts' => ['type' => 'number', 'label' => 'Чеки за смену'],
+                'fiscal_documents' => ['type' => 'number', 'label' => 'Фискальные документы'],
+                'unsent_documents' => ['type' => 'number', 'label' => 'Неотправленные документы'],
                 'date' => ['type' => 'date', 'label' => 'Дата смены'],
                 'warehouse' => ['type' => 'string', 'label' => 'Магазин'],
                 'shift_number' => ['type' => 'number', 'label' => 'Номер смены'],
-                'opened_at' => ['type' => 'date', 'label' => 'Открыта'],
-                'closed_at' => ['type' => 'date', 'label' => 'Закрыта'],
+                'opened_at' => ['type' => 'datetime', 'label' => 'Открыта'],
+                'closed_at' => ['type' => 'datetime', 'label' => 'Закрыта'],
             ],
             'measures' => [
+                'receipts' => [
+                    'expression' => 'sum(receipts)',
+                    'label' => 'Чеки за смену',
+                    'unit' => 'шт',
+                ],
+                'fiscal_documents' => [
+                    'expression' => 'sum(fiscal_documents)',
+                    'label' => 'Фискальные документы',
+                    'unit' => 'шт',
+                ],
+                'unsent_documents' => [
+                    'expression' => 'sum(unsent_documents)',
+                    'label' => 'Неотправленные документы',
+                    'unit' => 'шт',
+                ],
                 'shifts_count' => [
                     'expression' => 'count()',
                     'label' => 'Количество смен',
@@ -1236,6 +1336,212 @@ final class AnalyticsSchema
                 ],
             ],
             'enumerable' => ['warehouse'],
+        ],
+
+        self::TABLE_CARD_PAYMENTS => [
+            'label' => 'Оплаты платёжными картами',
+            'description' => 'Агрегат по дням и магазинам. Продажи и возвраты раздельно, без вычитания.',
+            'date_column' => 'date',
+            'columns' => [
+                'date' => ['type' => 'date', 'label' => 'Дата'],
+                'warehouse' => ['type' => 'string', 'label' => 'Склад'],
+                'sales_amount' => ['type' => 'number', 'label' => 'Продажи по картам'],
+                'returns_amount' => ['type' => 'number', 'label' => 'Возвраты по картам'],
+                'records' => ['type' => 'number', 'label' => 'Записи регистра'],
+            ],
+            'measures' => [
+                'sales_amount' => [
+                    'expression' => 'sum(sales_amount)',
+                    'label' => 'Продажи по картам',
+                    'unit' => 'RUB',
+                ],
+                'returns_amount' => [
+                    'expression' => 'sum(returns_amount)',
+                    'label' => 'Возвраты по картам',
+                    'unit' => 'RUB',
+                ],
+                'records' => [
+                    'expression' => 'sum(records)',
+                    'label' => 'Записи регистра',
+                    'unit' => 'шт',
+                ],
+            ],
+            'enumerable' => ['warehouse'],
+        ],
+
+        self::TABLE_CUSTOMER_SETTLEMENTS => [
+            'label' => 'Взаиморасчёты с клиентами',
+            'description' => 'Записи по дню, магазину и направлению. Движения не показывают остаток долга.',
+            'date_column' => 'date',
+            'columns' => [
+                'date' => ['type' => 'date', 'label' => 'Дата'],
+                'warehouse' => ['type' => 'string', 'label' => 'Склад'],
+                'movement' => ['type' => 'string', 'label' => 'Движение'],
+                'amount' => ['type' => 'number', 'label' => 'Сумма'],
+                'records' => ['type' => 'number', 'label' => 'Записи регистра'],
+            ],
+            'measures' => [
+                'incoming_amount' => [
+                    'expression' => "sumIf(amount, movement = 'Приход')",
+                    'label' => 'Приход по регистру Взаиморасчёты с клиентами',
+                    'unit' => 'RUB',
+                ],
+                'outgoing_amount' => [
+                    'expression' => "sumIf(amount, movement = 'Расход')",
+                    'label' => 'Расход по регистру Взаиморасчёты с клиентами',
+                    'unit' => 'RUB',
+                ],
+            ],
+            'enumerable' => ['warehouse', 'movement'],
+        ],
+
+        self::TABLE_DELIVERY_COST => [
+            'label' => 'Стоимость поставок в магазины',
+            'description' => 'Сумма и количество поставки из склада-источника в магазин. Не использовать для оценки транспортных расходов.',
+            'date_column' => 'date',
+            'columns' => [
+                'date' => ['type' => 'date', 'label' => 'Дата'],
+                'warehouse' => ['type' => 'string', 'label' => 'Склад'],
+                'source_warehouse' => ['type' => 'string', 'label' => 'Склад-источник'],
+                'sku' => ['type' => 'string', 'label' => 'Артикул'],
+                'product_name' => ['type' => 'string', 'label' => 'Товар'],
+                'category' => ['type' => 'string', 'label' => 'Категория'],
+                'quantity' => ['type' => 'number', 'label' => 'Количество'],
+                'amount' => ['type' => 'number', 'label' => 'Сумма'],
+            ],
+            'measures' => [
+                'delivery_amount' => [
+                    'expression' => 'sum(amount)',
+                    'label' => 'Стоимость поставок в магазины',
+                    'unit' => 'RUB',
+                ],
+                'quantity' => [
+                    'expression' => 'sum(quantity)',
+                    'label' => 'Количество',
+                    'unit' => 'ед.',
+                ],
+            ],
+            'enumerable' => ['warehouse', 'source_warehouse', 'category'],
+        ],
+
+        self::TABLE_DISCOUNT_CARD_SALES => [
+            'label' => 'Продажи по дисконтным картам',
+            'description' => 'По дню и товару без магазина. Число карт по строкам не суммируется для подсчёта уникальных карт.',
+            'date_column' => 'date',
+            'columns' => [
+                'date' => ['type' => 'date', 'label' => 'Дата'],
+                'sku' => ['type' => 'string', 'label' => 'Артикул'],
+                'product_name' => ['type' => 'string', 'label' => 'Товар'],
+                'category' => ['type' => 'string', 'label' => 'Категория'],
+                'quantity' => ['type' => 'number', 'label' => 'Количество'],
+                'amount' => ['type' => 'number', 'label' => 'Сумма'],
+                'cards' => ['type' => 'number', 'label' => 'Карт в строке'],
+            ],
+            'measures' => [
+                'discount_sales' => [
+                    'expression' => 'sum(amount)',
+                    'label' => 'Продажи по дисконтным картам',
+                    'unit' => 'RUB',
+                ],
+                'quantity' => [
+                    'expression' => 'sum(quantity)',
+                    'label' => 'Количество',
+                    'unit' => 'ед.',
+                ],
+            ],
+            'enumerable' => ['category'],
+        ],
+
+        self::TABLE_PENDING_SURPLUS_SHORTAGE => [
+            'label' => 'Оформление излишков и недостач',
+            'description' => 'Движения к оформлению. Единица ресурса не подтверждена. Не трактовать как стоимость или остаток.',
+            'date_column' => 'date',
+            'columns' => [
+                'date' => ['type' => 'date', 'label' => 'Дата'],
+                'warehouse' => ['type' => 'string', 'label' => 'Склад'],
+                'sku' => ['type' => 'string', 'label' => 'Артикул'],
+                'product_name' => ['type' => 'string', 'label' => 'Товар'],
+                'category' => ['type' => 'string', 'label' => 'Категория'],
+                'movement' => ['type' => 'string', 'label' => 'Движение'],
+                'to_acts' => ['type' => 'number', 'label' => 'К оформлению актами'],
+                'to_orders' => ['type' => 'number', 'label' => 'К оформлению ордерами'],
+            ],
+            'measures' => [
+                'to_acts' => [
+                    'expression' => 'sum(to_acts)',
+                    'label' => 'К оформлению актами',
+                    'unit' => 'ед. регистра',
+                ],
+                'to_orders' => [
+                    'expression' => 'sum(to_orders)',
+                    'label' => 'К оформлению ордерами',
+                    'unit' => 'ед. регистра',
+                ],
+            ],
+            'enumerable' => ['warehouse', 'category', 'movement'],
+        ],
+
+        self::TABLE_SUPPLIER_ITEMS => [
+            'label' => 'Номенклатура поставщика',
+            'description' => 'Снимок каталога, дата последнего поступления по позиции. Цены по строкам не складывать.',
+            'date_column' => 'last_receipt_date',
+            'columns' => [
+                'last_receipt_date' => ['type' => 'date', 'label' => 'Последнее поступление'],
+                'warehouse' => ['type' => 'string', 'label' => 'Склад'],
+                'supplier' => ['type' => 'string', 'label' => 'Поставщик'],
+                'sku' => ['type' => 'string', 'label' => 'Артикул'],
+                'product_name' => ['type' => 'string', 'label' => 'Товар'],
+                'category' => ['type' => 'string', 'label' => 'Категория'],
+                'supplier_article' => ['type' => 'string', 'label' => 'Артикул поставщика'],
+                'price' => ['type' => 'number', 'label' => 'Цена строки'],
+            ],
+            'measures' => [
+                'sku_count' => [
+                    'expression' => 'uniqExact(sku)',
+                    'label' => 'Количество артикулов',
+                    'unit' => 'шт',
+                ],
+                'min_price' => [
+                    'expression' => 'min(price)',
+                    'label' => 'Минимальная цена',
+                    'unit' => 'RUB',
+                ],
+                'max_price' => [
+                    'expression' => 'max(price)',
+                    'label' => 'Максимальная цена',
+                    'unit' => 'RUB',
+                ],
+            ],
+            'enumerable' => ['warehouse', 'category'],
+        ],
+
+        self::TABLE_SUPPLIER_ORDERS => [
+            'label' => 'Заказы поставщикам',
+            'description' => 'Движения регистра по складу и поставщику. Приход и расход считать отдельно.',
+            'date_column' => 'date',
+            'columns' => [
+                'date' => ['type' => 'date', 'label' => 'Дата'],
+                'warehouse' => ['type' => 'string', 'label' => 'Склад'],
+                'supplier' => ['type' => 'string', 'label' => 'Поставщик'],
+                'sku' => ['type' => 'string', 'label' => 'Артикул'],
+                'product_name' => ['type' => 'string', 'label' => 'Товар'],
+                'category' => ['type' => 'string', 'label' => 'Категория'],
+                'movement' => ['type' => 'string', 'label' => 'Движение'],
+                'quantity' => ['type' => 'number', 'label' => 'Количество'],
+            ],
+            'measures' => [
+                'incoming_quantity' => [
+                    'expression' => "sumIf(quantity, movement = 'Приход')",
+                    'label' => 'Приход по регистру Заказы поставщикам',
+                    'unit' => 'ед.',
+                ],
+                'outgoing_quantity' => [
+                    'expression' => "sumIf(quantity, movement = 'Расход')",
+                    'label' => 'Расход по регистру Заказы поставщикам',
+                    'unit' => 'ед.',
+                ],
+            ],
+            'enumerable' => ['warehouse', 'category', 'movement'],
         ],
 
         self::TABLE_ASSORTMENT => [
@@ -1452,6 +1758,10 @@ final class AnalyticsSchema
      * отношение. Отдельного поля в описании показателя нет намеренно —
      * его пришлось бы поддерживать вручную для двух десятков показателей,
      * и рассогласование с выражением осталось бы незамеченным.
+     *
+     * Это ответ на вопрос «не отношение ли это» (порог доли, «выше среднего»). Можно ли складывать строки разреза
+     * в итог, решает `SemanticLayer::isAdditive` с учётом разреза: счётчик уникальных не отношение, но по категориям
+     * не складывается (DATA-016).
      */
     public function isAdditiveMeasure(string $table, string $measure): bool
     {

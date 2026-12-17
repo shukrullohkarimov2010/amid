@@ -49,6 +49,13 @@ class NumericProvenanceCheckerTest extends TestCase
         $this->assertSame(['27,5'], $this->checker->findUnsourced($response, $toolCalls));
     }
 
+    public function test_a_spoken_rate_per_thousand_supplies_the_denominator(): void
+    {
+        $arguments = ['values' => ['scale' => 1000]];
+        $this->assertSame([], $this->checker->findUngroundedArguments($arguments, [], 'Сколько с каждой тысячи продаж?'));
+        $this->assertSame(['1000'], $this->checker->findUngroundedArguments($arguments, [], 'Сколько продаж?'));
+    }
+
     /**
      * «25 млн» — это не число 25, и совпадение с двадцатью пятью в данных
      * его не подтверждает.

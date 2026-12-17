@@ -3,6 +3,10 @@
 namespace Tests\Feature;
 
 use App\Services\Tools\PivotQueryTool;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
 /**
@@ -19,6 +23,24 @@ use Tests\TestCase;
  */
 class EmptyPeriodAnswerTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->travelTo(Carbon::parse('2026-09-14 12:00:00'));
+        Cache::flush();
+        Http::fake(static function (Request $request) {
+            $sql = $request->body();
+            if (str_contains($sql, 'min(date)')) {
+                return Http::response('{"first_date":"2026-05-01","last_date":"2026-08-13","rows":200}');
+            }
+            if (str_contains($sql, 'AS m_revenue') && str_contains($sql, '2026-08-13')) {
+                return Http::response('{"m_revenue":123}');
+            }
+
+            return Http::response('');
+        });
+    }
+
     /**
      * Период целиком за пределами данных не даёт ни строк, ни итогов.
      */
@@ -29,12 +51,7 @@ class EmptyPeriodAnswerTest extends TestCase
             'period' => 'this_month',
         ])['data'] ?? [];
 
-        // Витрина может быть загружена по сегодняшний день — тогда путь
-        // обычный, и проверять здесь нечего.
-        if (! ($data['no_data_for_period'] ?? false)) {
-            $this->markTestSkipped('запрошенный период покрыт данными');
-        }
-
+        $this->assertTrue($data['no_data_for_period'] ?? false);
         $this->assertArrayNotHasKey('totals', $data, 'итогов за пустой период быть не должно');
         $this->assertArrayNotHasKey('rows', $data, 'строк за пустой период быть не должно');
         $this->assertArrayHasKey('latest_loaded_period', $data);
@@ -56,10 +73,8 @@ class EmptyPeriodAnswerTest extends TestCase
         $week = $tool->execute(['measures' => ['revenue'], 'period' => 'this_week'])['data'] ?? [];
         $month = $tool->execute(['measures' => ['revenue'], 'period' => 'this_month'])['data'] ?? [];
 
-        if (! ($week['no_data_for_period'] ?? false) || ! ($month['no_data_for_period'] ?? false)) {
-            $this->markTestSkipped('запрошенные периоды покрыты данными');
-        }
-
+        $this->assertTrue($week['no_data_for_period'] ?? false);
+        $this->assertTrue($month['no_data_for_period'] ?? false);
         $this->assertSame(7, $this->days($week), 'недельный откат — ровно семь дней');
         $this->assertGreaterThan(
             $this->days($week),

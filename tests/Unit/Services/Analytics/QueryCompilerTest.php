@@ -9,6 +9,7 @@ use App\Exceptions\InvalidAnalyticsQueryException;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\PeriodResolver;
 use App\Services\Analytics\QueryCompiler;
+use App\Services\Authorization\CategoryScope;
 use App\Services\Data\ReadOnlyQueryGuard;
 use Tests\TestCase;
 
@@ -259,6 +260,46 @@ class QueryCompilerTest extends TestCase
             'measures' => ['quantity'],
             'filters' => [['column' => 'piece_goods', 'operator' => 'gt', 'value' => 5]],
         ]);
+    }
+
+    /**
+     * DATA-004: подзапрос внутри производного отбора обращается к sales сам, и без метки области категорийному
+     * менеджеру такой отбор отклоняла проверка («запрос не содержит ограничения»). Класс: любой производный отбор
+     * с подзапросом к таблице витрины несёт то же условие по категориям, что и основной запрос.
+     */
+    public function test_derived_filter_subqueries_carry_the_category_scope(): void
+    {
+        $cases = [
+            'piece_goods' => [
+                ['table' => 'sales', 'measures' => ['quantity'], 'dimensions' => ['product_name'], 'filters' => [['column' => 'piece_goods', 'operator' => 'eq', 'value' => 1]]],
+                'WHERE quantity != floor(quantity) AND (category IN (',
+            ],
+            'unsold_in_period' => [
+                ['table' => 'nomenclature', 'measures' => ['sku_count'], 'filters' => [['column' => 'unsold_in_period', 'operator' => 'between', 'value' => ['2026-09-01', '2026-09-30']]]],
+                "AND date <= '2026-09-30' AND (category IN (",
+            ],
+        ];
+
+        foreach ($cases as $filter => [$arguments, $subqueryScope]) {
+            $sql = CategoryScope::run(['Игрушки'], fn (): string => $this->compile($arguments));
+
+            $this->assertStringContainsString($subqueryScope, $sql, $filter);
+            $this->assertSame(substr_count($sql, CategoryScope::marker()), substr_count(strtolower($sql), 'analytics.'), $filter.': у каждого обращения к таблице своё условие');
+
+            CategoryScope::run(['Игрушки'], function () use ($sql): void {
+                CategoryScope::assertScoped($sql);
+            });
+        }
+    }
+
+    public function test_derived_filter_subqueries_are_unchanged_without_a_scope(): void
+    {
+        $sql = $this->compile(['table' => 'sales', 'measures' => ['quantity'], 'filters' => [['column' => 'piece_goods', 'operator' => 'eq', 'value' => 1]]]);
+        $range = $this->compile(['table' => 'nomenclature', 'measures' => ['sku_count'], 'filters' => [['column' => 'unsold_in_period', 'operator' => 'between', 'value' => ['2026-09-01', '2026-09-30']]]]);
+
+        $this->assertStringContainsString('WHERE quantity != floor(quantity))', $sql);
+        $this->assertStringContainsString("AND date <= '2026-09-30')", $range);
+        $this->assertStringNotContainsString('category-scope', $sql.$range);
     }
 
     public function test_a_derived_filter_is_not_a_dimension(): void

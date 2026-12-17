@@ -8,9 +8,12 @@ use App\Contracts\RequiresGroundedText;
 use App\DTO\ToolCallDefinition;
 use App\Exceptions\InvalidAnalyticsQueryException;
 use App\Models\User;
+use App\Services\Agent\ProductGroups;
+use App\Services\Agent\WarehouseResolver;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\Metrics;
 use App\Services\Analytics\SqlEscaper;
+use App\Services\Authorization\AccessScope;
 
 /**
  * Сопоставление того, как пользователь назвал объект, с тем, как он
@@ -94,10 +97,33 @@ final class EntityResolutionTool extends AnalyticsBaseTool implements RequiresGr
                 return $this->error('Не указано, что искать (query).', 'invalid_query');
             }
 
+            $lookup = $query;
+            $categoryCandidates = [];
+            if ($entityType === 'category') {
+                $groups = ProductGroups::categoriesForLookup($query);
+                if ($groups !== [] && count(array_merge(...array_values($groups))) > 1) {
+                    return $this->resolveGroups($query, $groups);
+                }
+            }
+            if ($entityType === 'category' || ($entityType === 'product' && ($arguments['prefer_category'] ?? false) === true)) {
+                $check = (new FilterValueResolver($this->clickHouse, $this->schema))->checkNamed('sales', ['category' => $query], ['category' => 'category']);
+                $canonical = $check['arguments']['category'] ?? $query;
+                $categoryCandidates = $this->resolveColumn('sales', 'category', $canonical, $limit);
+                if ($entityType === 'product' && ! $check['blocked'] && isset($categoryCandidates[0]['label'])
+                    && mb_strtolower($categoryCandidates[0]['label']) === mb_strtolower($canonical)) {
+                    $entityType = 'category';
+                }
+            }
+            if ($entityType === 'warehouse') {
+                $warehouses = app(WarehouseResolver::class)->namedIn($query);
+                if (count($warehouses) === 1) {
+                    $lookup = $warehouses[0];
+                }
+            }
             $candidates = match ($entityType) {
                 'product' => $this->resolveProduct($query, $limit),
-                'category' => $this->resolveColumn(AnalyticsSchema::TABLE_SALES, 'category', $query, $limit),
-                'warehouse' => $this->resolveColumn(AnalyticsSchema::TABLE_SALES, 'warehouse', $query, $limit),
+                'category' => $categoryCandidates,
+                'warehouse' => $this->resolveColumn(AnalyticsSchema::TABLE_SALES, 'warehouse', $lookup, $limit),
                 'order_status' => $this->resolveColumn(AnalyticsSchema::TABLE_ORDERS, 'status', $query, $limit),
                 'customer' => $this->resolveColumn(AnalyticsSchema::TABLE_ORDERS, 'customer_name', $query, $limit),
                 default => throw InvalidAnalyticsQueryException::invalidFilter(sprintf(
@@ -144,6 +170,30 @@ final class EntityResolutionTool extends AnalyticsBaseTool implements RequiresGr
                     .'sales_rows_in_data — число строк продаж, а не число товаров.',
             ] : []) + $this->sourceMeta(), sprintf('Найдено вариантов: %d', count($candidates)));
         });
+    }
+
+    /**
+     * @param  array<string, list<string>>  $groups
+     * @return array<string, mixed>
+     */
+    private function resolveGroups(string $query, array $groups): array
+    {
+        $categories = array_unique(array_merge(...array_values($groups)));
+        $rows = $this->fetch(sprintf(
+            'SELECT DISTINCT category FROM %s WHERE category IN (%s)%s',
+            $this->schema->qualifiedName('sales'),
+            implode(', ', array_map(SqlEscaper::literal(...), $categories)),
+            AccessScope::andCondition('sales'),
+        ));
+        $available = array_column($rows, 'category');
+        $groups = array_map(static fn (array $members): array => array_values(array_intersect($members, $available)), $groups);
+
+        return $this->success([
+            'query' => $query,
+            'entity_type' => 'category',
+            'category_groups' => $groups,
+            'instruction' => 'Названия групп распознаны. Для общего рейтинга объедини их категории в один фильтр category с operator=in. Для сравнения групп считай каждую отдельно. Пустой список означает, что по этой группе в доступных продажах нет категорий. Пустой фильтр не отправляй.',
+        ] + $this->sourceMeta(), 'Проверены категории товарных групп');
     }
 
     /**

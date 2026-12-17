@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Analytics;
 
-use App\Services\Authorization\CategoryScope;
+use App\Services\Authorization\AccessScope;
 use App\Services\Data\ClickHouseService;
 
 /**
@@ -40,6 +40,16 @@ final class StoreDeadStockBreakdown
      */
     public function for(string $store, string $start, string $end): array
     {
+        // Область доступа берётся у вошедшего пользователя запроса (и из действующего `run()`): окно детализации
+        // не покажет магазин или категорию, которых пользователь не видит, откуда бы его ни вызвали.
+        return AccessScope::run(AccessScope::forCurrentRequest(), fn (): array => $this->forScoped($store, $start, $end));
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function forScoped(string $store, string $start, string $end): array
+    {
         $rows = $this->clickHouse->readQuery(sprintf(
             'SELECT st.sku AS sku, st.stock_product_name AS product_name, st.stock_category AS category, '
                 .'st.stock_available AS available, st.stock_value AS stock_value '
@@ -57,7 +67,7 @@ final class StoreDeadStockBreakdown
             self::FETCH_LIMIT,
             $this->withScopedSalesSubselect($this->virtualStock->realRowCondition()),
             // Под ограничением по категориям (CategoryScope::run в контроллере) условие стоит у обеих таблиц.
-            CategoryScope::andCondition('category'),
+            AccessScope::andCondition(AnalyticsSchema::TABLE_SALES),
         ));
 
         $items = array_map(static function (array $row): array {
@@ -105,9 +115,9 @@ final class StoreDeadStockBreakdown
         }
 
         $row = $this->clickHouse->readQuery($this->withScopedSalesSubselect($this->virtualStock->excludedSql(
-            'warehouse = '.SqlEscaper::literal($store).CategoryScope::andCondition('category'),
+            'warehouse = '.SqlEscaper::literal($store).AccessScope::andCondition(AnalyticsSchema::TABLE_SALES),
             'date >= '.SqlEscaper::literal(SqlEscaper::date($start)).' AND date <= '.SqlEscaper::literal(SqlEscaper::date($end))
-                .CategoryScope::andCondition('category'),
+                .AccessScope::andCondition(AnalyticsSchema::TABLE_SALES),
         )))[0] ?? [];
 
         return $this->virtualStock->disclosure($row);
@@ -122,7 +132,7 @@ final class StoreDeadStockBreakdown
      */
     private function withScopedSalesSubselect(string $sql): string
     {
-        $scope = CategoryScope::condition('category');
+        $scope = AccessScope::condition(AnalyticsSchema::TABLE_SALES);
         $needle = 'SELECT DISTINCT warehouse FROM '.$this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
         $position = strpos($sql, $needle);
 

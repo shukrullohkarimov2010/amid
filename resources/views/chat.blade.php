@@ -2784,10 +2784,22 @@
 
             async function deleteDataset(id) {
                 if (!confirm('Удалить файл насовсем? Разговоры, ссылавшиеся на него, продолжат хранить только текст прежних ответов.')) return;
-                await apiFetch(`/chat/datasets/${encodeURIComponent(id)}`, {
-                    method: 'DELETE',
-                    headers: { 'X-CSRF-TOKEN': csrfToken(), Accept: 'application/json' },
-                });
+                ds.error.classList.add('hidden');
+                // Прежде отказ сервера молча терялся: список перезагружался, файл оставался, и непонятно почему.
+                try {
+                    // Таблицу в витрине сервер удаляет отдельным процессом: десяти секунд общего предела мало.
+                    const { ok, data } = await apiFetch(`/chat/datasets/${encodeURIComponent(id)}`, {
+                        method: 'DELETE',
+                        headers: { 'X-CSRF-TOKEN': csrfToken(), Accept: 'application/json' },
+                    }, 90000);
+                    if (!ok) {
+                        ds.error.textContent = data?.message || 'Не удалось удалить файл. Попробуйте ещё раз.';
+                        ds.error.classList.remove('hidden');
+                    }
+                } catch (error) {
+                    ds.error.textContent = error.message || 'Не удалось удалить файл. Попробуйте ещё раз.';
+                    ds.error.classList.remove('hidden');
+                }
                 await loadDatasets();
             }
 

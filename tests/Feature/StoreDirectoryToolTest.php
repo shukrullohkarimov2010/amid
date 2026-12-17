@@ -282,4 +282,14 @@ final class StoreDirectoryToolTest extends TestCase
     {
         $this->assertTrue($this->tool()->isReadOnly());
     }
+
+    public function test_absent_department_directory_does_not_mean_zero_departments(): void
+    {
+        $this->departments = [];
+        $data = $this->callTool(['action' => 'departments']);
+        $this->assertSame('data_gap', $data['status']);
+        $this->assertNull($data['mapped_count']);
+        $this->assertArrayNotHasKey('count', $data);
+        $this->assertStringContainsString('определить нельзя', $data['conclusion']);
+    }
 }

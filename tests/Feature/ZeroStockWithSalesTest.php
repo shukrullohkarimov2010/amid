@@ -73,7 +73,12 @@ it('asks the mart for sold articles only: sales inside the period, available sto
         'period_end' => '2026-11-30',
     ]);
 
-    $sql = $this->mart->queries[array_key_last($this->mart->queries)];
+    // Последним может идти запрос полноты последних дней (DayCompleteness): нужный запрос ищется по его условию.
+    $sold = array_values(array_filter($this->mart->queries, static fn (string $query): bool => str_contains($query, 'HAVING sum(quantity) > 0')));
+
+    expect($sold)->toHaveCount(1);
+
+    $sql = $sold[0];
 
     expect($sql)->toContain("date >= '2026-11-01'")
         ->and($sql)->toContain("date <= '2026-11-30'")

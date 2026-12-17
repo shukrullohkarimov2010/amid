@@ -51,8 +51,8 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
                 'properties' => [
                     'action' => [
                         'type' => 'string',
-                        'description' => 'Что посчитать. По умолчанию overview.',
-                        'enum' => ['overview', 'dead_stock', 'stockout_risk', 'turnover'],
+                        'description' => 'Что посчитать. coverage_example — пример крупного запаса с продажами, по одному артикулу в одном магазине. По умолчанию overview.',
+                        'enum' => ['overview', 'dead_stock', 'stockout_risk', 'turnover', 'coverage_example'],
                     ],
                     'warehouse' => [
                         'type' => 'string',
@@ -155,9 +155,9 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
         return $this->guarded(function () use ($arguments): array {
             $action = (string) ($arguments['action'] ?? 'overview');
 
-            if (! in_array($action, ['overview', 'dead_stock', 'stockout_risk', 'turnover'], true)) {
+            if (! in_array($action, ['overview', 'dead_stock', 'stockout_risk', 'turnover', 'coverage_example'], true)) {
                 throw InvalidAnalyticsQueryException::invalidFilter(sprintf(
-                    'неизвестное действие «%s». Доступны: overview, dead_stock, stockout_risk, turnover',
+                    'неизвестное действие «%s». Доступны: overview, dead_stock, stockout_risk, turnover, coverage_example',
                     $action,
                 ));
             }
@@ -185,6 +185,12 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
             }
 
             $items = $this->collect($arguments, $period, $action);
+            if ($action === 'coverage_example') {
+                return $this->success([
+                    'action' => $action, 'items' => $items, 'warehouse' => $items[0]['warehouse'] ?? null,
+                    'conclusion' => $items === [] ? 'Нет позиции с положительным физическим остатком и продажами за период.' : 'Остаток и продажи относятся к одному артикулу и одному магазину.',
+                ] + $this->sourceMeta($period), 'Запас сопоставлен с продажами');
+            }
 
             // Залежавшееся смотрится на двух уровнях сразу: по сети и по парам «артикул × магазин».
             $storeLevel = $action === 'dead_stock' ? $this->storeLevelDeadStock($arguments, $period) : null;
@@ -276,6 +282,10 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
 
             if ($this->scopeIsNarrowed($arguments)) {
                 $presented['conclusion'] = $this->scopeNote($arguments).$presented['conclusion'];
+            }
+
+            if (is_string($arguments['warehouse'] ?? null)) {
+                $presented['warehouse'] = $arguments['warehouse'];
             }
 
             return $this->success($presented + $this->sourceMeta($period), 'Аналитика запасов рассчитана');
@@ -401,7 +411,7 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
     /**
      * @param  array{start: string, end: string, label: string, days: int}  $period
      */
-    private function pairsSql(string $stockWhere, string $salesWhere, array $period): string
+    private function pairsSql(string $stockWhere, string $salesWhere, array $period, bool $coverageExample = false): string
     {
         $days = max(1, $period['days']);
 
@@ -411,9 +421,9 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
                 .'st.stock_value AS stock_value, sl.sold_quantity AS sold_quantity, sl.sold_revenue AS revenue '
                 .'FROM %s WHERE %s ORDER BY %s LIMIT %d',
             $this->pairsSource($stockWhere, $salesWhere),
-            $this->actionCondition('stockout_risk', $days),
-            $this->actionOrder('stockout_risk', $days),
-            self::MAX_ITEMS,
+            $this->actionCondition($coverageExample ? 'turnover' : 'stockout_risk', $days),
+            $coverageExample ? '(st.stock_available <= sl.sold_quantity) DESC, st.stock_value DESC, st.sku ASC, st.warehouse ASC' : $this->actionOrder('stockout_risk', $days),
+            $coverageExample ? 1 : self::MAX_ITEMS,
         );
     }
 
@@ -444,6 +454,11 @@ final class InventoryAnalyticsTool extends AnalyticsBaseTool
         // у тысячи позиций запаса меньше чем на две недели. Вопрос «чего скоро
         // не хватит» отвечался «остатков не найдено»: ложный ноль, у которого нет
         // ни одной проверки, потому что число верно — но по сети, а не по полкам.
+        if ($action === 'coverage_example') {
+            $stockWhere .= ' AND '.$this->realRowCondition();
+
+            return $this->enrich($this->fetch($this->pairsSql($stockWhere, $salesWhere, $period, coverageExample: true)), $period['days']);
+        }
         if ($action === 'stockout_risk' && $warehouse === null) {
             return $this->enrich($this->fetch($this->pairsSql($stockWhere, $salesWhere, $period)), $period['days']);
         }

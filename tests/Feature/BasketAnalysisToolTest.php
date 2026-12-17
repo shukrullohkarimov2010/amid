@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\Feature;
 
+use App\Services\Authorization\CategoryScope;
 use App\Services\Tools\BasketAnalysisTool;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
@@ -61,6 +62,10 @@ class BasketAnalysisToolTest extends TestCase
                 return Http::response($this->jsonEachRow([$counts]));
             }
 
+            if (str_contains($sql, 'AS both_count')) {
+                return Http::response($this->jsonEachRow([$counts]));
+            }
+
             if (str_contains($sql, 'AS partner')) {
                 return Http::response($this->jsonEachRow($partners));
             }
@@ -91,10 +96,10 @@ class BasketAnalysisToolTest extends TestCase
         $this->fakeWarehouse($this->healthyCounts(), [
             // Хлеб: в 400 чеках с лимонадом, но он и так в 5000 чеках из 10000.
             // Ожидание при независимости — 500, то есть lift 0.8.
-            ['partner' => 'Хлеб', 'sku' => 'BR-1', 'category' => 'Хлеб',
+            ['partner' => 'Хлеб', 'partner_sku' => 'BR-1', 'partner_category' => 'Хлеб',
                 'partner_baskets' => 5000, 'together' => 400],
             // Чипсы: 300 совместных при ожидании 100 — lift 3.
-            ['partner' => 'Чипсы', 'sku' => 'CH-1', 'category' => 'Снеки',
+            ['partner' => 'Чипсы', 'partner_sku' => 'CH-1', 'partner_category' => 'Снеки',
                 'partner_baskets' => 1000, 'together' => 300],
         ]);
 
@@ -114,6 +119,19 @@ class BasketAnalysisToolTest extends TestCase
         $this->assertSame(0.8, $pairs[1]['lift']);
     }
 
+    public function test_frequency_ranks_distinct_baskets_before_limiting_candidates(): void
+    {
+        $this->fakeWarehouse($this->healthyCounts(), [
+            ['partner' => 'Пакет', 'partner_sku' => 'PK', 'partner_category' => 'Упаковка', 'partner_baskets' => 90, 'together' => 60],
+            ['partner' => 'Рис', 'partner_sku' => 'RC', 'partner_category' => 'Крупы', 'partner_baskets' => 1, 'together' => 1],
+        ]);
+        $result = app(BasketAnalysisTool::class)->execute(['sku' => 'FR', 'order_by' => 'baskets_together']);
+        $this->assertSame(['PK', 'RC'], array_column($result['data']['pairs'], 'sku'));
+        Http::assertSent(static fn (Request $request): bool => str_contains($request->body(), 'uniqExactIf(document_id')
+            && str_contains($request->body(), 'any(sku) AS partner_sku')
+            && str_contains($request->body(), 'ORDER BY together DESC, partner ASC LIMIT'));
+    }
+
     /**
      * Режим exclusive оставляет только пары, встречающиеся реже случайного.
      */
@@ -121,10 +139,10 @@ class BasketAnalysisToolTest extends TestCase
     {
         $this->fakeWarehouse($this->healthyCounts(), [
             // Конкурент: ожидание 200, фактически 20 — берут либо одно, либо другое.
-            ['partner' => 'Лимонад конкурента', 'sku' => 'LM-9', 'category' => 'Напитки',
+            ['partner' => 'Лимонад конкурента', 'partner_sku' => 'LM-9', 'partner_category' => 'Напитки',
                 'partner_baskets' => 2000, 'together' => 20],
             // Спутник: встречается чаще случайного, в exclusive попасть не должен.
-            ['partner' => 'Чипсы', 'sku' => 'CH-1', 'category' => 'Снеки',
+            ['partner' => 'Чипсы', 'partner_sku' => 'CH-1', 'partner_category' => 'Снеки',
                 'partner_baskets' => 1000, 'together' => 300],
         ]);
 
@@ -177,7 +195,8 @@ class BasketAnalysisToolTest extends TestCase
 
         $this->assertTrue($result['success']);
         $this->assertFalse($result['data']['found']);
-        $this->assertStringContainsString('не описывай корзину по памяти', $result['data']['conclusion']);
+        $this->assertStringContainsString('resolve_entity', $result['data']['conclusion']);
+        $this->assertStringContainsString('По переданному фрагменту', $result['data']['conclusion']);
     }
 
     /**
@@ -187,7 +206,7 @@ class BasketAnalysisToolTest extends TestCase
     public function test_rare_pairs_are_filtered_out(): void
     {
         $this->fakeWarehouse($this->healthyCounts(), [
-            ['partner' => 'Случайный товар', 'sku' => 'RND-1', 'category' => 'Прочее',
+            ['partner' => 'Случайный товар', 'partner_sku' => 'RND-1', 'partner_category' => 'Прочее',
                 'partner_baskets' => 5, 'together' => 2],
         ]);
 
@@ -279,5 +298,24 @@ class BasketAnalysisToolTest extends TestCase
         $this->assertNotSame('', $partnerQuery, 'Запрос соседей по чеку не был отправлен.');
         $this->assertStringContainsString("category = 'Напитки безалкогольные'", $partnerQuery);
         $this->assertStringNotContainsString('AS category', $partnerQuery);
+    }
+
+    public function test_category_predicates_are_evaluated_per_receipt_and_preserve_zero(): void
+    {
+        $this->fakeWarehouse(['both_count' => 0, 'only_count' => 7, 'b_count' => 3, 'missing_id' => 0]);
+        foreach (['intersection' => 0, 'difference' => 7] as $mode => $count) {
+            $result = app(BasketAnalysisTool::class)->execute(['mode' => $mode, 'category' => 'Tea', 'other_category' => 'Milk']);
+            $this->assertSame($count, $result['data']['receipt_count']);
+            $this->assertTrue($result['data']['found']);
+        }
+        Http::assertSent(static fn (Request $request): bool => str_contains($request->body(), 'GROUP BY document_id') && str_contains($request->body(), 'has_a AND NOT has_b'));
+    }
+
+    public function test_hidden_categories_cannot_be_inferred_by_subtraction(): void
+    {
+        $this->fakeWarehouse($this->healthyCounts());
+        $result = CategoryScope::run(['Tea'], fn () => app(BasketAnalysisTool::class)->execute(['mode' => 'difference', 'category' => 'Tea', 'other_category' => 'Milk']));
+        $this->assertSame('access_denied', $result['code']);
+        Http::assertNotSent(static fn (Request $request): bool => str_contains($request->body(), 'AS both_count'));
     }
 }

@@ -26,6 +26,8 @@
         'shield' => 'M9 12.75 11.25 15 15 9.75m-3-7.04A11.96 11.96 0 0 1 3.6 6 12 12 0 0 0 3 9.75c0 5.59 3.82 10.29 9 11.62 5.18-1.33 9-6.03 9-11.62 0-1.31-.21-2.57-.6-3.75h-.15c-3.2 0-6.1-1.25-8.25-3.29Z',
         'plug' => 'M9 3v5m6-5v5M6 8h12v3a6 6 0 0 1-12 0V8Zm6 9v4',
         'key' => 'M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.03 5.91c-.56-.1-1.16.03-1.56.43l-2.66 2.66H8.25v2.25H6v2.25H2.25v-2.82c0-.6.24-1.17.66-1.59l6.5-6.5c.4-.4.52-1 .43-1.56A6 6 0 1 1 21.75 8.25Z',
+        'grid' => 'M3.75 6A2.25 2.25 0 0 1 6 3.75h2.25A2.25 2.25 0 0 1 10.5 6v2.25a2.25 2.25 0 0 1-2.25 2.25H6a2.25 2.25 0 0 1-2.25-2.25V6ZM3.75 15.75A2.25 2.25 0 0 1 6 13.5h2.25a2.25 2.25 0 0 1 2.25 2.25V18a2.25 2.25 0 0 1-2.25 2.25H6A2.25 2.25 0 0 1 3.75 18v-2.25ZM13.5 6a2.25 2.25 0 0 1 2.25-2.25H18A2.25 2.25 0 0 1 20.25 6v2.25A2.25 2.25 0 0 1 18 10.5h-2.25a2.25 2.25 0 0 1-2.25-2.25V6ZM13.5 15.75a2.25 2.25 0 0 1 2.25-2.25H18a2.25 2.25 0 0 1 2.25 2.25V18A2.25 2.25 0 0 1 18 20.25h-2.25A2.25 2.25 0 0 1 13.5 18v-2.25Z',
+        'cog' => 'M9.59 3.94c.09-.54.56-.94 1.11-.94h2.6c.55 0 1.02.4 1.11.94l.2 1.2c.06.35.31.64.64.78.33.14.7.1 1-.11l1-.7a1.12 1.12 0 0 1 1.44.12l1.84 1.84c.39.39.44 1 .12 1.44l-.7 1c-.2.3-.25.67-.11 1 .14.33.43.58.78.64l1.2.2c.54.09.94.56.94 1.11v2.6c0 .55-.4 1.02-.94 1.11l-1.2.2c-.35.06-.64.31-.78.64-.14.33-.1.7.11 1l.7 1c.32.44.27 1.05-.12 1.44l-1.84 1.84a1.12 1.12 0 0 1-1.44.12l-1-.7c-.3-.2-.67-.25-1-.11-.33.14-.58.43-.64.78l-.2 1.2c-.09.54-.56.94-1.11.94h-2.6c-.55 0-1.02-.4-1.11-.94l-.2-1.2c-.06-.35-.31-.64-.64-.78-.33-.14-.7-.1-1 .11l-1 .7a1.12 1.12 0 0 1-1.44-.12l-1.84-1.84a1.12 1.12 0 0 1-.12-1.44l.7-1c.2-.3.25-.67.11-1-.14-.33-.43-.58-.78-.64l-1.2-.2A1.12 1.12 0 0 1 3 13.3v-2.6c0-.55.4-1.02.94-1.11l1.2-.2c.35-.06.64-.31.78-.64.14-.33.1-.7-.11-1l-.7-1a1.12 1.12 0 0 1 .12-1.44l1.84-1.84a1.12 1.12 0 0 1 1.44-.12l1 .7c.3.2.67.25 1 .11.33-.14.58-.43.64-.78l.2-1.2ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
         'users' => 'M15 19.13a9.37 9.37 0 0 0 4.12-.95 4.13 4.13 0 0 0-7.53-2.5M15 19.13v.01a12.3 12.3 0 0 1-6.38 1.77A12.3 12.3 0 0 1 2.25 19.13v-.01a6.38 6.38 0 0 1 11.96-3.07M15 19.13v-.01c0-1.18-.3-2.29-.8-3.07M12 6.38a3.38 3.38 0 1 1-6.75 0 3.38 3.38 0 0 1 6.75 0Zm8.25 2.25a2.63 2.63 0 1 1-5.25 0 2.63 2.63 0 0 1 5.25 0Z',
     ];
 
@@ -40,12 +42,12 @@
             $canViewAnalytics ? ['analytics', 'Аналитика', 'chart', 'analytics'] : null,
         ])),
         'Данные' => array_values(array_filter([
-            $canManageOneC ? ['one-c.index', '1С', 'database', 'one-c.*'] : null,
+            $canManageOneC ? ['one-c.index', 'Подключение к 1С', 'database', 'one-c.*'] : null,
             // Пятый элемент — число для значка у пункта, шестой — что оно значит (для скринридера).
-            $canUseDbAccess ? ['db-access.index', $isAdmin ? 'Входящие запросы' : 'Подключение базы', 'plug', 'db-access.*', $dbAccessBadge, $isAdmin ? 'ждут решения' : 'новых ответов'] : null,
+            $canUseDbAccess ? ['db-access.index', $isAdmin ? 'Заявки' : 'Подключение базы', 'plug', 'db-access.*', $dbAccessBadge, $isAdmin ? 'ждут решения' : 'новых ответов'] : null,
         ])),
-        'Администрирование' => array_values(array_filter([
-            $isAdmin ? ['admin.dashboard', 'Админка', 'shield', 'admin.dashboard'] : null,
+        'Управление' => array_values(array_filter([
+            $isAdmin ? ['admin.dashboard', 'Обзор', 'grid', 'admin.dashboard'] : null,
             $isAdmin ? ['admin.users.index', 'Пользователи', 'users', 'admin.users.*'] : null,
             $isAdmin ? ['admin.roles.index', 'Роли и права', 'key', 'admin.roles.*'] : null,
         ])),
@@ -138,14 +140,16 @@
     </nav>
 
     <div class="app-sidebar-foot">
-        <a href="{{ route('profile.edit') }}" class="side-user transition-colors hover:bg-graphite-100" title="Профиль">
-            <span class="grid h-9 w-9 flex-none place-items-center rounded-full bg-brand-100 text-sm font-bold text-brand-800">
-                {{ mb_strtoupper(mb_substr($user->name, 0, 1)) }}
-            </span>
-            <span class="side-user-text min-w-0">
-                <span class="block truncate text-sm font-semibold text-graphite-900">{{ $user->name }}</span>
-                <span class="block truncate text-xs text-graphite-600">{{ $workspaceRole?->label() ?? 'Пользователь' }}</span>
-            </span>
+        <a
+            href="{{ route('profile.edit') }}"
+            data-nav-item="Настройки"
+            data-tip="Настройки профиля"
+            @class(['side-link', 'side-link-active' => request()->routeIs('profile.*')])
+            @if (request()->routeIs('profile.*')) aria-current="page" @endif
+            @click="closeMobile()"
+        >
+            <svg class="side-link-icon" fill="none" stroke="currentColor" stroke-width="1.6" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="{{ $icons['cog'] }}"/></svg>
+            <span class="side-label truncate">Настройки</span>
         </a>
     </div>
 </aside>

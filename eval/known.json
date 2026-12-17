@@ -1,0 +1,54 @@
+[
+  [
+    "Сколько разных артикулов продали в Амид-2 с 10 по 20 ноября 2026 включительно?",
+    "SELECT uniqExact(sku) AS skus FROM sales WHERE date BETWEEN '2026-11-10' AND '2026-11-20' AND warehouse='Магазин Амид- 2 (31 мкр.)'",
+    "sales",
+    [
+      "Магазин Амид- 2 (31 мкр.)"
+    ]
+  ],
+  [
+    "Покажи топ-3 категории по сумме возвратов покупателей за октябрь 2026 и суммы.",
+    "SELECT category,round(sum(amount),2) AS total FROM customer_returns WHERE toYYYYMM(date)=202610 GROUP BY category ORDER BY total DESC LIMIT 3",
+    "customer_returns",
+    []
+  ],
+  [
+    "В скольких уникальных чеках за ноябрь 2026 одновременно встречались категории «Банан» и «Мандарин»?",
+    "SELECT uniqExact(document_id) AS checks FROM (SELECT document_id FROM sales WHERE toYYYYMM(date)=202611 AND category='Банан') WHERE document_id IN (SELECT document_id FROM sales WHERE toYYYYMM(date)=202611 AND category='Мандарин')",
+    "sales",
+    [
+      "Банан",
+      "Мандарин"
+    ]
+  ],
+  [
+    "Какие три другие категории чаще всего покупали в одном чеке с категорией «Банан» в ноябре 2026? Укажи число совместных чеков.",
+    "SELECT category,uniqExact(document_id) AS checks FROM sales WHERE toYYYYMM(date)=202611 AND document_id IN (SELECT document_id FROM sales WHERE toYYYYMM(date)=202611 AND category='Банан') AND category!='Банан' GROUP BY category ORDER BY checks DESC LIMIT 3",
+    "sales",
+    [
+      "Банан"
+    ]
+  ],
+  [
+    "Сколько чеков в ноябре 2026 содержали категорию «Банан», но не содержали категорию «Мандарин»?",
+    "SELECT uniqExact(document_id) AS checks FROM (SELECT document_id FROM sales WHERE toYYYYMM(date)=202611 AND category='Банан') WHERE document_id NOT IN (SELECT document_id FROM sales WHERE toYYYYMM(date)=202611 AND category='Мандарин')",
+    "sales",
+    [
+      "Банан",
+      "Мандарин"
+    ]
+  ],
+  [
+    "Сколько дней в ноябре 2026 общая дневная выручка сети превышала 4 миллиона сомони? Перечисли даты.",
+    "SELECT count() AS days FROM (SELECT date,round(sum(revenue),2) AS total FROM sales WHERE toYYYYMM(date)=202611 GROUP BY date HAVING total>4000000 ORDER BY date)",
+    "sales",
+    []
+  ],
+  [
+    "Сколько в деньгах составили недостачи и излишки по пересчётам товаров в ноябре 2026? Покажи отдельно обе суммы.",
+    "SELECT round(sum(greatest(amount_book-amount_fact,0)),2) AS shortage,round(sum(greatest(amount_fact-amount_book,0)),2) AS surplus FROM recounts WHERE toYYYYMM(date)=202611",
+    "recounts",
+    []
+  ]
+]

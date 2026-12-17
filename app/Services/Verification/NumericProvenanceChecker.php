@@ -110,6 +110,9 @@ final class NumericProvenanceChecker
         }
 
         $allowed = $this->withScaledVariants($allowed);
+        if (preg_match('/\b(?:на|с)\s+(?:каждую\s+|каждой\s+|одну\s+|одной\s+)?тысяч[уи]\b/iu', $userQuery) === 1) {
+            $allowed[] = 1000.0;
+        }
 
         $candidates = [];
         $this->collect($arguments, $candidates);

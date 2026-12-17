@@ -10,16 +10,24 @@ use App\DTO\ToolCallDefinition;
 use App\Exceptions\DataSourceUnavailableException;
 use App\Exceptions\InvalidAnalyticsQueryException;
 use App\Models\User;
+use App\Services\Agent\CatalogMatcher;
 use App\Services\Agent\ProductGroups;
 use App\Services\Analytics\AnalyticsSchema;
+use App\Services\Analytics\DataChecks;
 use App\Services\Analytics\Metrics;
 use App\Services\Analytics\PeriodResolver;
+use App\Services\Analytics\SemanticLayer;
 use App\Services\Analytics\SqlEscaper;
+use App\Services\Analytics\SupplierGroups;
+use App\Services\Analytics\VirtualStockRule;
+use App\Services\Authorization\AccessScope;
 use App\Services\Authorization\CategoryScope;
+use App\Services\Authorization\StoreScope;
 use App\Support\Currency;
 use App\Support\Measures;
 use App\Support\ProductPackage;
 use DateTimeImmutable;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Универсальная сводная таблица — аналог сводной таблицы Power BI.
@@ -57,12 +65,7 @@ final class PivotQueryTool extends AnalyticsBaseTool
                     'table' => [
                         'type' => 'string',
                         'description' => 'Таблица витрины. По умолчанию sales.',
-                        'enum' => [
-                            AnalyticsSchema::TABLE_SALES,
-                            AnalyticsSchema::TABLE_STOCK,
-                            AnalyticsSchema::TABLE_NOMENCLATURE,
-                            AnalyticsSchema::TABLE_ORDERS,
-                        ],
+                        'enum' => $this->schema->tables(),
                     ],
                     'measures' => [
                         'type' => 'array',
@@ -83,7 +86,7 @@ final class PivotQueryTool extends AnalyticsBaseTool
                     ],
                     'filters' => [
                         'type' => 'array',
-                        'description' => 'Условия отбора.',
+                        'description' => 'Условия отбора. Для числа чеков дороже X: table=sales, measures=["orders_count"], filters=[{"column":"check_total","operator":"gt","value":X}], без dimensions. Оператор gte включает равные порогу.',
                         'items' => [
                             'type' => 'object',
                             'properties' => [
@@ -147,9 +150,21 @@ final class PivotQueryTool extends AnalyticsBaseTool
                             .'«какую долю выручки сети составляет Москва». Долю считает инструмент (share_of_whole_percent), модель её не вычисляет. '
                             .'С разрезом (dimensions ["warehouse"]) это доля выбранного во всех продажах той же строки: «доля яблок в товарообороте каждого магазина».',
                     ],
+                    'only_supplier_group' => [
+                        'type' => 'string',
+                        'description' => 'Для рейтинга по supplier, если просят объединить одно названное семейство: его первое слово. Остальные контрагенты будут показаны отдельно.',
+                    ],
+                    'rank_counterparties' => [
+                        'type' => 'boolean',
+                        'description' => 'Ранжировать отдельных контрагентов по их полному наименованию. Передай true для поиска конкретного поставщика или сравнения контрагентов по отдельности.',
+                    ],
                     'order_by_share' => [
                         'type' => 'boolean',
                         'description' => 'Вместе с share_of_whole: упорядочить строки по этой доле (order_direction задаёт направление).',
+                    ],
+                    'explain_pair' => [
+                        'type' => 'boolean',
+                        'description' => 'Для двух строк: разложить разницу выручки на вклад числа чеков и среднего чека. Нужны показатели revenue, orders_count и average_check; арифметику делает инструмент.',
                     ],
                     'rank_among' => [
                         'type' => 'boolean',
@@ -165,6 +180,7 @@ final class PivotQueryTool extends AnalyticsBaseTool
                             'dimension' => ['type' => 'string', 'enum' => ['product_name', 'category', 'warehouse']],
                             'measure' => ['type' => 'string', 'description' => 'Показатель, по которому составлен рейтинг.'],
                             'limit' => ['type' => 'integer', 'description' => 'Сколько первых позиций, не больше 100.'],
+                            'places' => ['type' => 'array', 'items' => ['type' => 'integer'], 'description' => 'Только места рейтинга с этими номерами: «первый и второй» — [1, 2]. Номера считает инструмент.'],
                             'order_direction' => ['type' => 'string', 'enum' => ['asc', 'desc']],
                             'period' => ['type' => 'string'],
                             'period_start' => ['type' => 'string'],
@@ -213,9 +229,28 @@ final class PivotQueryTool extends AnalyticsBaseTool
         return true;
     }
 
+    /**
+     * Все запросы инструмента строятся через QueryCompiler (условие по магазину ставится в compileWhere) либо несут
+     * `AccessScope::andCondition`; подтверждено `AccessScopeStoresTest`.
+     */
+    public function enforcesStoreScope(): bool
+    {
+        return true;
+    }
+
     public function execute(array $arguments, ?User $user = null): array
     {
-        $scope = CategoryScope::forUser($user);
+        $access = AccessScope::forUser($user);
+        $scope = $access->categories;
+
+        // Ни одного доступного магазина (запись об области есть, а магазинов в справочнике по ней нет): данные не открыты.
+        if ($access->stores === []) {
+            return $this->error(
+                'За пользователем не закреплено ни одного магазина (или закреплённых магазинов нет в справочнике), поэтому данные ему не доступны. '
+                .'Это не отсутствие продаж: нужно, чтобы администратор уточнил доступные магазины.',
+                'category_scope',
+            );
+        }
 
         // Ни одной закреплённой категории: запрос не выполняется. «Ноль продаж» здесь был бы ложью —
         // данные есть, пользователю они не открыты.
@@ -229,35 +264,331 @@ final class PivotQueryTool extends AnalyticsBaseTool
 
         // Ограничение действует на весь вызов, откуда бы он ни пришёл: из чата, со страницы таблицы,
         // из пересчёта виджета по другому периоду.
-        $result = CategoryScope::run($scope, fn (): array => $this->executeScoped($arguments));
+        $result = AccessScope::run($access, fn (): array => $this->executeScoped($arguments));
 
-        return $scope === null ? $result : $this->withScopeNotice($result, $scope);
+        return $access->isRestricted() ? $this->withScopeNotice($result, $access) : $result;
     }
 
     /**
      * Приписать к ответу границы данных: ответ обязан сказать, что видит только закреплённые категории.
      *
      * @param  array<string, mixed>  $result
-     * @param  list<string>  $scope
      * @return array<string, mixed>
      */
-    private function withScopeNotice(array $result, array $scope): array
+    private function withScopeNotice(array $result, AccessScope $access): array
     {
         if (($result['success'] ?? false) !== true || ! is_array($result['data'] ?? null)) {
             return $result;
         }
 
-        $guidance = 'Данные ограничены категориями, закреплёнными за пользователем: «'.implode('», «', $scope).'». Скажи об этом в ответе.';
+        $scope = $access->categories ?? [];
+        $guidance = $access->categories === null
+            ? ''
+            : 'Данные ограничены категориями, закреплёнными за пользователем: «'.implode('», «', $scope).'». Скажи об этом в ответе.';
 
-        if (($result['data']['rows'] ?? null) === [] && empty($result['data']['filter_value_not_found'])) {
-            $guidance .= ' Строк нет: скажи, что среди закреплённых категорий таких данных нет. Не называй это нулевыми продажами вообще — '
-                .'по остальным категориям данные пользователю не доступны.';
+        if ($access->stores !== null) {
+            $result['data']['store_scope'] = $access->stores;
+            $guidance = trim($guidance.' Данные ограничены магазинами, доступными пользователю (store_scope): итог — по ним, а не по всей сети. '
+                .'«По всей сети» и «доля в сети» не пиши: скажи «по доступным вам магазинам».');
         }
 
-        $result['data']['category_scope'] = $scope;
+        if (($result['data']['rows'] ?? null) === [] && empty($result['data']['filter_value_not_found'])) {
+            $guidance .= $access->categories === null
+                ? ' Строк нет: скажи, что в доступных вам магазинах таких данных нет. Не называй это нулевыми продажами вообще — по остальным магазинам данные пользователю не доступны.'
+                : ' Строк нет: скажи, что среди закреплённых категорий таких данных нет. Не называй это нулевыми продажами вообще — '
+                    .'по остальным категориям данные пользователю не доступны.';
+        }
+
+        if ($access->categories !== null) {
+            $result['data']['category_scope'] = $scope;
+        }
+
         $result['data']['answer_guidance'] = trim(((string) ($result['data']['answer_guidance'] ?? '')).' '.$guidance);
 
+        if (isset($result['data']['supplier_report']) && $access->categories !== null) {
+            $result['data']['supplier_report'] .= "\n\nДанные по закреплённым за вами категориям: «".implode('», «', $scope).'».';
+        }
+
         return $result;
+    }
+
+    /**
+     * Рейтинг поставщиков со сведёнными семействами: «Таджеро (14 поставщиков)» вместо четырнадцати строк «Таджеро …».
+     *
+     * Сначала рассчитываются суммы групп, затем применяются порог и лимит рейтинга.
+     *
+     * @param  array<string, mixed>  $arguments
+     * @return array{rows: list<array<string, mixed>>, groups: array<string, array<string, mixed>>, total: int, before_threshold: int, matching_total: float|null, totals: array<string, float|null>, complete: bool}|null
+     */
+    private function groupedSupplierRows(PivotSpec $spec, array $arguments): ?array
+    {
+        if ($spec->dimensions !== ['supplier']
+            || ! $this->schema->hasColumn($spec->table, 'supplier')
+            || $spec->offset !== 0
+            || $spec->orderBy === null
+            || ! in_array($spec->orderBy, $spec->measures, true)
+            || array_filter($spec->filters, static fn (AnalyticsFilter $filter): bool => $filter->column === 'supplier') !== []
+            || array_filter(['share_of_whole', 'rank_among', 'within_top', 'absent_in', 'order_by_share', 'rank_counterparties'], static fn (string $key): bool => ! empty($arguments[$key])) !== []
+        ) {
+            return null;
+        }
+
+        foreach ($spec->measures as $measure) {
+            if (! $this->isAdditive($spec->table, $measure)) {
+                return null;
+            }
+        }
+
+        foreach ($spec->materiality as $threshold) {
+            if (isset($threshold['min_share_percent']) || ! empty($threshold['above_average'])
+                || ! in_array($threshold['measure'], $spec->measures, true)) {
+                return null;
+            }
+        }
+
+        $wide = new PivotSpec($spec->table, $spec->measures, $spec->dimensions, $spec->filters, $spec->period, $spec->orderBy, $spec->orderDirection, 5_001);
+        $rows = $this->fetch($this->compiler->compile($wide));
+
+        if (count($rows) === $wide->limit) {
+            return ['rows' => [], 'groups' => [], 'total' => 0, 'before_threshold' => 0, 'matching_total' => null, 'totals' => [], 'complete' => false];
+        }
+
+        $supplierAlias = $this->compiler->dimensionAlias('supplier');
+        $folded = (new SupplierGroups)->fold(
+            $rows,
+            $supplierAlias,
+            array_map(fn (string $measure): string => $this->compiler->measureAlias($measure), $spec->measures),
+            $this->compiler->measureAlias($spec->orderBy),
+            $spec->orderDirection,
+            is_string($arguments['only_supplier_group'] ?? null) ? trim($arguments['only_supplier_group']) : null,
+        );
+
+        $excluded = is_string($arguments['exclude_supplier_group'] ?? null) ? mb_strtolower($arguments['exclude_supplier_group']) : '';
+        $eligible = array_filter($folded['rows'], static function (array $row) use ($excluded, $folded, $supplierAlias): bool {
+            $label = (string) ($row[$supplierAlias] ?? '');
+
+            return $excluded === '' || mb_strtolower($folded['groups'][$label]['word'] ?? $label) !== $excluded;
+        });
+
+        $matching = array_values(array_filter($eligible, function (array $row) use ($spec): bool {
+            foreach ($spec->materiality as $threshold) {
+                $value = $row[$this->compiler->measureAlias($threshold['measure'])] ?? null;
+
+                if ($value === null
+                    || (isset($threshold['min_value']) && $value <= $threshold['min_value'])
+                    || (isset($threshold['max_value']) && $value >= $threshold['max_value'])
+                    || (isset($threshold['at_least']) && $value < $threshold['at_least'])
+                    || (isset($threshold['at_most']) && $value > $threshold['at_most'])) {
+                    return false;
+                }
+            }
+
+            return true;
+        }));
+
+        $totals = [];
+
+        foreach ($spec->measures as $measure) {
+            $sum = array_sum(array_column($eligible, $this->compiler->measureAlias($measure)));
+            $totals[$measure] = in_array($measure, Measures::MONEY, true) ? round($sum, 2) : (float) $sum;
+        }
+
+        return [
+            'rows' => array_slice($matching, 0, $spec->limit),
+            'groups' => $folded['groups'],
+            'total' => count($matching),
+            'before_threshold' => count($eligible),
+            'matching_total' => $spec->materiality === [] ? null : array_sum(array_column($matching, $this->compiler->measureAlias($spec->materiality[0]['measure']))),
+            'totals' => $totals,
+            'complete' => true,
+        ];
+    }
+
+    /**
+     * Состав групп, попавших в показанные строки: участники с их суммами, самые крупные первыми.
+     *
+     * @param  array<string, array<string, mixed>>  $groups
+     * @param  list<array<string, mixed>>  $rows
+     * @return list<array<string, mixed>>
+     */
+    private function groupsInRows(array $groups, array $rows, PivotSpec $spec): array
+    {
+        $supplierAlias = $this->compiler->dimensionAlias('supplier');
+        $shown = [];
+
+        foreach ($rows as $row) {
+            $label = (string) ($row['supplier'] ?? '');
+
+            if (! isset($groups[$label])) {
+                continue;
+            }
+
+            $members = [];
+
+            foreach ($groups[$label]['members'] as $member) {
+                $entry = ['supplier' => (string) ($member[$supplierAlias] ?? '')];
+
+                foreach ($spec->measures as $measure) {
+                    $entry[$measure] = $this->nullableFloat($member[$this->compiler->measureAlias($measure)] ?? null);
+                }
+
+                $members[] = $entry;
+            }
+
+            $shown[] = [
+                'group' => $label,
+                'members_count' => count($members),
+                'members' => $members,
+            ];
+        }
+
+        return $shown;
+    }
+
+    private function supplierGroupsGuidance(): string
+    {
+        return 'Строки вида «Название (N поставщиков)» — группы: контрагенты с одинаковым первым словом названия сведены в одну строку, '
+            .'их сумма — сумма всех участников (состав — в supplier_groups). Называй такую строку как есть, одной фразой скажи, что это группа '
+            .'из N поставщиков, и не выдавай её сумму за сумму одного поставщика. Состав групп приложение допишет под ответом само.';
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     * @param  array<string, mixed>  $filterCheck
+     * @param  list<array<string, mixed>>  $rawRows
+     * @return array<string, mixed>
+     */
+    private function withSupplierReport(array $payload, PivotSpec $spec, array $filterCheck, bool $grouped, array $rawRows, bool $showShare): array
+    {
+        $rows = $payload['rows'];
+        $groups = array_column($payload['supplier_groups'] ?? [], 'members', 'group');
+        $withoutPurchases = [];
+        $missing = array_column($filterCheck['not_found'], 'requested');
+        $requested = $filterCheck['supplier_matches'];
+        $named = count($requested) + count($missing) > 1 || in_array('supplier', $filterCheck['expanded'], true);
+
+        if ($named && ! $grouped) {
+            $bySupplier = array_column($rows, null, 'supplier');
+            $amounts = array_column($rawRows, $this->compiler->measureAlias('purchase_amount'), $this->compiler->dimensionAlias('supplier'));
+            $rows = [];
+
+            $breakdown = [];
+
+            foreach ($requested as $name => $matches) {
+                $members = array_values(array_intersect_key($bySupplier, array_fill_keys($matches, true)));
+                $label = $this->supplierReportName((string) $name, $matches);
+
+                if ($members === []) {
+                    $withoutPurchases[] = $label;
+
+                    continue;
+                }
+
+                $amount = array_sum(array_intersect_key($amounts, array_fill_keys($matches, true)));
+                $rows[] = ['supplier' => $label, 'purchase_amount' => round($amount, 2)];
+
+                if (count($matches) > 1) {
+                    $groups[$label] = $members;
+                    $breakdown[] = ['group' => $label, 'members_count' => count($members), 'members' => $members];
+                }
+            }
+
+            usort($rows, static fn (array $left, array $right): int => $right['purchase_amount'] <=> $left['purchase_amount']);
+
+            $payload['rows'] = $rows;
+            $payload['row_count'] = count($rows);
+            $payload['rows_in_selection'] = count($rows);
+            $payload['truncated'] = false;
+            $payload['supplier_groups'] = $breakdown;
+            $payload['conclusion'] = $this->conclusion($spec, $rows, $payload['totals']);
+        } elseif (! $grouped || $missing !== []) {
+            return $payload;
+        }
+
+        $money = static fn (float $value): string => number_format($value, 2, ',', "\u{00A0}").Currency::suffix();
+        $title = 'Закупки у поставщиков';
+
+        if ($spec->period !== null) {
+            $title .= ' за '.date('d.m.Y', strtotime($spec->period['start'])).'–'.date('d.m.Y', strtotime($spec->period['end']));
+        }
+
+        $lines = ['**'.$title.'**'];
+
+        if (isset($payload['rows_matching_threshold'])) {
+            $count = $payload['rows_matching_threshold'];
+            $lines[] = $count === 0 ? 'Поставщиков с такой суммой закупок за период нет.' : 'Условию соответствуют: '.$count.'.';
+        } elseif (! $named) {
+            $scope = $spec->filters === [] ? 'за период' : 'по отбору';
+            $lines[] = 'Общая сумма закупок '.$scope.' — '.$money((float) $payload['totals']['purchase_amount']).'.';
+        }
+
+        if ($named && count($rows) > 1 && $withoutPurchases === [] && $missing === []) {
+            $lines[] = round($rows[0]['purchase_amount'], 2) === round($rows[1]['purchase_amount'], 2)
+                ? 'У лидеров одинаковая сумма закупок.'
+                : 'Больше всего закупок среди выбранных у «'.$rows[0]['supplier'].'».';
+        }
+
+        $overview = [];
+        $details = [];
+
+        foreach ($rows as $row) {
+            $label = (string) $row['supplier'] ?: 'Поставщик не указан';
+            $share = $showShare && isset($row['share_percent']) ? ' ('.number_format($row['share_percent'], 2, ',', ' ').' %)' : '';
+            $overview[] = '- **'.$label.'** — '.$money((float) $row['purchase_amount']).$share;
+
+            if (! isset($groups[$label])) {
+                continue;
+            }
+
+            $members = array_map(
+                static fn (array $member): string => '- '.$member['supplier'].' — '.$money((float) $member['purchase_amount']),
+                $groups[$label],
+            );
+            $details[] = '**Контрагенты группы «'.$label.'»**'."\n\n".implode("\n", $members);
+        }
+
+        if ($overview !== []) {
+            $lines[] = implode("\n", $overview);
+        }
+
+        if ($details !== []) {
+            $lines = [...$lines, 'Группы собраны по общему началу названия контрагентов.', ...$details];
+        }
+
+        // Внутренние поставщики названы в слое (checks.internal_suppliers.names), а не в коде.
+        $internal = array_map('strval', (array) $this->semanticLayer()->checkSetting('internal_suppliers', 'names', []));
+
+        foreach (array_values(array_unique(array_intersect(array_column($rows, 'supplier'), $internal))) as $name) {
+            $lines[] = '«'.$name.'» — внутренний распределительный центр.';
+        }
+
+        if ($withoutPurchases !== []) {
+            $lines[] = 'За этот период закупок нет у «'.implode('», «', $withoutPurchases).'».';
+        }
+
+        if ($missing !== []) {
+            $lines[] = 'В справочнике поставщиков не найдены «'.implode('», «', $missing).'».';
+        }
+
+        if (! $named && $payload['truncated']) {
+            $lines[] = 'Показано '.count($rows).' из '.$payload['rows_in_selection'].'.';
+        }
+
+        $payload['supplier_report'] = implode("\n\n", $lines);
+
+        return $payload;
+    }
+
+    /** @param list<string> $matches */
+    private function supplierReportName(string $name, array $matches): string
+    {
+        if (count($matches) === 1) {
+            return $matches[0];
+        }
+
+        $word = (new SupplierGroups)->groupWord($matches[0]);
+
+        return $word !== null && mb_strtolower($word) === mb_strtolower($name) ? $word : mb_convert_case($name, MB_CASE_TITLE);
     }
 
     /**
@@ -282,7 +613,7 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 }
             }
 
-            if (isset($arguments['limit']) && (int) $arguments['limit'] < $expandedTo) {
+            if ((int) ($arguments['limit'] ?? PivotSpec::DEFAULT_LIMIT) < $expandedTo) {
                 $arguments['limit'] = $expandedTo;
             }
 
@@ -307,7 +638,7 @@ final class PivotQueryTool extends AnalyticsBaseTool
      * @param  array<string, mixed>  $arguments
      * @return array<string, mixed>
      */
-    private function executeScoped(array $arguments): array
+    private function executePivot(array $arguments): array
     {
         return $this->guarded(function () use ($arguments): array {
             $absentIn = ($arguments['absent_in'] ?? null) === 'warehouse';
@@ -323,7 +654,13 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 return $this->filterValueNotFound($arguments, $filterCheck, $absentIn);
             }
 
-            $arguments = $this->withBreakdownOfExpandedNames($filterCheck['arguments'], $filterCheck['expanded'] ?? []);
+            $expanded = $filterCheck['expanded'];
+
+            if (count($filterCheck['supplier_matches']) > 1 && in_array($arguments['dimensions'] ?? [], [[], ['supplier']], true)) {
+                $expanded[] = 'supplier';
+            }
+
+            $arguments = $this->withBreakdownOfExpandedNames($filterCheck['arguments'], $expanded);
 
             // Участники рейтинга добавляются после сверки значений: товар из рейтинга продаж может не иметь строки
             // в остатках, и это не повод объявить его ненайденным.
@@ -351,6 +688,9 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 ? $this->periods->forDataset('orders')
                 : $this->periods;
 
+            // Остатки по умолчанию без условных слоёв 1С (DATA-012): строки слоя не товар на полке и раздувают сумму остатка.
+            [$arguments, $virtualIncluded] = $this->withoutVirtualStockLayers($arguments);
+
             $spec = PivotSpec::fromArray($arguments, $this->schema, $periods);
 
             // Период целиком за пределами загруженных данных.
@@ -373,8 +713,58 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 return $emptyPeriod;
             }
 
-            [$spec, $rows, $unpriced] = $this->fetchPricedFirst($spec, $arguments, $periods);
-            $result = $this->mapRows($rows, $spec);
+            $requestedWindow = $spec->period;
+            if ($spec->table === AnalyticsSchema::TABLE_SALES && $requestedWindow !== null
+                && isset($arguments['period_start'], $arguments['period_end']) && empty($arguments['missing_sales'])) {
+                $coverage = $this->freshness->probe();
+                $first = substr((string) ($coverage['sales_first_date'] ?? ''), 0, 10);
+                $last = substr((string) ($coverage['sales_last_date'] ?? ''), 0, 10);
+                if (($coverage['available'] ?? true) && $first !== '' && $last !== '') {
+                    $start = max($requestedWindow['start'], $first);
+                    $end = min($requestedWindow['end'], $last);
+                    if ($start <= $end && ($start !== $requestedWindow['start'] || $end !== $requestedWindow['end'])) {
+                        $arguments['period_start'] = $start;
+                        $arguments['period_end'] = $end;
+                        $spec = PivotSpec::fromArray($arguments, $this->schema, $periods);
+                    }
+                }
+            }
+
+            if (isset($arguments['product_ranking'])) {
+                return $this->withFilterNotes($this->productRanking($spec, $arguments['product_ranking'], $requestedWindow), $filterCheck);
+            }
+
+            if (! empty($arguments['missing_sales'])) {
+                return $this->withFilterNotes($this->warehousesWithoutSales($spec), $filterCheck);
+            }
+
+            // Рейтинг поставщиков складывает «Таджеро Микс», «Таджеро Нестле» и прочих «Таджеро» в одну строку.
+            $grouped = $this->groupedSupplierRows($spec, $arguments);
+            if ($grouped === null && ! empty($arguments['only_supplier_group'])) {
+                return $this->error('Для объединения семейства выбери dimensions=["supplier"], один суммируемый показатель и order_by по нему. Убери отбор по поставщику и share_of_whole. Итог для расчёта доли запроси отдельно.', 'invalid_query');
+            }
+
+            if ($grouped !== null && ! $grouped['complete']) {
+                return $this->error('За выбранный период слишком много поставщиков для полной группировки. Укажите более короткий период.', 'supplier_group_limit');
+            }
+
+            if ($grouped !== null) {
+                $rows = $grouped['rows'];
+                $unpriced = false;
+            } else {
+                [$spec, $rows, $unpriced] = $this->fetchPricedFirst($spec, $arguments, $periods);
+            }
+
+            // Пустой ответ тоже несёт пометки отбора: магазин, который есть в справочнике, но продаж по нему нет,
+            // иначе читался как «данных за период нет вообще», а не «по этому магазину продаж нет».
+            if (isset($rows[0]['source_row_count']) && (int) $rows[0]['source_row_count'] === 0) {
+                return $this->withFilterNotes($this->diagnoseEmptySelection($spec), $filterCheck);
+            }
+            if ($rows === [] && $spec->materiality === [] && $spec->offset === 0 && $members === null && $grouped === null) {
+                return $this->withFilterNotes($this->diagnoseEmptySelection($spec), $filterCheck);
+            }
+
+            $result = $this->mapRows($rows, $spec, $grouped['totals'] ?? null);
             $wholeShare = ! empty($arguments['share_of_whole']) ? $this->withShareOfWhole($spec, $result['rows']) : null;
 
             if ($wholeShare !== null) {
@@ -394,22 +784,26 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 $result['rows'] = $place['rows'];
             }
 
-            $truncated = count($result['rows']) >= $spec->limit;
-            $thresholdFacts = $this->thresholdFacts($spec);
+            $truncated = $grouped !== null ? $grouped['total'] > count($result['rows']) : ($spec->offset > 0 || count($result['rows']) >= $spec->limit);
+            $thresholdFacts = $grouped !== null && $spec->materiality !== []
+                ? ['matching' => $grouped['total'], 'total' => $grouped['before_threshold'], 'reference' => null]
+                : $this->thresholdFacts($spec);
 
             // Позиций в отборе при пороге — те, что прошли порог, а не все значения разреза.
             $inSelection = $thresholdFacts !== null
                 ? $thresholdFacts['matching']
-                : ($truncated ? $this->rowsInSelection($spec) : count($result['rows']));
+                : ($grouped !== null ? $grouped['total'] : ($truncated ? $this->rowsInSelection($spec) : count($result['rows'])));
 
             // Отбор по признаку («убыточные», «с отрицательной маржой») вернул пустоту: данные есть,
             // а строк под признак нет. «Данных нет» читалось как отсутствие данных.
-            $nothingBelow = $result['rows'] === [] ? $this->nothingBelowThreshold($spec, $arguments, $periods) : null;
+            $nothingBelow = $grouped === null && $result['rows'] === [] ? $this->nothingBelowThreshold($spec, $arguments, $periods) : null;
 
             $payload = [
                 'table' => $spec->table,
                 'measures' => $this->describeMeasures($spec),
                 'dimensions' => $spec->dimensions,
+                'order_by' => $spec->orderBy,
+                'order_direction' => $spec->orderDirection,
                 // Строк ПОКАЗАНО и позиций В ОТБОРЕ — разные числа, и раньше
                 // здесь стояло только первое. Модель называла его итогом:
                 // «всего найдено 8 позиций с названиями, начинающимися
@@ -428,6 +822,95 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 'conclusion' => $nothingBelow ?? $this->conclusion($spec, $result['rows'], $result['totals']),
                 'answer_guidance' => $this->answerGuidance($spec, $result['rows'], $inSelection),
             ] + $this->sourceMeta($spec->period, $spec->table === AnalyticsSchema::TABLE_ORDERS ? 'orders' : 'sales', $spec->table);
+
+            if ($requestedWindow !== null && $spec->period !== null && ($requestedWindow['start'] !== $spec->period['start']
+                || $requestedWindow['end'] !== $spec->period['end'])) {
+                $payload['requested_period'] = $requestedWindow;
+                $payload['period_warning'] = trim(($payload['period_warning'] ?? '').sprintf(
+                    ' Запрошенный период %s — %s загружен не полностью. Итог рассчитан только по доступной части %s — %s.',
+                    $requestedWindow['start'], $requestedWindow['end'], $spec->period['start'], $spec->period['end'],
+                ));
+            }
+
+            $primary = $spec->measures[0];
+            if (is_array($arguments['summary_measures'] ?? null)) {
+                foreach (array_intersect($spec->measures, $arguments['summary_measures']) as $metric) {
+                    if (isset($result['totals'][$metric])) {
+                        $payload['summary_totals'][$metric] = $result['totals'][$metric];
+                        if ($metric !== $primary) {
+                            $payload['conclusion'] .= ' '.$this->totalSentence($spec, $metric, (float) $result['totals'][$metric]);
+                        }
+                    }
+                }
+            }
+            if (! empty($arguments['daily_mean']) && $spec->dimensions === [] && $this->isAdditive($spec->table, $primary)
+                && isset($payload['rows'][0][$primary]) && ($payload['totals']['days_count'] ?? 0) > 0) {
+                $days = (int) $payload['totals']['days_count'];
+                $mean = Metrics::round((float) $rows[0][$this->compiler->measureAlias($primary)] / $days, 2);
+                $payload['rows'][0][$primary.'_per_day'] = $mean;
+                $payload['conclusion'] .= sprintf(' В среднем за день с продажами — %s. Дней с продажами — %d.', number_format($mean, 2, ',', ' '), $days);
+            }
+            $filter = $spec->filters[0] ?? null;
+            if (! empty($arguments['ratio_in_order']) && $filter?->operator === 'in'
+                && $spec->dimensions === [$filter->column] && count($filter->values) === 2) {
+                [$left, $right] = $filter->values;
+                $values = array_column($result['rows'], $primary, $filter->column);
+                if (isset($values[$left], $values[$right]) && (float) $values[$right] !== 0.0) {
+                    $ratio = Metrics::round($values[$left] / $values[$right], 2);
+                    $payload['ratio_labels'] = [$left, $right];
+                    $payload['ratio'] = $ratio;
+                    $payload['conclusion'] .= sprintf(' Отношение «%s» к «%s» по показателю «%s» — %s.',
+                        $left, $right, $payload['measures'][$primary]['label'], number_format($ratio, 2, ',', ' '));
+                } else {
+                    $payload['conclusion'] .= ' Отношение не определено из-за отсутствующего значения или нулевой базы.';
+                }
+            }
+            if (! empty($arguments['list_measures']) && $spec->limit === 1 && count($result['rows']) === 1) {
+                $leader = $result['rows'][0];
+                foreach (array_slice($spec->measures, 1) as $key) {
+                    if (isset($leader[$key])) {
+                        $payload['conclusion'] .= sprintf(' %s у этой позиции — %s.', $payload['measures'][$key]['label'], number_format($leader[$key], 2, ',', ' '));
+                    }
+                }
+            }
+
+            if ($spec->dimensions === [] && isset($rows[0]['source_row_count'])) {
+                $values = array_intersect_key($result['rows'][0], array_flip($spec->measures));
+                if (array_filter($values, static fn ($v): bool => $v !== null) === []) {
+                    $payload['status'] = 'insufficient_data';
+                    $payload['totals'] = array_fill_keys($spec->measures, null);
+                    $payload['conclusion'] = 'Строки есть, но показатель вычислить нельзя. Проверьте исходные значения и знаменатель.';
+                } elseif (count(array_filter($values, static fn ($v): bool => $v === 0.0)) === count($values)) {
+                    $payload['status'] = 'ok_zero';
+                }
+            }
+            if ($spec->table === AnalyticsSchema::TABLE_CASH_SHIFTS
+                && array_intersect($spec->measures, ['receipts', 'fiscal_documents', 'unsent_documents']) !== []) {
+                $payload['conclusion'] .= ' Нулевые счётчики выгрузки смен не подтверждают отсутствие событий на кассах.';
+            }
+
+            if ($spec->dimensions === [] && in_array('average_line_price', $spec->measures, true)) {
+                $raw = $rows[0] ?? [];
+                $simple = $raw[$this->compiler->measureAlias('average_line_price')] ?? null;
+                $weighted = $raw[$this->compiler->measureAlias('average_price')] ?? null;
+                $quantity = $raw[$this->compiler->measureAlias('quantity')] ?? null;
+                $revenue = $raw[$this->compiler->measureAlias('revenue')] ?? null;
+                if ($weighted === null && is_numeric($revenue) && is_numeric($quantity) && (float) $quantity !== 0.0) {
+                    $weighted = $revenue / $quantity;
+                }
+                if (is_numeric($weighted) && is_numeric($simple)) {
+                    $payload['price_comparison'] = [
+                        'weighted_unit_price' => round((float) $weighted, 6),
+                        'mean_line_price' => round((float) $simple, 6),
+                        'weighted_minus_mean_line_price' => round($weighted - $simple, 6),
+                    ];
+                }
+            }
+
+            if ($grouped !== null) {
+                $payload['supplier_groups'] = $this->groupsInRows($grouped['groups'], $result['rows'], $spec);
+                $payload['answer_guidance'] = trim($payload['answer_guidance'].' '.$this->supplierGroupsGuidance());
+            }
 
             $goods = $this->goodsDetails($spec, $result['rows']);
 
@@ -470,6 +953,20 @@ final class PivotQueryTool extends AnalyticsBaseTool
                         .'продаж нет, и своих делений не делай.'
                     : 'Доля выбранного в общем итоге того же периода уже посчитана инструментом (share_of_whole_percent в каждой строке; '
                         .'общий итог без отбора — whole_totals). Называй её как есть, своих делений не делай.'));
+
+                // «Общий итог» под ограничением по категориям — итог только доступных пользователю категорий: доля от него
+                // не доля от сети, и без оговорки читается как она (QA-019: «100 % итога» при 0,69 % выручки сети).
+                if (CategoryScope::active() !== null) {
+                    $payload['whole_scope'] = 'allowed_categories';
+                    $payload['conclusion'] = rtrim((string) $payload['conclusion']).' Доля — от итога доступных вам категорий, а не от всей сети.';
+                    $payload['answer_guidance'] = trim($payload['answer_guidance'].' ВАЖНО: общий итог (whole_totals, network_share_percent) посчитан только по '
+                        .'доступным пользователю категориям, а не по всей сети. Называй долю «от доступных вам категорий»; «от сети» и «от общей выручки сети» не пиши.');
+                } elseif (StoreScope::active() !== null) {
+                    $payload['whole_scope'] = 'allowed_stores';
+                    $payload['conclusion'] = rtrim((string) $payload['conclusion']).' Доля — от итога доступных вам магазинов, а не от всей сети.';
+                    $payload['answer_guidance'] = trim($payload['answer_guidance'].' ВАЖНО: общий итог (whole_totals, network_share_percent) посчитан только по '
+                        .'доступным пользователю магазинам, а не по всей сети. Называй долю «от доступных вам магазинов»; «от сети» и «от общей выручки сети» не пиши.');
+                }
             }
 
             // Место в рейтинге посчитано отдельным запросом по всему разрезу, а не по показанным строкам.
@@ -495,7 +992,7 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 $measure = (string) ($spec->materiality[0]['measure'] ?? '');
 
                 if ($thresholdFacts['matching'] > 0 && $this->isAdditive($spec->table, $measure)) {
-                    $sum = $this->nullableFloat($this->fetch($this->compiler->compileMatchingTotal($spec, $measure))[0]['s'] ?? null);
+                    $sum = $grouped['matching_total'] ?? $this->nullableFloat($this->fetch($this->compiler->compileMatchingTotal($spec, $measure))[0]['s'] ?? null);
 
                     if ($sum !== null) {
                         $payload['matching_total'] = Metrics::round($sum, 2);
@@ -550,6 +1047,10 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 ));
             }
 
+            if ($spec->dimensions === ['supplier'] && $spec->measures === ['purchase_amount'] && $place === null && $wholeShare === null && $members === null) {
+                $payload = $this->withSupplierReport($payload, $spec, $filterCheck, $grouped !== null, $rows, ! empty($arguments['show_supplier_share']));
+            }
+
             $silent = $this->storesWithoutAnySales($spec, $result['rows']);
 
             if ($silent !== null) {
@@ -587,11 +1088,101 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 $payload['period_warning'] = trim(((string) ($payload['period_warning'] ?? '')).' '.$incompleteNote);
             }
 
+            if ($spec->dimensions === ['week'] && $spec->period !== null && $spec->orderBy === 'week') {
+                $edges = [];
+                foreach ($rows as $raw) {
+                    $start = substr((string) ($raw[$this->compiler->dimensionAlias('week')] ?? ''), 0, 10);
+                    if (! preg_match('/^\d{4}-\d\d-\d\d$/D', $start)) {
+                        continue;
+                    }
+                    $end = date('Y-m-d', strtotime($start.' +6 days'));
+                    if ($start < $spec->period['start'] || $end > $spec->period['end']) {
+                        $edges[] = 'неделя с '.$this->dayText($start);
+                    }
+                }
+                if ($edges !== []) {
+                    $payload['partial_labels'] = $edges;
+                    $payload['period_warning'] = trim(($payload['period_warning'] ?? '').' В период входят части недель ('.implode(', ', $edges).'). С полными неделями они не сравниваются.');
+                }
+            }
+            $payload = $this->withDataChecks($payload, $spec, $virtualIncluded);
+
             return $this->withFilterNotes(
                 $this->success($payload, $nothingBelow !== null ? 'Строк под признак нет' : $this->summarize($spec, count($result['rows']))),
                 $filterCheck,
             );
         });
+    }
+
+    /**
+     * Остатки без условных слоёв 1С, если не просили иное.
+     *
+     * Условный слой (VirtualStockRule) — не товар на полке: в сумме остатка он занимал до трёх четвертей стоимости. Условие
+     * добавляется производным отбором `virtual_stock_layer = 0`; раскрытие того, что исключено, даёт проверка `virtual_stock`.
+     * Названный в запросе отбор по этому признаку остаётся как есть: «только условные» (1) и «вместе с ними»
+     * (`include_virtual_stock`) — прямые просьбы.
+     *
+     * @param  array<string, mixed>  $arguments
+     * @return array{0: array<string, mixed>, 1: bool} аргументы и признак «условные слои оставлены в расчёте»
+     */
+    private function withoutVirtualStockLayers(array $arguments): array
+    {
+        if (($arguments['table'] ?? null) !== AnalyticsSchema::TABLE_STOCK) {
+            return [$arguments, false];
+        }
+
+        foreach ((array) ($arguments['filters'] ?? []) as $filter) {
+            if (is_array($filter) && ($filter['column'] ?? null) === 'virtual_stock_layer') {
+                return [$arguments, (string) ($filter['value'] ?? ($filter['values'][0] ?? '')) === '1'];
+            }
+        }
+
+        if (! empty($arguments['include_virtual_stock'])) {
+            return [$arguments, true];
+        }
+
+        if (! (new VirtualStockRule($this->schema))->enabled()) {
+            return [$arguments, false];
+        }
+
+        $arguments['filters'] = [
+            ...array_values((array) ($arguments['filters'] ?? [])),
+            ['column' => 'virtual_stock_layer', 'operator' => 'eq', 'value' => 0],
+        ];
+
+        return [$arguments, false];
+    }
+
+    /**
+     * Проверки качества данных результата (реестр слоя): `data_checks`, указание ответу и, когда проверка снимает статус факта, вывод.
+     *
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function withDataChecks(array $payload, PivotSpec $spec, bool $virtualIncluded): array
+    {
+        if (($payload['row_count'] ?? 0) === 0) {
+            return $payload;
+        }
+
+        $filters = array_values(array_filter($spec->filters, static fn (AnalyticsFilter $filter): bool => $filter->column !== 'virtual_stock_layer'));
+        $registry = new DataChecks($this->clickHouse, $this->schema, $this->compiler);
+        $checks = $registry->run($spec->table, $spec->measures, $spec->dimensions, $spec->period, $filters, $virtualIncluded);
+
+        if ($checks === []) {
+            return $payload;
+        }
+
+        $payload['data_checks'] = $checks;
+        $payload['answer_guidance'] = trim(((string) ($payload['answer_guidance'] ?? '')).' '.$registry->guidance($checks));
+
+        if (DataChecks::blocking($checks) !== []) {
+            // C7: проверка с blocks_conclusion не пройдена — вывод не подаётся как факт.
+            $payload['conclusion_is_fact'] = false;
+            $payload['conclusion'] = trim($registry->conclusionNotice($checks).' '.((string) ($payload['conclusion'] ?? '')));
+        }
+
+        return $payload;
     }
 
     /**
@@ -620,6 +1211,14 @@ final class PivotQueryTool extends AnalyticsBaseTool
             if ($name !== '') {
                 $names[] = $name;
             }
+        }
+
+        // «Первый и второй»: из рейтинга берутся только названные места. Места считает инструмент по тому же рейтингу,
+        // который человек видел, а не догадка о том, кто стоял первым.
+        $places = array_values(array_unique(array_filter(array_map('intval', (array) ($within['places'] ?? [])), static fn (int $place): bool => $place >= 1)));
+
+        if ($places !== []) {
+            $names = array_values(array_filter($names, static fn (int $index): bool => in_array($index + 1, $places, true), ARRAY_FILTER_USE_KEY));
         }
 
         return [
@@ -698,11 +1297,11 @@ final class PivotQueryTool extends AnalyticsBaseTool
         $sales = $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
 
         $found = $this->fetch(sprintf(
-            'SELECT uniqExact(sku) AS goods FROM %1$s WHERE date > (SELECT max(date) FROM %1$s) - 30%2$s%3$s '
+            'SELECT uniqExact(sku) AS goods FROM %1$s WHERE date > (SELECT max(date) FROM %1$s WHERE 1%3$s) - 30%2$s%3$s '
             .'AND sku NOT IN (SELECT sku FROM %4$s WHERE 1%2$s%3$s)',
             $sales,
             $inStores,
-            CategoryScope::andCondition('category'),
+            AccessScope::andCondition(AnalyticsSchema::TABLE_SALES),
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_STOCK),
         ));
         $goods = (int) ($found[0]['goods'] ?? 0);
@@ -754,7 +1353,7 @@ final class PivotQueryTool extends AnalyticsBaseTool
             }
         }
 
-        return [$spec, $this->fetch($this->compiler->compile($spec)), false];
+        return [$spec, $this->fetch($this->compiler->compile($spec, includeSourceCount: true)), false];
     }
 
     /**
@@ -772,10 +1371,11 @@ final class PivotQueryTool extends AnalyticsBaseTool
         }
 
         $row = $this->fetch(sprintf(
-            'SELECT uniqExact(sku) AS stocked FROM %s WHERE %s AND sku IN (SELECT sku FROM %s WHERE quantity > 0)',
+            'SELECT uniqExact(sku) AS stocked FROM %s WHERE %s AND sku IN (SELECT sku FROM %s WHERE quantity > 0%s)',
             $this->schema->qualifiedName($spec->table),
             $this->compiler->compileWhere($spec->table, $spec->period, $spec->filters),
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_STOCK),
+            AccessScope::andCondition(AnalyticsSchema::TABLE_STOCK),
         ))[0] ?? null;
 
         if (! isset($row['stocked'])) {
@@ -877,7 +1477,8 @@ final class PivotQueryTool extends AnalyticsBaseTool
             $payload['difference'] = Metrics::round($difference, 2);
             $payload['conclusion'] = $text;
             $payload['answer_appendix'] = $text;
-        } elseif (! empty($arguments['list_measures']) && $spec->dimensions !== [] && $payload['rows'] !== []) {
+        } elseif ((! empty($arguments['list_measures']) || (count($spec->dimensions) > 1 && count($payload['rows']) <= 31))
+            && $spec->dimensions !== [] && $payload['rows'] !== []) {
             $measures = $this->schema->table($spec->table)['measures'];
             $lines = [];
 
@@ -901,14 +1502,80 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 $lines[] = ($position + 1).'. '.($name === '' ? 'без названия' : $name).' — '.implode('; ', $values);
             }
 
-            $payload['answer_appendix'] = implode("\n", ['*По строкам:*', ...$lines])
+            $details = implode("\n", ['*По строкам:*', ...$lines])
                 .(count($payload['rows']) > 31 ? "\nи ещё ".(count($payload['rows']) - 31) : '');
-            $payload['appendix_lists_products'] = true;
+            if ((count($spec->dimensions) > 1 || ($spec->table === AnalyticsSchema::TABLE_SALES && count($spec->measures) > 1)) && count($payload['rows']) <= 31) {
+                $payload['conclusion'] = trim($payload['conclusion']."\n\n".$details);
+            } else {
+                $payload['answer_appendix'] = $details;
+                $payload['appendix_lists_products'] = true;
+            }
 
             if ($spec->table === AnalyticsSchema::TABLE_WRITEOFFS && $spec->dimensions === ['operation']) {
                 $payload['answer_appendix'] .= "\nПричина в самих документах списания почти не заполнена: это разбивка по виду операции.";
             }
         }
+
+        if (! empty($arguments['explain_pair']) && count($payload['rows']) === 2) {
+            $payload = $this->withPairExplanation($payload, $spec);
+        }
+
+        return $payload;
+    }
+
+    /**
+     * Разница выручки двух строк, разложенная на вклад числа чеков и среднего чека.
+     *
+     * «Почему у второго ниже, чем у первого» спрашивает о причине, а причину данные называют только через то, из чего
+     * выручка состоит: выручка = чеки × средний чек. Вклад числа чеков — (N1 − N2) × A2, вклад среднего чека — N1 × (A1 − A2);
+     * вместе они дают разницу без остатка. Это арифметика над числами строк, а не вывод о причинах за пределами данных.
+     *
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function withPairExplanation(array $payload, PivotSpec $spec): array
+    {
+        if (! in_array('revenue', $spec->measures, true) || ! in_array('orders_count', $spec->measures, true) || $spec->dimensions === []) {
+            return $payload;
+        }
+
+        $rows = $payload['rows'];
+        usort($rows, static fn (array $a, array $b): int => (float) ($b['revenue'] ?? 0) <=> (float) ($a['revenue'] ?? 0));
+        [$high, $low] = $rows;
+        $dimension = $spec->dimensions[0];
+        $n1 = (float) ($high['orders_count'] ?? 0);
+        $n2 = (float) ($low['orders_count'] ?? 0);
+        $r1 = (float) ($high['revenue'] ?? 0);
+        $r2 = (float) ($low['revenue'] ?? 0);
+
+        if ($n1 <= 0.0 || $n2 <= 0.0) {
+            return $payload;
+        }
+
+        $a1 = $r1 / $n1;
+        $a2 = $r2 / $n2;
+        $format = static fn (float $value, int $decimals = 2): string => number_format($value, $decimals, ',', ' ');
+        $volume = ($n1 - $n2) * $a2;
+        $price = $n1 * ($a1 - $a2);
+        $larger = abs($volume) >= abs($price) ? 'числа чеков' : 'среднего чека';
+
+        $text = sprintf(
+            'Разница выручки между «%s» и «%s»: %s. Чеков: %s против %s, средний чек: %s против %s. '
+            .'За счёт числа чеков — %s, за счёт среднего чека — %s; больший вклад даёт разница %s.',
+            (string) $high[$dimension],
+            (string) $low[$dimension],
+            $format($r1 - $r2),
+            $format($n1, 0),
+            $format($n2, 0),
+            $format($a1),
+            $format($a2),
+            $format($volume),
+            $format($price),
+            $larger,
+        );
+
+        $payload['pair_explanation'] = ['revenue_gap' => Metrics::round($r1 - $r2, 2), 'volume_effect' => Metrics::round($volume, 2), 'price_effect' => Metrics::round($price, 2)];
+        $payload['conclusion'] = trim(((string) ($payload['conclusion'] ?? ''))."\n\n".$text);
 
         return $payload;
     }
@@ -1008,6 +1675,25 @@ final class PivotQueryTool extends AnalyticsBaseTool
     private function withFilterNotes(array $response, array $check): array
     {
         return (new FilterValueResolver($this->clickHouse, $this->schema))->withNotes($response, $check);
+    }
+
+    /**
+     * One diagnostic read within the same role. Never substitute its values for the requested result.
+     *
+     * @return array<string,mixed>
+     */
+    private function diagnoseEmptySelection(PivotSpec $spec): array
+    {
+        [$reason, $message] = $this->emptySelectionReason($spec->table, $spec->period, $spec->filters);
+        if ($reason === 'inconsistent') {
+            return $this->error($message, 'tool_failed');
+        }
+
+        return $this->success([
+            'table' => $spec->table, 'measures' => $this->describeMeasures($spec), 'dimensions' => $spec->dimensions,
+            'status' => 'no_data', 'diagnosis' => $reason, 'row_count' => 0, 'rows' => [], 'totals' => [],
+            'no_data_for_period' => $reason === 'no_rows_in_period', 'conclusion' => $message,
+        ] + $this->sourceMeta($spec->period, $spec->table === AnalyticsSchema::TABLE_ORDERS ? 'orders' : 'sales', $spec->table), $message);
     }
 
     /**
@@ -1132,10 +1818,10 @@ final class PivotQueryTool extends AnalyticsBaseTool
      * @param  array<int, array<string, mixed>>  $rows
      * @return array{rows: list<array<string, mixed>>, totals: array<string, float|null>, incomplete: array<string, string>}
      */
-    private function mapRows(array $rows, PivotSpec $spec): array
+    private function mapRows(array $rows, PivotSpec $spec, ?array $knownTotals = null): array
     {
         $mapped = [];
-        $sums = array_fill_keys($spec->measures, 0.0);
+        $sums = array_fill_keys($spec->measures, null);
 
         // Суммировать можно только аддитивные показатели. Складывать
         // средние чеки или проценты рентабельности по строкам нельзя:
@@ -1149,9 +1835,12 @@ final class PivotQueryTool extends AnalyticsBaseTool
             }
 
             foreach ($spec->measures as $measure) {
-                $value = $this->nullableFloat($row[$this->compiler->measureAlias($measure)] ?? null);
+                $raw = $row[$this->compiler->measureAlias($measure)] ?? null;
+                $value = $this->nullableFloat($raw);
                 $entry[$measure] = $value;
-                $sums[$measure] += $value ?? 0.0;
+                if ($value !== null) {
+                    $sums[$measure] = ($sums[$measure] ?? 0.0) + (float) $raw;
+                }
             }
 
             $mapped[] = $entry;
@@ -1159,8 +1848,8 @@ final class PivotQueryTool extends AnalyticsBaseTool
 
         // Отбор мог оборваться на пределе строк. Тогда сумма показанных
         // строк итогом не является, и выдавать её за итог нельзя.
-        $truncated = count($rows) >= $spec->limit;
-        $totals = $this->totals($spec, $sums, $truncated);
+        $truncated = $spec->offset > 0 || count($rows) >= $spec->limit;
+        $totals = $knownTotals ?? $this->totals($spec, $sums, $truncated);
 
         // Доля строки в итоге — то, ради чего в отчётах смотрят на проценты.
         // Считается только для аддитивных показателей и только когда есть
@@ -1170,8 +1859,8 @@ final class PivotQueryTool extends AnalyticsBaseTool
 
             if ($this->isAdditive($spec->table, $primary) && ($totals[$primary] ?? null) !== null) {
                 foreach ($mapped as $index => $entry) {
-                    $mapped[$index]['share_percent'] = Metrics::share(
-                        (float) ($entry[$primary] ?? 0.0),
+                    $mapped[$index]['share_percent'] = ! isset($entry[$primary]) ? null : Metrics::share(
+                        (float) $entry[$primary],
                         (float) $totals[$primary],
                     );
                 }
@@ -1238,6 +1927,51 @@ final class PivotQueryTool extends AnalyticsBaseTool
         }
 
         return $rows;
+    }
+
+    /** @return array<string, mixed> */
+    private function warehousesWithoutSales(PivotSpec $spec): array
+    {
+        $filter = $spec->filters[0] ?? null;
+        if ($spec->table !== 'sales' || $spec->dimensions !== ['warehouse'] || $spec->measures !== ['orders_count']
+            || count($spec->filters) !== 1 || $filter->column !== 'category' || $filter->operator !== 'eq'
+            || count($filter->values) !== 1 || $spec->period === null || $spec->materiality !== []) {
+            return $this->error('Для проверки отсутствия продаж нужны один период и одна категория.', 'invalid_query');
+        }
+
+        $name = (string) $filter->values[0];
+        if (CategoryScope::active() !== null && ! in_array($name, CategoryScope::active(), true)) {
+            return $this->error('Категория вне доступной области.', 'category_scope');
+        }
+
+        // Фильтр категории внутри countIf. Внешний WHERE сохраняет область доступа и все магазины с продажами.
+        $stores = $this->fetch(sprintf(
+            'SELECT warehouse, countIf(category = %s) AS matches_count FROM %s WHERE %s AND notEmpty(warehouse) GROUP BY warehouse ORDER BY warehouse',
+            SqlEscaper::literal($name), $this->schema->qualifiedName($spec->table), $this->compiler->compileWhere($spec->table, $spec->period, []),
+        ));
+        if ($stores === []) {
+            return $this->success(['table' => 'sales', 'status' => 'insufficient_data',
+                'conclusion' => 'За этот период нет доступных строк продаж для определения списка магазинов.']
+                + $this->sourceMeta($spec->period, 'sales', 'sales'));
+        }
+        $rows = [];
+        foreach ($stores as $store) {
+            if (isset($store['warehouse'], $store['matches_count']) && (int) $store['matches_count'] === 0) {
+                $rows[] = ['warehouse' => $store['warehouse'], 'orders_count' => 0];
+            }
+        }
+        $count = count($rows);
+        $rows = array_slice($rows, 0, $spec->limit);
+        $message = sprintf('Категорию «%s» не продавали %d из %d магазинов с доступными продажами за период.', $name, $count, count($stores));
+        foreach ($rows as $row) {
+            $message .= ' '.$row['warehouse'].' — 0 чеков.';
+        }
+
+        return $this->success(['table' => 'sales', 'measures' => $this->describeMeasures($spec), 'dimensions' => ['warehouse'],
+            'row_count' => count($rows), 'rows_in_selection' => $count, 'rows' => $rows, 'truncated' => count($rows) < $count,
+            'stores_checked' => count($stores), 'category' => $name, 'conclusion' => $message,
+            'answer_guidance' => 'Учитываются только магазины с доступными продажами за период. Не делай выводов об остатках.']
+            + $this->sourceMeta($spec->period, 'sales', 'sales'));
     }
 
     /**
@@ -2048,7 +2782,7 @@ final class PivotQueryTool extends AnalyticsBaseTool
         // Доля по всему итогу сравнима с долями строк, только когда отбор не сужает сам разрез и показаны все строки.
         $narrowsDimension = array_intersect($spec->dimensions, array_map(static fn (AnalyticsFilter $filter): string => $filter->column, $spec->filters)) !== [];
         $total = (float) ($mapped['totals'][$primary] ?? 0);
-        $network = $narrowsDimension || count($rows) >= $spec->limit || $total == 0.0 ? null : Metrics::share($selected, $total);
+        $network = $narrowsDimension || $spec->offset > 0 || count($rows) >= $spec->limit || $total == 0.0 ? null : Metrics::share($selected, $total);
 
         return ['rows' => $rows, 'whole' => $mapped['totals'], 'by_row' => $byRow, 'network' => $network];
     }
@@ -2127,7 +2861,13 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 $rows[$position]['rank'] = $place;
                 $parts[] = sprintf('«%s» — место %d из %d', $name, $place, $total);
             }
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            // Место в рейтинге — дополнение к ответу; без него ответ верен, но сбой не должен пропасть без следа.
+            Log::warning('Pivot ranking position unavailable', [
+                'reason' => $e instanceof DataSourceUnavailableException ? $e->reason() : 'unknown',
+                'error' => $e->getMessage(),
+            ]);
+
             return null;
         }
 
@@ -2267,7 +3007,7 @@ final class PivotQueryTool extends AnalyticsBaseTool
      * поэтому поймать такую ошибку в ответе нечем — считать итог обязан
      * сам инструмент, отдельным запросом без разрезов.
      *
-     * @param  array<string, float>  $sums
+     * @param  array<string, float|null>  $sums
      * @return array<string, float|null>
      */
     private function totals(PivotSpec $spec, array $sums, bool $truncated = false): array
@@ -2281,7 +3021,7 @@ final class PivotQueryTool extends AnalyticsBaseTool
 
         foreach ($spec->measures as $measure) {
             if ($this->isAdditive($spec->table, $measure)) {
-                $totals[$measure] = Metrics::round($sums[$measure], 2);
+                $totals[$measure] = $sums[$measure] === null ? null : Metrics::round($sums[$measure], 2);
             }
         }
 
@@ -2330,7 +3070,10 @@ final class PivotQueryTool extends AnalyticsBaseTool
      * Можно ли получить итог простым суммированием строк.
      *
      * Признак берётся из SQL-выражения показателя: sum() аддитивен,
-     * uniqExact(), avg() и любое деление — нет.
+     * uniqExact(), avg() и любое деление — нет. Решение о сложении по строкам разреза принимает
+     * семантический слой (`SemanticLayer::isAdditive`): он же отвечает графикам и таблицам
+     * (`Measures::isAdditive`), поэтому итог в ответе и итог на экране не расходятся (DATA-016).
+     * Итог, который сложить нельзя, запрашивается отдельным запросом без разрезов (`totals()`).
      */
     private function isAdditive(string $table, string $measure): bool
     {
@@ -2340,7 +3083,14 @@ final class PivotQueryTool extends AnalyticsBaseTool
             return false;
         }
 
-        return str_contains($expression, 'sum(');
+        return str_contains($expression, 'sum(') && $this->semanticLayer()->isAdditive($table, $measure);
+    }
+
+    private ?SemanticLayer $semanticLayer = null;
+
+    private function semanticLayer(): SemanticLayer
+    {
+        return $this->semanticLayer ??= new SemanticLayer($this->schema);
     }
 
     /**
@@ -2357,7 +3107,7 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 'label' => $meta['label'],
                 'unit' => $meta['unit'],
                 'additive' => $this->isAdditive($spec->table, $measure),
-            ];
+            ] + array_intersect_key($meta, ['price_basis' => true]);
         }
 
         return $described;
@@ -2385,6 +3135,9 @@ final class PivotQueryTool extends AnalyticsBaseTool
      */
     private function conclusion(PivotSpec $spec, array $rows, array $totals): string
     {
+        if ($rows === [] && $spec->offset > 0) {
+            return 'На этой странице больше нет строк.';
+        }
         if ($rows === [] || $spec->measures === []) {
             return 'По заданным условиям данных нет.';
         }
@@ -2397,18 +3150,48 @@ final class PivotQueryTool extends AnalyticsBaseTool
         $parts = [];
 
         if ($total !== null) {
-            $parts[] = sprintf(
-                'Итог по показателю «%s»: %s%s.',
-                $label,
-                number_format((float) $total, 2, ',', ' '),
-                $unit === '' ? '' : ' '.$unit,
-            );
+            $parts[] = $this->totalSentence($spec, $measure, (float) $total);
+        }
+
+        if (($spec->dimensions === [] && in_array($spec->table, [AnalyticsSchema::TABLE_RECOUNTS, AnalyticsSchema::TABLE_INVENTORY_COUNTS], true))
+            || in_array($spec->dimensions, [['week'], ['month'], ['day']], true)) {
+            foreach (array_slice($spec->measures, 1) as $extra) {
+                $definition = $this->schema->measure($spec->table, $extra);
+                if (isset($totals[$extra])) {
+                    $parts[] = sprintf('%s — %s %s.', $definition['label'], number_format((float) $totals[$extra], 2, ',', ' '), $definition['unit']);
+                }
+            }
+        }
+
+        // Все строки названы, когда их немного: предел плана (рейтинг без названного размера идёт с пределом 100) ни о чём
+        // не говорит, важно, сколько строк вернулось. Двадцать магазинов в тексте только крайними значениями читались как
+        // «остальных нет», а числа, видные на панели, в ответе не назывались.
+        if (count($spec->dimensions) === 1 && count($rows) > 1 && ($spec->limit <= 10 || count($rows) <= 30)
+            && $spec->orderBy === $measure && ! $this->daysDiffer($rows)) {
+            foreach ($rows as $row) {
+                if (isset($row[$measure], $row[$spec->dimensions[0]])) {
+                    $parts[] = sprintf('«%s» — %s %s.', $row[$spec->dimensions[0]], number_format((float) $row[$measure], 2, ',', ' '), $unit);
+                }
+            }
+        }
+
+        if ($spec->dimensions === ['week'] && $spec->orderBy === 'week' && $spec->period !== null
+            && (date('N', strtotime($spec->period['start'])) !== '1' || date('N', strtotime($spec->period['end'])) !== '7')) {
+            return implode(' ', $parts);
         }
 
         if ($spec->dimensions !== []) {
             // Ряд, упорядоченный по самому разрезу (по неделям), краёв по величине в первой и последней строках не имеет:
             // «наименьшее значение» называло первую неделю, хотя её число было наибольшим.
-            $byDimension = $spec->orderBy !== null && in_array($spec->orderBy, $spec->dimensions, true);
+            if (count($spec->dimensions) > 1 || $spec->offset > 0 || ($spec->orderBy !== $measure && count($rows) >= $spec->limit)) {
+                return implode(' ', $parts);
+            }
+            foreach ($spec->filters as $filter) {
+                if ($filter->column === $spec->dimensions[0] && $filter->operator === 'eq' && count($rows) === 1) {
+                    return implode(' ', $parts);
+                }
+            }
+            $byDimension = $spec->orderBy !== $measure;
             $ranked = $rows;
 
             if ($byDimension && ! $this->daysDiffer($rows)) {
@@ -2668,7 +3451,9 @@ final class PivotQueryTool extends AnalyticsBaseTool
                 .'Итог строки с меньшим числом дней худшим значением не объявляй.';
         }
 
-        if (count($rows) >= $spec->limit) {
+        if ($spec->offset > 0) {
+            $parts[] = sprintf('Пропущено строк в начале списка — %d. Итог относится ко всей выборке.', $spec->offset);
+        } elseif (count($rows) >= $spec->limit) {
             $parts[] = 'Перечень оборван на пределе строк, но итог посчитан по всей выборке.';
 
             // Число строк перечня — не число позиций отбора. Пока второго
@@ -2792,5 +3577,284 @@ final class PivotQueryTool extends AnalyticsBaseTool
         }
 
         return $text;
+    }
+
+    private function totalSentence(PivotSpec $spec, string $measure, float $total): string
+    {
+        $definition = $this->schema->measure($spec->table, $measure);
+        $label = $definition['label'];
+        $unit = $definition['unit'] ?? '';
+        $primary = $measure === $spec->measures[0];
+        $translated = $spec->dimensions === [] && app()->getLocale() !== 'ru';
+        $count = str_ends_with($measure, '_count') && ($translated || ! $primary);
+        if ($translated && $count && rtrim($unit, '.') === 'шт') {
+            $unit = '';
+        }
+        $template = match (true) {
+            $translated => '%s — %s%s.',
+            $primary => 'Итог по показателю «%s»: %s%s.',
+            default => '%s за весь период — %s%s.',
+        };
+
+        return sprintf($template, $translated ? __($label) : $label, number_format($total, $count ? 0 : 2, ',', ' '), $unit === '' ? '' : ' '.$unit);
+    }
+
+    /** @param array<string,mixed> $arguments
+     * @return array<string,mixed> */
+    private function executeScoped(array $arguments): array
+    {
+        if (! isset($arguments['catalog_request'])) {
+            return $this->executePivot($arguments);
+        }
+
+        return $this->guarded(function () use ($arguments): array {
+            $request = $arguments['catalog_request'];
+            $name = $request['name'] ?? null;
+            $table = $arguments['table'] ?? 'sales';
+            $product = ($request['kind'] ?? '') === 'product';
+            if (! is_string($name) || trim($name) === '' || mb_strlen($name) > 90 || ! is_string($table)
+                || ! $this->schema->hasTable($table) || ! $this->schema->hasColumn($table, $product ? 'product_name' : 'category')) {
+                return $this->error('Уточните название отдела или категории.', 'invalid_arguments');
+            }
+            if ($product) {
+                return $this->namedProduct($arguments, $table, $name);
+            }
+            $department = ($request['kind'] ?? null) === 'department';
+            $resolver = new FilterValueResolver($this->clickHouse, $this->schema);
+            $categories = $resolver->categoriesFor($table);
+            $map = [];
+            if ($department) {
+                $sql = sprintf("SELECT DISTINCT department, category FROM %s.departments WHERE department != '' AND category != ''%s ORDER BY department, category",
+                    config('services.clickhouse.database', 'analytics'), CategoryScope::andCondition('category'));
+                foreach ($this->fetch($sql) as $row) {
+                    $map[$row['department']][] = $row['category'];
+                }
+            }
+            $match = CatalogMatcher::match($name, array_keys($map), false);
+            if ($match['type'] === 'missing') {
+                $match = CatalogMatcher::match($name, $categories);
+                if ($match['type'] === 'missing') {
+                    $categories = $resolver->categoriesFor($table, true);
+                    $match = CatalogMatcher::match($name, $categories);
+                }
+                if (! $department && $match['type'] !== 'exact' && $table !== AnalyticsSchema::TABLE_NOMENCLATURE) {
+                    $catalog = $resolver->categoriesFor(AnalyticsSchema::TABLE_NOMENCLATURE);
+                    $official = CatalogMatcher::match($name, $catalog, false);
+                    if ($official['type'] === 'exact') {
+                        $categories = $resolver->categoriesFor($table, true);
+                        if (! in_array($official['names'][0], $categories, true)) {
+                            $message = 'Категория «'.$official['names'][0].'» есть в номенклатуре. В выбранном источнике по ней нет доступных строк за всю историю.';
+
+                            return $this->success(['table' => $table, 'catalog_answer' => true, 'status' => 'no_data',
+                                'rows' => [], 'row_count' => 0, 'conclusion' => $message], $message);
+                        }
+                        $match = $official;
+                    }
+                }
+                $selected = $match['names'];
+                $source = 'category';
+            } else {
+                $selected = array_values(array_intersect($map[$match['names'][0]], $categories));
+                $source = 'department';
+            }
+            if ($match['type'] === 'missing' && AccessScope::active()->isRestricted()) {
+                return $this->error('Не удалось подтвердить название в пределах вашего доступа. Проверьте название и доступ к данным.', 'category_scope');
+            }
+            if (! $department && $match['type'] === 'family' && count($selected) > 1) {
+                $match['type'] = 'ambiguous';
+            }
+            if ($match['type'] === 'ambiguous' || $selected === []) {
+                $reason = match (true) {
+                    $match['type'] === 'ambiguous' => 'Подходит несколько названий. Какое выбрать — '.implode(', ', array_slice($match['names'], 0, 6)).'?',
+                    $source === 'department' => 'Для отдела не удалось подтвердить категории в доступных данных. Уточните категорию товара.',
+                    default => 'Не удалось однозначно сопоставить «'.$name.'» с доступными отделами и категориями. Уточните название или укажите пример товара.',
+                };
+
+                return $this->success(['catalog_answer' => true, 'status' => 'needs_clarification', 'conclusion' => $reason], $reason);
+            }
+
+            $alreadyFiltered = count($selected) === 1 && in_array(['column' => 'category', 'operator' => 'eq', 'value' => $selected[0]], $arguments['filters'] ?? [], true);
+            if (! $alreadyFiltered) {
+                $arguments['filters'][] = ['column' => 'category', 'operator' => 'in', 'value' => $selected];
+            }
+            $result = $this->executePivot($arguments);
+            if (! ($result['success'] ?? false) || ! isset($result['data']['conclusion']) || ! empty($result['data']['filter_value_not_found'])) {
+                return $result;
+            }
+            $scope = match (true) {
+                $source === 'department' => 'Отдел «'.$match['names'][0].'» по справочнику.',
+                $department => 'Состав отдела «'.$name.'» не подтверждён. Использованы близкие по смыслу категории.',
+                $match['type'] === 'family' => 'По запросу «'.$name.'» найдены близкие категории. Расчёт охватывает только их.',
+                $match['type'] === 'variant' => 'Запрос «'.$name.'» сопоставлен с названием в справочнике.',
+                default => '',
+            };
+            $list = implode(', ', array_map(static fn (string $item): string => '«'.$item.'»', array_slice($selected, 0, 5)));
+            $note = trim($scope.' '.(count($selected) === 1 ? 'Категория' : 'Категории').' в расчёте — '.$list
+                .(count($selected) > 5 ? ' и ещё '.(count($selected) - 5) : '').'.');
+            $result['data']['catalog_answer'] = true;
+            if (($match['type'] === 'family' || ($department && $source !== 'department')) && ! empty($result['data']['rows'])) {
+                $result['data']['status'] = 'partial';
+            }
+            $result['data']['catalog_selection'] = ['requested' => $name, 'source' => $source, 'categories' => $selected,
+                'count' => count($selected), 'remaining' => max(0, count($selected) - 5)];
+            $result['data']['conclusion'] = $note."\n\n".$result['data']['conclusion'];
+
+            return $result;
+        });
+    }
+
+    /**
+     * @param  array<string,bool>  $options
+     * @param  array<string,mixed>|null  $requested
+     * @return array<string,mixed>
+     */
+    private function productRanking(PivotSpec $spec, array $options, ?array $requested): array
+    {
+        $primary = $spec->measures[0];
+        if ($spec->table !== 'sales' || $spec->dimensions !== ['sku'] || $spec->period === null
+            || ! in_array($primary, ['orders_count', 'margin', 'revenue'], true)
+            || array_diff($spec->measures, ['orders_count', 'revenue', 'margin']) !== []
+            || array_diff(['orders_count', 'revenue'], $spec->measures) !== [] || $spec->materiality !== []) {
+            return $this->error('Уточните показатель и группировку рейтинга.', 'invalid_arguments');
+        }
+
+        $direction = $spec->orderDirection === 'asc' ? 'ASC' : 'DESC';
+        $limit = $spec->limit;
+        $columns = implode(', ', array_map(fn (string $key): string => $this->schema->measureExpression('sales', $key).' AS m_'.$key, $spec->measures));
+        $table = $this->schema->qualifiedName('sales');
+        $where = $this->compiler->compileWhere('sales', $spec->period, $spec->filters);
+        $other = ! empty($options['both']) ? " OR place > population - toInt64($limit)" : '';
+        $cap = $limit * ($other === '' ? 1 : 2);
+        $sql = "SELECT * FROM (
+                    SELECT *, row_number() OVER (ORDER BY m_$primary $direction, sku, item_name) AS place,
+                        toInt64(count() OVER ()) AS population, count() OVER (PARTITION BY m_$primary) AS tied
+                    FROM (
+                        SELECT sku, argMax(product_name, tuple(date, product_name)) AS item_name, $columns
+                        FROM $table WHERE $where GROUP BY sku, if(sku = '', product_name, '')
+                    )
+                ) WHERE place <= $limit$other ORDER BY place LIMIT $cap";
+        $result = $this->fetch($sql);
+        if ($result === []) {
+            return $this->diagnoseEmptySelection($spec);
+        }
+        $quality = $this->withDataChecks(['row_count' => count($result)], $spec, false);
+        $warnings = array_filter($quality['data_checks'] ?? [], static fn (array $check): bool => $check['status'] !== DataChecks::PASS);
+        $total = (int) $result[0]['population'];
+        $format = static fn (float $n): string => number_format($n, 2, ',', ' ').Currency::suffix();
+        $rows = [];
+        $lines = [];
+        $both = $other !== '';
+        $low = null;
+        $extreme = $result[array_key_last($result)];
+        if ($both && count($result) > $limit) {
+            $result = [...array_slice($result, 0, $limit), ...array_reverse(array_slice($result, $limit))];
+        }
+        foreach ($result as $item) {
+            $position = (int) $item['place'];
+            $tail = $position > $limit;
+            if ($position === 1 || ($tail && $low === null)) {
+                $lines[] = $tail === ($direction === 'DESC') ? '**Нижняя часть рейтинга**' : '**Лидеры**';
+            }
+            $label = trim((string) $item['item_name']) ?: 'Без названия';
+            if ((string) $item['sku'] !== '') {
+                $label .= ' ('.$item['sku'].')';
+            }
+            $row = ['product_name' => $label, 'sku' => (string) $item['sku']];
+            foreach ($spec->measures as $key) {
+                $row[$key] = $key === 'orders_count' ? (int) $item['m_'.$key] : Metrics::round((float) $item['m_'.$key], 2);
+            }
+            $rows[] = $row;
+            if ($low === null && ($tail || $direction === 'ASC')) {
+                $low = $row;
+            }
+            $lines[] = '• '.$label.' — чеков '.number_format($row['orders_count'], 0, ',', ' ').', выручка '.$format($row['revenue'])
+                .(isset($row['margin']) ? ', маржа '.$format($row['margin']) : '').'.';
+        }
+        $criterion = match ($primary) {
+            'revenue' => 'по выручке',
+            'margin' => 'по марже',
+            default => 'по частоте покупок (числу разных чеков с товаром)',
+        };
+        $text = "Сравнение $criterion. Товаров с продажами за период — $total. При равенстве показателя порядок определяется артикулом и названием.";
+        $text .= "\n\n".implode("\n", $lines);
+        $gap = Metrics::round(abs((float) $result[0]['m_'.$primary] - (float) $extreme['m_'.$primary]), 2);
+        if ($both && $total > 1) {
+            $text .= "\n\nРазница между крайними позициями — ".($primary === 'orders_count' ? number_format($gap, 0, ',', ' ').' чеков' : $format($gap)).'.';
+        }
+        $ties = (int) $extreme['tied'];
+        if ($ties > 1) {
+            $text .= " Число товаров с тем же значением, что у нижней границы выборки, — $ties.";
+        }
+        if ($warnings !== []) {
+            $notices = array_map(static fn (array $check): string => ! empty($check['facts']['unverified'])
+                ? 'Источник не ответил при проверке качества данных.'
+                : $check['detail'], $warnings);
+            $text = 'Рейтинг предварительный. '.implode(' ', $notices)."\n\n".$text;
+            if (! empty($options['advice'])) {
+                $text .= "\n\nДо проверки исходных данных использовать этот рейтинг для изменения цен или ассортимента нельзя.";
+            }
+        } elseif (! empty($options['advice'])) {
+            $text .= "\n\n**Что проверить**\n";
+            if ($low !== null && $gap > 0) {
+                $text .= 'Для «'.$low['product_name'].'» проверьте наличие на полке и дни поставок. Если товар был доступен, сравните цену и выкладку с лидером в той же категории. Протестируйте изменение выкладки в сопоставимых магазинах и сравните число чеков и выручку за равные периоды.';
+            } else {
+                $text .= 'Проверьте наличие и выкладку перед изменением цены. Для проверки эффекта сравните число чеков и выручку за равные периоды.';
+            }
+            $text .= ' По одним продажам нельзя установить причину слабого спроса. Товары без продаж в этот рейтинг не входят.';
+        }
+
+        $data = ['table' => 'sales', 'dimensions' => ['product_name', 'sku'], 'label_column' => 'product_name', 'measures' => $this->describeMeasures($spec),
+            'rows' => $rows, 'row_count' => count($rows), 'rows_in_selection' => $total, 'truncated' => $total > count($rows),
+            'order_by' => $primary, 'order_direction' => $spec->orderDirection, 'catalog_answer' => true, 'difference' => $gap,
+            'tied_count' => $ties, 'conclusion' => $text] + $quality + $this->sourceMeta($spec->period);
+        if ($warnings !== []) {
+            $data['status'] = 'partial';
+            $data['conclusion_is_fact'] = false;
+        }
+        if ($requested !== null && ($requested['start'] !== $spec->period['start'] || $requested['end'] !== $spec->period['end'])) {
+            $data['requested_period'] = $requested;
+            $data['period_warning'] = 'Период загружен частично. Рейтинг рассчитан за доступные даты.';
+        }
+
+        return $this->success($data, 'Сравнение товаров с продажами');
+    }
+
+    /**
+     * @param  array<string,mixed>  $arguments
+     * @return array<string,mixed>
+     */
+    private function namedProduct(array $arguments, string $table, string $name): array
+    {
+        $from = $this->schema->qualifiedName($table);
+        $scope = AccessScope::andCondition($table);
+        $literal = SqlEscaper::literal(str_replace('ё', 'е', mb_strtolower(trim($name))));
+        $normalized = "replaceAll(lowerUTF8(trim(product_name)), 'ё', 'е')";
+        $rows = $this->fetch("SELECT DISTINCT product_name AS value FROM $from WHERE $normalized = $literal$scope ORDER BY value LIMIT 32");
+        $exact = $rows !== [];
+        if (! $exact && mb_strlen($name) >= 6) {
+            $rows = $this->fetch("SELECT DISTINCT product_name AS value FROM $from WHERE abs(toInt64(lengthUTF8(product_name)) - toInt64(lengthUTF8($literal))) <= 1$scope
+                AND editDistanceUTF8($normalized, $literal) <= 2 ORDER BY value LIMIT 32");
+        }
+        $candidates = array_column($rows, 'value');
+        $chosen = $exact ? $candidates : array_values(array_filter($candidates, static function (string $candidate) use ($name): bool {
+            return CatalogMatcher::spellingVariant($name, $candidate);
+        }));
+        if ((! $exact && count($chosen) !== 1) || count($rows) >= 32) {
+            $message = $candidates === []
+                ? 'Не удалось подтвердить полное название товара «'.$name.'». Уточните артикул или название с упаковкой.'
+                : 'Нужен точный товар. Какой артикул или вариант упаковки выбрать? Близкие названия — '.implode(', ', array_slice($candidates, 0, 4)).'.';
+
+            return $this->success(['catalog_answer' => true, 'status' => 'needs_clarification', 'conclusion' => $message], $message);
+        }
+        $arguments['filters'][] = ['column' => 'product_name', 'operator' => 'in', 'value' => $chosen];
+        $result = $this->executePivot($arguments);
+        if (($result['success'] ?? false) && isset($result['data']['conclusion'])) {
+            $result['data']['catalog_answer'] = true;
+            $result['data']['catalog_selection'] = ['source' => 'product', 'requested' => $name, 'products' => $chosen];
+            $note = $exact ? 'Товар по справочнику' : 'Исправлено написание «'.$name.'». Найден товар';
+            $result['data']['conclusion'] = $note.' — «'.implode('», «', $chosen).'».'."\n\n".$result['data']['conclusion'];
+        }
+
+        return $result;
     }
 }

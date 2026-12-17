@@ -17,7 +17,7 @@ use App\Services\Analytics\AnalyticsSchema;
 final readonly class AnalyticsFilter
 {
     public const OPERATORS = [
-        'eq', 'ne', 'in', 'not_in', 'contains', 'word_starts', 'words_start', 'starts_with', 'ends_with',
+        'eq', 'ne', 'in', 'not_in', 'contains', 'word_starts', 'words_start', 'not_word_starts', 'not_words_start', 'starts_with', 'ends_with',
         'gt', 'gte', 'lt', 'lte', 'between',
     ];
 
@@ -61,7 +61,17 @@ final readonly class AnalyticsFilter
      * кавычки и объём («Виски «Виноградник» 0,5 л»), и подстрокой такую
      * пару не поймать вовсе.
      */
-    private const STRING_OPERATORS = ['eq', 'ne', 'in', 'not_in', 'contains', 'word_starts', 'words_start', 'starts_with', 'ends_with'];
+    private const STRING_OPERATORS = ['eq', 'ne', 'in', 'not_in', 'contains', 'word_starts', 'words_start', 'not_word_starts', 'not_words_start', 'starts_with', 'ends_with'];
+
+    /**
+     * `not_word_starts` и `not_words_start` — отрицательные отборы по началу слова («без табака», «без сока яблочного»).
+     *
+     * `not_word_starts` исключает наименование, в котором ХОТЬ ОДНО из названных слов начинает слово: «без табака и лимонада»
+     * убирает и табак, и лимонад. `not_words_start` исключает наименование, содержащее ВСЕ названные слова (с начала слова,
+     * в любом порядке): «без сока яблочного» не убирает ни другой сок, ни яблоки. Правило границы слова общее с `word_starts`
+     * (WordStart), отбор ставится в том же месте и под той же областью доступа, что и остальные.
+     */
+    private const NEGATIVE_WORD_OPERATORS = ['not_word_starts', 'not_words_start'];
 
     /**
      * Операторы, применимые к числам и датам.
@@ -179,6 +189,13 @@ final readonly class AnalyticsFilter
         if ($operator === 'words_start' && count($values) < 2) {
             throw InvalidAnalyticsQueryException::invalidFilter(sprintf(
                 'оператор words_start по «%s» требует не менее двух слов (для одного используйте word_starts)',
+                $column,
+            ));
+        }
+
+        if ($operator === 'not_words_start' && count($values) < 2) {
+            throw InvalidAnalyticsQueryException::invalidFilter(sprintf(
+                'оператор not_words_start по «%s» требует не менее двух слов (для одного используйте not_word_starts)',
                 $column,
             ));
         }

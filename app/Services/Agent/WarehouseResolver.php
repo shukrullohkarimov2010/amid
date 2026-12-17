@@ -44,7 +44,7 @@ final class WarehouseResolver
      *
      * @var list<string>
      */
-    private const BEFORE_CITY = ['в', 'во', 'по', 'для', 'из', 'на', 'у', 'около', 'под'];
+    private const BEFORE_CITY = ['в', 'во', 'по', 'для', 'из', 'на', 'у', 'около', 'под', 'только', 'лишь', 'именно', 'теперь', 'а', 'и'];
 
     public function __construct(
         private readonly KnowsTheAssortment $assortment,
@@ -71,7 +71,8 @@ final class WarehouseResolver
             return $none;
         }
 
-        $tokens = PlaceMatcher::tokens($question);
+        $question = mb_strtolower($question);
+        $tokens = PlaceMatcher::tokens(str_replace(array_map('mb_strtolower', $this->explicitStoreNames($question, $stores)), ' ', $question));
         $shops = array_values(array_filter($stores, static fn (array $store): bool => ! $store['is_distribution_center']));
 
         $cities = [];
@@ -231,6 +232,7 @@ final class WarehouseResolver
     public function formatWords(): array
     {
         $formats = array_column(array_filter($this->stores?->stores() ?? [], static fn (array $store): bool => ! $store['is_distribution_center']), 'format');
+        $formats = array_filter(array_map('trim', $formats), static fn (string $format): bool => $format !== '');
 
         if ($formats !== []) {
             return array_values(array_unique($formats));
@@ -273,7 +275,8 @@ final class WarehouseResolver
             return null;
         }
 
-        $tokens = PlaceMatcher::tokens($question);
+        $question = mb_strtolower($question);
+        $tokens = PlaceMatcher::tokens(str_replace(array_map('mb_strtolower', $this->explicitStoreNames($question, $stores)), ' ', $question));
         $shops = array_values(array_filter($stores, static fn (array $store): bool => ! $store['is_distribution_center']));
 
         $cities = [];
@@ -343,6 +346,9 @@ final class WarehouseResolver
         }
 
         $q = self::withNumberedStores(mb_strtolower($question));
+        if ($this->stores !== null && preg_match('/[«“"]|\b(?:магазин|склад|филиал|точк|гипермаркет|супермаркет|экспресс)/u', $q)) {
+            $warehouses = array_unique([...$warehouses, ...$this->explicitStoreNames($q, $this->stores->stores())]);
+        }
         $words = self::questionWords($q);
         $mentionsAPlace = preg_match('/(?<![\p{L}])(?:склад|магазин|гипермаркет|рц|точк|филиал|подразделен)\p{L}*/u', $q) === 1;
 
@@ -360,15 +366,15 @@ final class WarehouseResolver
         foreach ($warehouses as $name) {
             $full = mb_strtolower($name);
 
-            if (mb_strpos($q, $full) !== false) {
+            if ($this->fullNamePosition($q, $full) !== null) {
                 array_push($covered, ...(preg_split('/[^\p{L}\d]+/u', $full, -1, PREG_SPLIT_NO_EMPTY) ?: []));
             }
         }
 
         foreach ($warehouses as $name) {
             $full = mb_strtolower($name);
-            $position = mb_strpos($q, $full);
-            if ($position !== false) {
+            $position = $this->fullNamePosition($q, $full);
+            if ($position !== null) {
                 $found[$position] = $name;
 
                 continue;
@@ -821,6 +827,90 @@ final class WarehouseResolver
     }
 
     /**
+     * Слова района из скобок как последовательность букв и чисел: «Ф4 Душанбе7км» → [ф, 4, душанбе, 7, км].
+     *
+     * Берутся только названия с настоящим словом (от четырёх букв): одно число микрорайона («31 мкр.») магазин не называет.
+     * Вторая последовательность — без ведущего «ф4» (буква и число), которое пользователь часто не пишет.
+     *
+     * @return list<list<string>>
+     */
+    private static function districtSequences(string $name): array
+    {
+        if (preg_match('/\(([^)]*)\)/u', $name, $match) !== 1) {
+            return [];
+        }
+
+        $tokens = array_values(array_filter(self::wordsOf(mb_strtolower($match[1])), static fn (string $token): bool => ! in_array($token, self::GENERIC, true)));
+        $hasWord = static fn (array $list): bool => array_filter($list, static fn (string $token): bool => preg_match('/^\p{L}{4,}$/u', $token) === 1) !== [];
+
+        if (count($tokens) < 2 || ! $hasWord($tokens)) {
+            return [];
+        }
+
+        $sequences = [$tokens];
+
+        if (count($tokens) >= 4 && preg_match('/^\p{L}$/u', $tokens[0]) === 1 && ctype_digit($tokens[1]) && $hasWord(array_slice($tokens, 2))) {
+            $sequences[] = array_slice($tokens, 2);
+        }
+
+        return $sequences;
+    }
+
+    /**
+     * Позиция, с которой слова вопроса подряд дают эту последовательность; слово из букв может стоять в падеже.
+     *
+     * @param  list<string>  $words
+     * @param  list<string>  $sequence
+     */
+    private static function sequenceAt(array $words, array $sequence): ?int
+    {
+        for ($start = 0; $start + count($sequence) <= count($words); $start++) {
+            foreach ($sequence as $offset => $token) {
+                $word = $words[$start + $offset];
+
+                if ($word === $token) {
+                    continue;
+                }
+
+                if (preg_match('/^\p{L}{5,}$/u', $token) === 1 && mb_strlen($word) <= mb_strlen($token) + 3 && str_starts_with($word, mb_substr($token, 0, mb_strlen($token) - 2))) {
+                    continue;
+                }
+
+                continue 2;
+            }
+
+            return $start;
+        }
+
+        return null;
+    }
+
+    /**
+     * Магазины, названные этим словом района («Спутник» → «Магазин Амид- 8 (Спутник)»).
+     *
+     * Нужно, когда слово совпало и с названием товара: тогда оно не принимается за магазин само, но отказ «нет ни товара,
+     * ни категории» про слово, которым называют магазин, ложен.
+     *
+     * @return list<string>
+     */
+    public function storesNicknamed(string $word): array
+    {
+        $word = mb_strtolower(trim($word));
+
+        if ($word === '') {
+            return [];
+        }
+
+        try {
+            $warehouses = $this->assortment->warehouses();
+        } catch (DataSourceUnavailableException) {
+            return [];
+        }
+
+        return array_values(array_filter($warehouses, static fn (string $name): bool => in_array($word, self::nicknameTokens($name), true)));
+    }
+
+    /**
      * Слова района в скобках, по которым магазин называют: длинные, из одних букв, не общие.
      *
      * @return list<string>
@@ -834,9 +924,20 @@ final class WarehouseResolver
         // «ДушанбеЦУМ» называет и «душанбецум», и «Душанбе»: слитное написание разделяется по заглавной букве.
         $split = (string) preg_replace('/(?<=\p{Ll})(?=\p{Lu})/u', ' ', $match[1]);
 
+        // Аббревиатура из заглавных («ХГУ», «СЭС», «ЦУМ») короче пяти букв, но магазин называют ею же.
+        $acronyms = array_map(
+            'mb_strtolower',
+            array_filter(
+                preg_split('/[^\p{L}]+/u', $split, -1, PREG_SPLIT_NO_EMPTY) ?: [],
+                static fn (string $word): bool => mb_strlen($word) >= 3 && preg_match('/^\p{Lu}+$/u', $word) === 1,
+            ),
+        );
+
         return array_values(array_filter(
             array_unique([...self::wordsOf(mb_strtolower($match[1])), ...self::wordsOf(mb_strtolower($split))]),
-            static fn (string $token): bool => mb_strlen($token) >= 5 && preg_match('/^\p{L}+$/u', $token) === 1 && ! in_array($token, self::GENERIC, true),
+            static fn (string $token): bool => (mb_strlen($token) >= 5 || in_array($token, $acronyms, true))
+                && preg_match('/^\p{L}+$/u', $token) === 1
+                && ! in_array($token, self::GENERIC, true),
         ));
     }
 
@@ -855,6 +956,22 @@ final class WarehouseResolver
      */
     private function namedByNickname(string $name, array $words, array $warehouses, bool $mentionsAPlace): ?int
     {
+        // Район с числом («Исфара1», «Исфара2», «Душанбе7км»): по буквам такие магазины неразличимы, различает число, а слова
+        // вопроса режутся на буквы и цифры так же, как слова названия. Последовательность из скобок ищется в вопросе подряд.
+        foreach (self::districtSequences($name) as $sequence) {
+            $owners = array_filter($warehouses, static fn (string $other): bool => in_array($sequence, self::districtSequences($other), true));
+
+            if (count($owners) !== 1) {
+                continue;
+            }
+
+            $at = self::sequenceAt($words, $sequence);
+
+            if ($at !== null) {
+                return $at;
+            }
+        }
+
         foreach (self::nicknameTokens($name) as $token) {
             $owners = array_filter($warehouses, static fn (string $other): bool => in_array($token, [...self::wordsOf(mb_strtolower($other)), ...self::nicknameTokens($other)], true));
 
@@ -964,6 +1081,10 @@ final class WarehouseResolver
         $stem = $length >= 6 ? mb_substr($token, 0, $length - 2) : ($length >= 4 ? mb_substr($token, 0, $length - 1) : $token);
 
         foreach ($words as $index => $word) {
+            if (ctype_digit($token) && $word !== $token) {
+                continue;
+            }
+
             if (! str_starts_with($word, $stem)) {
                 continue;
             }
@@ -977,5 +1098,39 @@ final class WarehouseResolver
         }
 
         return null;
+    }
+
+    /**
+     * @param  list<array{name:string}>  $stores
+     * @return list<string>
+     */
+    private function explicitStoreNames(string $question, array $stores): array
+    {
+        $names = [];
+        foreach ($stores as $store) {
+            $name = mb_strtolower($store['name']);
+            if (! str_contains($question, $name) || $name === '') {
+                continue;
+            }
+            $literal = preg_quote($name, '/');
+            if (preg_match('/\b(?:магазин|филиал|склад|точк|гипермаркет|супермаркет)\p{L}*\s+[«“"]'.$literal.'[»”"]/u', $question)
+                || (str_contains($name, ' ') && $this->fullNamePosition($question, $name) !== null)) {
+                $names[] = $store['name'];
+            }
+        }
+
+        return $names;
+    }
+
+    private function fullNamePosition(string $question, string $name): ?int
+    {
+        if ($name === '' || ! str_contains($question, $name)
+            || ! preg_match('/(?<![\p{L}\d])'.preg_quote($name, '/').'(?![\p{L}\d])/u', $question, $match, PREG_OFFSET_CAPTURE)) {
+            return null;
+        }
+
+        // Позиция — номер слова, как у остальных способов найти магазин: порядок названий в вопросе (кто делимое, кто
+        // делитель в «во сколько раз») определяется общей сортировкой, и символы вперемешку со словами её ломали.
+        return count(self::wordsOf(substr($question, 0, $match[0][1])));
     }
 }

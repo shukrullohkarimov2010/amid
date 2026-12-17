@@ -383,17 +383,6 @@ final class StoreDirectoryTool extends AnalyticsBaseTool
             config('services.clickhouse.database', 'analytics'),
         ));
 
-        if ($rows === []) {
-            return $this->success(
-                [
-                    'found' => false,
-                    'conclusion' => 'Справочник отделов из обменной базы не загружен. Отделы с их '
-                        .'категориями можно узнать у 1С — это другой источник; ничего не придумывай.',
-                ],
-                'Справочник отделов пуст',
-            );
-        }
-
         // Состав отделов — карта «отдел → категория», собранная выгрузкой. Её может не быть:
         // тогда отделы называются без состава, и об этом сказано прямо.
         $composition = [];
@@ -405,8 +394,21 @@ final class StoreDirectoryTool extends AnalyticsBaseTool
             )) as $row) {
                 $composition[(string) $row['department']][] = (string) $row['category'];
             }
-        } catch (\Throwable) {
+        } catch (\Throwable $exception) {
+            if ($rows === []) {
+                throw $exception;
+            }
             $composition = [];
+        }
+
+        if ($rows === []) {
+            $names = array_values(array_filter(array_keys($composition), static fn (string $name): bool => trim($name) !== ''));
+            $message = $names === []
+                ? 'В витрине не заполнены справочник отделов и связи отделов с категориями. Точное число отделов магазина определить нельзя. Могу показать категории, по которым есть продажи.'
+                : 'В карте категорий встречается отделов — '.count($names).'. Это число по всей доступной карте. Состав конкретного магазина по ней определить нельзя.';
+
+            return $this->success(['catalog_answer' => true, 'status' => $names === [] ? 'data_gap' : 'partial',
+                'mapped_count' => $names === [] ? null : count($names), 'conclusion' => $message], $message);
         }
 
         return $this->success(

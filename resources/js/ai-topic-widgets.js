@@ -51,6 +51,21 @@ function kpiDelta(spec) {
         box.append(el('div', 'ai-kpi-caption', spec.caption));
     }
 
+    // Результат движка причин: база сравнения, значимость и что проверить дальше приходят с сервера готовыми.
+    if (spec.basis_value !== undefined && spec.basis_value !== null) {
+        box.append(el('div', 'ai-kpi-caption', `База: ${amount(spec.basis_value, spec.unit)}`));
+    }
+
+    if (spec.significant === false) {
+        box.append(el('div', 'ai-kpi-caption', 'Изменение итога в пределах обычных колебаний.'));
+    }
+
+    if (Array.isArray(spec.next_checks) && spec.next_checks.length) {
+        const list = el('ul', 'ai-evidence-list');
+        spec.next_checks.forEach((text) => list.append(el('li', null, text)));
+        box.append(el('div', 'ai-kpi-caption', 'Что проверить дальше:'), list);
+    }
+
     return box;
 }
 

@@ -8,6 +8,7 @@ use App\DTO\Agent\QueryPlan;
 use App\DTO\ToolCall;
 use App\Services\Agent\DerivedArithmetic;
 use App\Services\Agent\IntentClassifier;
+use App\Services\Agent\LanguageDetector;
 use App\Services\Agent\PolicyRefusals;
 use App\Services\Agent\QueryPlanner;
 use App\Services\Agent\SubjectResolver;
@@ -175,14 +176,20 @@ final class AuditOfFiftyFiveQuestionsRepairsTest extends TestCase
         $this->assertSame(['a' => 567_530_026.89, 'b' => 15.0], $derived['values']);
     }
 
-    public function test_a_question_written_in_latin_letters_is_answered_with_the_language_rule(): void
+    /**
+     * Решение 2026-12-08 «только русский» отменено указанием D-003 (русский, таджикский, английский): вопрос на латинице
+     * языкового отказа больше не получает — его читает разбор, а отвечает чат на языке вопроса. Было: NOT_RUSSIAN.
+     */
+    public function test_a_question_written_in_latin_letters_is_no_longer_refused_for_its_language(): void
     {
         $rules = new PolicyRefusals;
 
-        $this->assertSame(PolicyRefusals::NOT_RUSSIAN, $rules->reply('what is the total revenue for September 2026'));
-        $this->assertSame(PolicyRefusals::NOT_RUSSIAN, $rules->reply('vyruchka za sentyabr 2026'));
+        $this->assertNull($rules->reply('what is the total revenue for September 2026'));
+        $this->assertNull($rules->reply('vyruchka za sentyabr 2026'));
         $this->assertNull($rules->reply('выручка за сентябрь 2026'));
         $this->assertNull($rules->reply('сколько продано товара KOLA в сентябре'), 'Латинское название внутри русского вопроса — не другой язык.');
+        $this->assertSame('en', (new LanguageDetector)->detect('what is the total revenue for September 2026'));
+        $this->assertSame('ru', (new LanguageDetector)->detect('сколько продано товара KOLA в сентябре'));
     }
 
     public function test_a_request_for_sql_and_the_weather_are_refused_by_rule(): void

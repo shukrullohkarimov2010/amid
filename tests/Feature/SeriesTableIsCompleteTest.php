@@ -15,6 +15,19 @@ use Tests\TestCase;
  */
 final class SeriesTableIsCompleteTest extends TestCase
 {
+    public function test_a_page_reports_its_size_and_preserves_zero_values(): void
+    {
+        $call = new ToolCall('1', 'run_pivot_query', ['list_page' => true], ['success' => true, 'data' => [
+            'dimensions' => ['category'], 'measures' => ['revenue' => ['unit' => '']],
+            'rows' => [['category' => 'Тесто', 'revenue' => 17.5], ['category' => 'Соусы', 'revenue' => 0]],
+            'rows_in_selection' => 37, 'truncated' => true,
+        ]]);
+        $agent = app(AgentService::class);
+        $answer = (new ReflectionClass($agent))->getMethod('withCompleteList')->invoke($agent, 'Выручка', [$call]);
+        $this->assertStringContainsString('Показано 2 из 37', $answer);
+        $this->assertStringContainsString('Соусы — 0', $answer);
+    }
+
     private function trendCall(bool $success = true): ToolCall
     {
         return new ToolCall('1', 'analyze_trend', [], [
@@ -33,13 +46,41 @@ final class SeriesTableIsCompleteTest extends TestCase
         ]);
     }
 
-    private function complete(string $answer, ToolCall $call): string
+    private function complete(string $answer, ToolCall $call, string $query = ''): string
     {
         $agent = app(AgentService::class);
         $method = (new ReflectionClass($agent))->getMethod('withCompleteSeries');
         $method->setAccessible(true);
 
-        return (string) $method->invoke($agent, $answer, [$call]);
+        return (string) $method->invoke($agent, $answer, [$call], $query);
+    }
+
+    public function test_monthly_breakdown_includes_the_first_partial_month_omitted_from_prose(): void
+    {
+        $call = new ToolCall('1', 'analyze_trend', [], ['success' => true, 'data' => [
+            'grain' => 'month',
+            'measure_label' => 'Выручка',
+            'points' => [
+                ['period' => '2026-09-01', 'value' => 81559959.94],
+                ['period' => '2026-10-01', 'value' => 111891331.62],
+            ],
+            'summary' => ['partial_periods' => ['2026-09-01']],
+        ]]);
+        $query = 'Как менялась выручка всех магазинов по месяцам в базе?';
+        $text = 'В октябре выручка составила 111 891 331,62.';
+        $result = $this->complete($text, $call, $query);
+        $this->assertStringContainsString('| сентябрь 2026 (неполный) | 81 559 959,94 |', $result);
+        $this->assertSame($result, $this->complete($result, $call, $query));
+        $pivot = new ToolCall('2', 'run_pivot_query', [], ['success' => true, 'data' => [
+            'dimensions' => ['month'],
+            'measures' => ['revenue' => ['label' => 'Выручка']],
+            'rows' => [
+                ['month' => '2026-10-01', 'revenue' => 111891331.62],
+                ['month' => '2026-09-01', 'revenue' => 81559959.94],
+            ],
+            'partial_labels' => ['2026-09-01'],
+        ]]);
+        $this->assertSame($result, $this->complete($text, $pivot, $query));
     }
 
     public function test_a_table_that_lost_weeks_is_followed_by_the_full_series(): void

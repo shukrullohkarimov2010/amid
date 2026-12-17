@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace App\Support;
 
+use App\Services\Analytics\AnalyticsSchema;
+use App\Services\Analytics\SemanticLayer;
+
 /**
  * Что в строке данных является величиной и что из этого можно складывать.
  *
@@ -49,7 +52,7 @@ final class Measures
     public const MONEY = [
         'price', 'unit_cost', 'avg_price', 'revenue', 'cost', 'profit', 'margin', 'amount',
         'stock_value', 'dead_stock_value', 'sold_revenue', 'average_check',
-        'average_check_with', 'average_check_without', 'uplift', 'check_from', 'check_to',
+        'median_check', 'average_check_with', 'average_check_without', 'uplift', 'check_from', 'check_to',
         'min_price', 'max_price', 'max_order',
         'writeoff_amount', 'average_unit_cost', 'min_unit_cost', 'max_unit_cost',
         // Закупки, поступления, возвраты, расчёты с поставщиками, перемещения, пересчёты: без них сумма на графике шла без валюты, как количество.
@@ -57,6 +60,8 @@ final class Measures
         'accrued_amount', 'repaid_amount', 'debt_change', 'amount_book', 'amount_fact', 'amount_difference', 'shortage_amount', 'surplus_amount',
         // Главная книга, оплаты контрагентам и договоры.
         'ledger_amount', 'ledger_revenue', 'ledger_cost_of_sales', 'ledger_gross_profit', 'payment_amount', 'settlement_amount', 'vat', 'paid_amount', 'paid_vat', 'contracts_amount',
+        // Денежные показатели регистров поставок, карт и расчётов (единица в схеме — валюта).
+        'to_pay', 'to_receive', 'retail_amount', 'sales_amount', 'returns_amount', 'incoming_amount', 'outgoing_amount', 'delivery_amount', 'discount_sales',
     ];
 
     /**
@@ -122,6 +127,7 @@ final class Measures
         'unit_cost' => 'Себестоимость ед.',
         'avg_price' => 'Средняя цена',
         'average_price' => 'Средняя цена',
+        'average_line_price' => 'Средняя цена по строкам продажи',
         // Списания, история себестоимости и цен, движения по складам.
         'operation' => 'Вид списания',
         'reason' => 'Основание',
@@ -257,6 +263,8 @@ final class Measures
         'skus' => 'Товаров',
         // Анализ среднего чека, динамика и разбор свойств.
         'baskets' => 'Чеков',
+        'median_check' => 'Медианный чек',
+        'items_per_check' => 'Позиций в чеке',
         'check_from' => 'Чек от',
         'check_to' => 'Чек до',
         'revenue_share_percent' => 'Доля выручки, %',
@@ -394,6 +402,26 @@ final class Measures
         'average_hours' => 'Среднее время, ч',
         'median_hours' => 'Медианное время, ч',
         'p90_hours' => 'Время у 90 % заказов, ч',
+        // --- Регистры поставок, расчётов, карт и пересчётов (подписи совпадают с метками AnalyticsSchema) ---
+        'is_folder' => 'Папка',
+        'to_pay' => 'К оплате в движении',
+        'to_receive' => 'К поступлению в движении',
+        'retail_amount' => 'Розничная сумма',
+        'sales_amount' => 'Продажи по картам',
+        'returns_amount' => 'Возвраты по картам',
+        'records' => 'Записи регистра',
+        'incoming_amount' => 'Приход по регистру взаиморасчётов с клиентами',
+        'outgoing_amount' => 'Расход по регистру взаиморасчётов с клиентами',
+        'source_warehouse' => 'Склад-источник',
+        'delivery_amount' => 'Стоимость поставок в магазины',
+        'cards' => 'Карт в строке',
+        'discount_sales' => 'Продажи по дисконтным картам',
+        'to_acts' => 'К оформлению актами',
+        'to_orders' => 'К оформлению ордерами',
+        'last_receipt_date' => 'Последнее поступление',
+        'supplier_article' => 'Артикул поставщика',
+        'incoming_quantity' => 'Приход по регистру заказов поставщикам',
+        'outgoing_quantity' => 'Расход по регистру заказов поставщикам',
     ];
 
     /**
@@ -553,8 +581,19 @@ final class Measures
         return ! in_array($field, self::IDENTIFIERS, true) && is_numeric($value);
     }
 
-    /** Можно ли складывать это поле по строкам. */
-    public static function isAdditive(string $field): bool
+    /**
+     * Можно ли складывать это поле по строкам.
+     *
+     * Два источника, и оба вправе сказать «нет»: правило по имени поля (границы, средние, доли, отношения) и
+     * семантический слой, который знает, как поле получено. Счётчик уникальных (`orders_count`, `sku_count`)
+     * по имени «складывается», а по категориям — нет: чек с товарами трёх категорий входит в каждую, и сумма строк
+     * в 5 раз больше настоящего числа чеков (DATA-016). Слой отвечает только за поля, которые знает схема витрины;
+     * об остальных решает имя.
+     *
+     * @param  string|null  $dimension  колонка разреза (warehouse, category, date…), по которому складывают;
+     *                                  null — разрез неизвестен: поле должно складываться по любому разрезу, кроме времени
+     */
+    public static function isAdditive(string $field, ?string $dimension = null): bool
     {
         if (in_array($field, self::NOT_ADDITIVE, true)) {
             return false;
@@ -565,9 +604,26 @@ final class Measures
         // «Чек до» оставались «аддитивными», и плитка «Итого за период» показывала
         // сумму нижних границ четырёх групп чеков (9 095,80) — число, которого нет
         // ни в одной строке данных и которое читается как величина.
-        return preg_match(
+        if (preg_match(
             '/(?:^|_)(?:from|to|average|avg|median|mean|min|max|ratio|share|percent|rate|growth|delta|deviation|variation|score|index|rank|position|days|price|check)(?:$|_)|_per_|^check_|per_m2/u',
             $field,
-        ) !== 1;
+        ) === 1) {
+            return false;
+        }
+
+        return self::semanticLayerVerdict($field, $dimension) ?? true;
+    }
+
+    /**
+     * Ответ семантического слоя о сложении поля; null — слой поля не знает или недоступен.
+     */
+    private static function semanticLayerVerdict(string $field, ?string $dimension): ?bool
+    {
+        try {
+            return (new SemanticLayer(new AnalyticsSchema))->isAdditiveByName($field, $dimension === null ? null : [$dimension]);
+        } catch (\Throwable) {
+            // Без приложения (чистый unit-тест) слоя нет: остаётся правило по имени.
+            return null;
+        }
     }
 }

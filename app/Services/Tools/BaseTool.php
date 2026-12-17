@@ -7,6 +7,7 @@ namespace App\Services\Tools;
 use App\Contracts\ToolInterface;
 use App\DTO\ToolCallDefinition;
 use App\Models\User;
+use App\Services\Authorization\AccessScope;
 use App\Services\Authorization\CategoryScope;
 use App\Services\Authorization\RoleCategoryAccess;
 use App\Support\Currency;
@@ -70,7 +71,29 @@ abstract class BaseTool implements ToolInterface
             return false;
         }
 
+        // Пользователь, ограниченный магазинами (D-005): закрыт каждый инструмент данных, который не доказал, что ставит
+        // условие по магазину в каждое обращение к таблице. Как и с категориями — закрыто, пока не проверят.
+        if (
+            in_array($this->permission, ['module.analytics', 'module.nomenclature', 'module.warehouse'], true)
+            && ! $this->enforcesStoreScope()
+            && AccessScope::forUser($user)->limitsStores()
+        ) {
+            return false;
+        }
+
         return true;
+    }
+
+    /**
+     * Учитывает ли инструмент ограничение пользователя по магазинам (область `stores` в `AccessScope`).
+     *
+     * По умолчанию нет. Переопределяется на true только у инструмента, чьи запросы к витрине целиком идут через
+     * `QueryCompiler::compileWhere` или несут `AccessScope::andCondition`, а то, что их обошло бы, останавливает
+     * `AccessScope::assertScoped` в ClickHouseService; подтверждается тестом.
+     */
+    public function enforcesStoreScope(): bool
+    {
+        return false;
     }
 
     /**

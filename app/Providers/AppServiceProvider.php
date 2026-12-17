@@ -26,6 +26,7 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
+        $this->app->singleton(\App\Services\Analytics\SourceHealth::class);
         $this->app->bind(ProbesTheSqlSource::class, OneCMysqlProbe::class);
         $this->app->bind(GrantsReadAccess::class, MysqlReadGrantExecutor::class);
         $this->app->bind(DescribesColumnTypes::class, OneCMysqlProbe::class);

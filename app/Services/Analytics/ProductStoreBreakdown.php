@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Analytics;
 
-use App\Services\Authorization\CategoryScope;
+use App\Services\Authorization\AccessScope;
 use App\Services\Data\ClickHouseService;
 
 /**
@@ -43,13 +43,23 @@ final class ProductStoreBreakdown
      */
     public function for(string $product, string $start, string $end): array
     {
+        // Область доступа берётся у вошедшего пользователя запроса (и из действующего `run()`): окно детализации
+        // не покажет магазин или категорию, которых пользователь не видит, откуда бы его ни вызвали.
+        return AccessScope::run(AccessScope::forCurrentRequest(), fn (): array => $this->forScoped($product, $start, $end));
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function forScoped(string $product, string $start, string $end): array
+    {
         $table = $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
         $where = sprintf(
             'product_name = %s AND date >= %s AND date <= %s%s',
             SqlEscaper::literal($product),
             SqlEscaper::literal(SqlEscaper::date($start)),
             SqlEscaper::literal(SqlEscaper::date($end)),
-            CategoryScope::andCondition('category'),
+            AccessScope::andCondition(AnalyticsSchema::TABLE_SALES),
         );
 
         $rows = $this->clickHouse->readQuery(sprintf(

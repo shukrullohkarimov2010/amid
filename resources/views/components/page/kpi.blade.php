@@ -1,10 +1,32 @@
-@props(['label', 'value', 'hint' => null, 'icon' => null, 'delta' => null, 'tone' => 'neutral', 'spark' => null, 'sparkLabel' => 'Динамика по дням', 'muted' => false])
+@props(['label', 'value', 'hint' => null, 'icon' => null, 'delta' => null, 'tone' => 'neutral', 'spark' => null, 'sparkLabel' => 'Динамика по дням', 'muted' => false, 'accent' => null])
 
 {{--
     Показатель с динамикой. delta — готовая строка («+25% к вчера»), tone — смысл изменения:
     up — хорошо, down — плохо, neutral — без оценки. Смысл передаётся ещё и стрелкой, не только цветом.
     muted — приглушённый вид для «пока нет данных».
 --}}
+@if ($accent)
+    {{-- Оформление по макету: значок и подпись сверху, число слева, график справа. accent: green | blue | amber | violet. --}}
+    <article {{ $attributes->class(['kpi2', 'kpi2--'.$accent => $accent !== 'green', 'kpi2--muted' => $muted]) }}>
+        <div class="kpi2-top">
+            @if ($icon)
+                <span class="kpi2-icon"><x-page.icon :name="$icon" /></span>
+            @endif
+            <p class="kpi2-label">{{ $label }}</p>
+        </div>
+        <div class="kpi2-body">
+            <div class="min-w-0">
+                <p class="kpi2-value">{{ $value }}</p>
+                @if ($hint)
+                    <p class="kpi2-hint">{{ $hint }}</p>
+                @endif
+            </div>
+            @if ($spark)
+                <x-page.spark :values="$spark" :label="$sparkLabel" :accent="true" class="kpi2-spark" />
+            @endif
+        </div>
+    </article>
+@else
 <article {{ $attributes->class(['stat-card', 'g-kpi-muted' => $muted]) }}>
     <div class="flex items-start justify-between gap-3">
         <p class="stat-label">{{ $label }}</p>
@@ -32,3 +54,4 @@
         <p class="mt-2 text-sm text-graphite-600">{{ $hint }}</p>
     @endif
 </article>
+@endif

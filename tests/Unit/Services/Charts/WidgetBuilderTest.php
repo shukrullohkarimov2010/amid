@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Unit\Services\Charts;
 
 use App\DTO\ToolCall;
+use App\Services\Charts\ChartSpecBuilder;
 use App\Services\Charts\WidgetBuilder;
 use PHPUnit\Framework\TestCase;
 
@@ -17,6 +18,20 @@ use PHPUnit\Framework\TestCase;
  */
 class WidgetBuilderTest extends TestCase
 {
+    public function test_calculated_shares_and_zero_checks_survive_widget_assembly(): void
+    {
+        $builder = new WidgetBuilder;
+        $call = static fn (array $data): ToolCall => new ToolCall(id: 'x', name: 'run_pivot_query', arguments: [],
+            result: ['success' => true, 'data' => $data]);
+        $panel = $builder->build([$call(['rows' => [['revenue' => 40, 'share_of_whole_percent' => 2.45]]])]);
+        $this->assertSame(2.45, $panel[0]['value']);
+        $this->assertSame('%', $panel[0]['unit']);
+        $panel = $builder->build([$call(['stores_checked' => 2, 'category' => 'Мука',
+            'rows' => [['warehouse' => 'Магазин', 'orders_count' => 0]]])]);
+        $this->assertSame('top-list', $panel[0]['type']);
+        $this->assertSame(0, $panel[0]['items'][0]['value']);
+    }
+
     /**
      * @param  array<int, array<string, mixed>>  $rows
      * @return array<int, array<string, mixed>>
@@ -597,7 +612,7 @@ class WidgetBuilderTest extends TestCase
         ])]);
 
         $this->assertNotContains('doughnut', $this->types($panel));
-        $first = $panel[0];
+        $first = array_values(array_filter($panel, static fn (array $widget): bool => isset($widget['datasets'])))[0];
 
         $this->assertSame('Количество заказов', $first['datasets'][0]['title']);
         $this->assertStringContainsString('показано 3 из 900', $first['title']);
@@ -855,5 +870,75 @@ class WidgetBuilderTest extends TestCase
         $panel = (new WidgetBuilder)->build([new ToolCall(id: '1', name: 'run_pivot_query', arguments: $calls[0]->arguments, result: $result)]);
 
         $this->assertSame([], $panel);
+    }
+
+    public function test_receipt_counts_include_zero_and_keep_source_order_without_summing_overlaps(): void
+    {
+        $build = static fn (array $data): array => (new WidgetBuilder)->build([
+            new ToolCall('1', 'basket_analysis', [], ['success' => true, 'data' => $data]),
+        ]);
+        $zero = $build(['rows' => [['receipt_count' => 0]], 'label' => 'Tea without milk']);
+        $this->assertSame('kpi', $zero[0]['type']);
+        $this->assertSame(0, $zero[0]['value']);
+        $this->assertSame('Tea without milk', $zero[0]['caption']);
+        $rank = $build(['dimensions' => ['category'], 'rows' => [
+            ['category' => 'Coffee', 'receipt_count' => 21], ['category' => 'Fruit', 'receipt_count' => 15],
+        ]]);
+        $this->assertCount(1, $rank);
+        $this->assertSame('top-list', $rank[0]['type']);
+        $this->assertSame([['label' => 'Coffee', 'value' => 21], ['label' => 'Fruit', 'value' => 15]], $rank[0]['items']);
+    }
+
+    public function test_two_windows_have_their_own_labels_and_zero_is_not_a_missing_baseline(): void
+    {
+        $builder = new WidgetBuilder;
+        $call = static fn (int $month, int $value, array $dimensions = [], array $filters = []): ToolCall => new ToolCall((string) $month, 'run_pivot_query', ['filters' => $filters], ['success' => true, 'data' => [
+            'table' => 'sales', 'measures' => ['revenue' => ['label' => 'Выручка']], 'dimensions' => $dimensions,
+            'period' => ['start' => "2025-0{$month}-01", 'end' => "2025-0{$month}-28"],
+            'rows' => [['revenue' => $value, 'category' => 'Фрукты']],
+        ]]);
+        foreach ([[$call(1, 0), $call(3, 150)], [$call(3, 150), $call(1, 0)]] as $pair) {
+            $panel = $builder->build($pair);
+            $this->assertSame(150.0, $panel[0]['value']);
+            $this->assertNull($panel[0]['delta_percent']);
+            $this->assertArrayNotHasKey('period', $panel[0]);
+            $this->assertEquals(0, $panel[1]['before']);
+            $this->assertEquals(150, $panel[1]['after']);
+        }
+        $table = $builder->build([$call(1, 20, ['category']), $call(3, 10, ['category'])])[0];
+        $this->assertSame([20, 10], array_column($table['rows'], 'revenue'));
+        $this->assertSame(['01.01.2025 — 28.01.2025', '01.03.2025 — 28.03.2025'], array_column($table['rows'], 'period'));
+        $different = $builder->build([$call(1, 2), $call(3, 3, [], [['column' => 'category', 'operator' => 'eq', 'value' => 'Фрукты']])]);
+        $this->assertNotContains('comparison', array_column($different, 'type'));
+    }
+
+    public function test_missing_values_in_a_second_series_never_become_zero_bars(): void
+    {
+        $call = new ToolCall('x', 'run_pivot_query', [], ['success' => true, 'data' => [
+            'rows' => [
+                ['category' => 'A', 'revenue' => 2, 'margin' => 1],
+                ['category' => 'B', 'revenue' => 3, 'margin' => null],
+                ['category' => 'C', 'revenue' => 0, 'margin' => 2],
+            ],
+        ]]);
+        $chart = (new ChartSpecBuilder)->build([$call]);
+        $this->assertSame(['revenue'], array_column($chart['datasets'], 'label'));
+        $this->assertEquals([2, 3, 0], $chart['datasets'][0]['data']);
+    }
+
+    public function test_explicit_table_request_preserves_labels_zero_and_missing_values(): void
+    {
+        $builder = new WidgetBuilder;
+        $call = new ToolCall('single', 'run_pivot_query', [], ['success' => true, 'data' => [
+            'measures' => ['revenue' => ['label' => 'Продажи'], 'margin' => ['label' => 'Маржа']],
+            'dimensions' => ['warehouse'], 'summary_totals' => ['revenue' => 0],
+            'rows' => [['warehouse' => 'А', 'revenue' => 0, 'margin' => null]],
+        ]]);
+        $panel = $builder->build([$call], 'Покажи таблицей');
+        $this->assertSame(['table'], array_column($panel, 'type'));
+        $this->assertSame(['warehouse', 'revenue', 'margin'], $panel[0]['columns']);
+        $this->assertSame('Продажи', $panel[0]['column_titles']['revenue']);
+        $this->assertSame([['warehouse' => 'А', 'revenue' => 0, 'margin' => '—']], $panel[0]['rows']);
+        $this->assertNotContains('table', array_column($builder->build([$call], 'Без таблицы'), 'type'));
     }
 }

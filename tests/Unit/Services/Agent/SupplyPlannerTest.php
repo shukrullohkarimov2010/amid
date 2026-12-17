@@ -3,8 +3,10 @@
 declare(strict_types=1);
 
 use App\DTO\Agent\QueryPlan;
+use App\Services\Agent\DataGapAdvisor;
 use App\Services\Agent\IntentClassifier;
 use App\Services\Agent\QueryPlanner;
+use App\Services\Agent\SchemaVocabulary;
 use App\Services\Agent\SubjectResolver;
 use App\Services\Agent\WarehouseResolver;
 use App\Services\Analytics\AnalyticsSchema;
@@ -286,3 +288,53 @@ it('routes "сколько закупок" to the purchases table, not to sales'
     'сколько закупок было в ноябре',
     'сколько закупок молока было в ноябре и на какую сумму',
 ]);
+
+it('keeps all inventory measures on a single fact and ranks named categories', function (): void {
+    $plans = supplyPlans('Излишки и недостачи по инвентаризациям за октябрь 2025');
+    expect($plans[0]->arguments['measures'])->toBe(['shortage_amount', 'surplus_amount']);
+    $args = supplyPlans('Топ-7 категорий по сумме возвратов от покупателей за март 2025')[0]->arguments;
+    expect($args['dimensions'])->toBe(['category'])->and($args['limit'])->toBe(7);
+});
+
+it('plans category receipt sets before resolving individual products', function (): void {
+    $args = supplyPlans('Сколько чеков с категорией «Бакалея» без категории «Молочные продукты» за сентябрь 2025?')[0]->arguments;
+    expect($args)->toMatchArray(['mode' => 'difference', 'category' => 'Бакалея', 'other_category' => 'Молочные продукты', 'period_end' => '2025-09-30']);
+    expect((new WarehouseResolver(new FakeAssortment))->coversWord(['Магазин 1'], '15'))->toBeFalse();
+});
+
+it('validates register aliases against the allowed schema and refuses tied measures', function (): void {
+    $schema = new AnalyticsSchema;
+    foreach (config('semantic-layer.registers') as $table => $register) {
+        foreach (array_keys($register['measures']) as $measure) {
+            expect($schema->hasMeasure($table, $measure))->toBeTrue();
+        }
+    }
+    $vocabulary = new SchemaVocabulary($schema);
+    expect($vocabulary->registerNamedIn('продажи и возвраты по банковским картам'))->toBeNull()
+        ->and($vocabulary->registerNamedIn('сумма по картам'))->toBeNull();
+});
+
+it('uses register intent before generic retail terms', function (string $question, string $table, string $measure): void {
+    $args = supplyPlans($question.' за март 2025')[0]->arguments;
+    expect($args)->toMatchArray(['table' => $table, 'measures' => [$measure], 'period_start' => '2025-03-01', 'period_end' => '2025-03-31']);
+})->with([
+    ['Возвраты по банковской карте', 'card_payments', 'returns_amount'],
+    ['Выручка по картам лояльности', 'discount_card_sales', 'discount_sales'],
+    ['Расход в заказах поставщику', 'supplier_orders', 'outgoing_quantity'],
+    ['НДС с оплат поставщикам', 'supplier_payments', 'paid_vat'],
+    ['Артикулы в истории цен', 'price_history', 'sku_count'],
+]);
+
+it('distinguishes the missing discount amount from registered sales by loyalty card', function (): void {
+    $q = 'продажи по дисконтным картам за октябрь';
+    expect(DataGapAdvisor::absentIn($q))->toBeNull()
+        ->and(supplyPlans($q)[0]->arguments)->toMatchArray(['table' => 'discount_card_sales', 'measures' => ['discount_sales']])
+        ->and(DataGapAdvisor::absentIn('Сумма скидок по дисконтным картам и продажи')['id'])->toBe('discounts');
+});
+
+it('keeps complete quoted category names together and distinguishes cost from revenue', function (): void {
+    $plan = supplyPlans('Сопоставь категории «Молочные продукты» и «Гигиена и красота» по выручке за апрель 2025')[0];
+    expect($plan->arguments['filters'])->toBe([['column' => 'category', 'operator' => 'in', 'value' => ['Молочные продукты', 'Гигиена и красота']]])
+        ->and($plan->arguments['period_end'])->toBe('2025-04-30')
+        ->and(supplyPlans('Себестоимость продаж в марте 2025')[0]->arguments['measures'][0])->toBe('cost');
+});

@@ -138,9 +138,9 @@ final class AverageCheckTool extends AnalyticsBaseTool implements RequiresGround
             $period = $this->periodFor($arguments);
             $scope = $this->scope($arguments, $period);
 
-            $size = $this->checkSize($scope);
+            $usability = $this->usability($scope);
 
-            if ($size['documents_usable'] === false) {
+            if ($usability['documents_usable'] === false) {
                 return $this->error(
                     'Разбор чеков невозможен: в выгрузке не заполнен номер документа продажи '
                         .'(document_id), и отделить одну покупку от другой нечем. '
@@ -148,6 +148,9 @@ final class AverageCheckTool extends AnalyticsBaseTool implements RequiresGround
                     'baskets_unavailable',
                 );
             }
+
+            $pass = $this->basketPass($scope, $usability['exact_median']);
+            $size = $pass['size'];
 
             if ($size['baskets'] === 0) {
                 return $this->success(
@@ -161,7 +164,7 @@ final class AverageCheckTool extends AnalyticsBaseTool implements RequiresGround
             }
 
             $top = $this->rowLimit($user, $arguments['limit'] ?? null, self::DEFAULT_TOP, self::MAX_TOP);
-            $drivers = $this->drivers($scope, $size);
+            $drivers = $this->drivers($pass['categories'], $size, $period);
 
             return $this->success(
                 [
@@ -174,7 +177,15 @@ final class AverageCheckTool extends AnalyticsBaseTool implements RequiresGround
                     'median_is_exact' => $size['median_is_exact'],
                     'items_per_check' => $size['items_per_check'],
                     'revenue' => $size['revenue'],
-                    'check_size_groups' => $this->sizeGroups($scope, $size),
+                    // Числа, которые называет первая строка ответа: панель показывает их карточками, а не только распределение.
+                    'headline' => [
+                        'average_check' => $size['average_check'],
+                        'median_check' => $size['median_check'],
+                        'items_per_check' => $size['items_per_check'],
+                        'baskets' => $size['baskets'],
+                        'revenue' => $size['revenue'],
+                    ],
+                    'check_size_groups' => $pass['groups'],
                     'category_uplift' => array_slice($drivers, 0, $top),
                     'categories_measured' => count($drivers),
                     'min_basket_share_percent' => self::MIN_BASKET_SHARE_PERCENT,
@@ -241,17 +252,19 @@ final class AverageCheckTool extends AnalyticsBaseTool implements RequiresGround
     }
 
     /**
-     * Размер чека: сколько их, сколько в них денег и позиций.
+     * Пригодность номеров документов и способ расчёта медианы.
      *
-     * @return array{baskets: int, average_check: float, median_check: float, items_per_check: float, revenue: float, documents_usable: bool}
+     * Считается ПЕРВОЙ: из числа строк выбирается способ расчёта медианы
+     * (точная или оценка), а доля пустых номеров решает, есть ли у выгрузки
+     * вообще чеки. Отдельного запроса ради этого не нужно — число строк здесь
+     * и так считается.
+     *
+     * @return array{documents_usable: bool, exact_median: bool}
      */
-    private function checkSize(string $scope): array
+    private function usability(string $scope): array
     {
         $table = $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
 
-        // Пригодность документов считается ПЕРВОЙ: из неё берётся объём
-        // отбора, а по нему выбирается способ расчёта медианы. Отдельного
-        // запроса ради этого не нужно — число строк здесь и так считается.
         $usability = $this->fetch(sprintf(
             'SELECT countIf(document_id = %s) AS empty_rows, count() AS total_rows FROM %s WHERE %s',
             SqlEscaper::literal(''),
@@ -260,87 +273,224 @@ final class AverageCheckTool extends AnalyticsBaseTool implements RequiresGround
         ))[0] ?? [];
 
         $totalRows = (int) $this->floatOrZero($usability['total_rows'] ?? null);
-        $exactMedian = $totalRows <= self::EXACT_MEDIAN_ROW_LIMIT;
-
-        $row = $this->fetch(sprintf(
-            'SELECT count() AS baskets, round(avg(check_total), 2) AS average_check, '
-                // quantileExact, а не quantile: обычный квантиль в ClickHouse
-                // приблизительный и считается по выборке, поэтому один и тот же
-                // период давал разные медианы от вызова к вызову. Живой прогон
-                // поймал четыре значения одного и того же: 1 795,84, 1 812,34,
-                // 1 847,62 и 1 849,75 ₽ при настоящей медиане 1 870,44 ₽.
-                //
-                // Каждое из них выглядело точным — с копейками, из витрины, —
-                // и ни одно таким не было. Ответ, который нельзя повторить,
-                // проверить тоже нельзя: сверка с витриной не сойдётся, и
-                // отличить ошибку расчёта от разброса выборки будет нечем.
-                // На большом отборе точный квантиль заменяется
-                // ДЕТЕРМИНИРОВАННЫМ, а не обычным приблизительным.
-                //
-                // quantileExact держит в памяти все значения: на 65 млн чеков
-                // это гигабайты, и запрос упрётся в предел памяти. Обычный
-                // quantile память экономит, но считает по случайной выборке
-                // и даёт разный ответ на один и тот же вопрос — ровно тот
-                // дефект, ради устранения которого здесь и появился точный
-                // квантиль. quantileDeterministic снимает оба: выборка
-                // задаётся хешем номера чека, поэтому ответ воспроизводится,
-                // а память ограничена.
-                //
-                // Цена — оценка вместо точного значения, и об этом обязан
-                // сказать сам ответ: поле median_is_exact уходит в вывод,
-                // и оговорка появляется не по усмотрению модели.
-                .($exactMedian
-                    ? 'round(quantileExact(0.5)(check_total), 2) AS median_check, '
-                    : 'round(quantileDeterministic(0.5)(check_total, cityHash64(document_id)), 2) AS median_check, ')
-                .'round(avg(check_items), 2) AS items_per_check, round(sum(check_total), 2) AS revenue '
-                .'FROM (SELECT document_id, sum(revenue) AS check_total, count() AS check_items '
-                .'FROM %s WHERE %s AND document_id != %s GROUP BY document_id)',
-            $table,
-            $scope,
-            SqlEscaper::literal(''),
-        ))[0] ?? [];
-
         $emptyRows = (int) $this->floatOrZero($usability['empty_rows'] ?? null);
         $emptyShare = $totalRows > 0 ? 100 * $emptyRows / $totalRows : 100.0;
 
         return [
-            'baskets' => (int) $this->floatOrZero($row['baskets'] ?? null),
-            'average_check' => $this->floatOrZero($row['average_check'] ?? null),
-            'median_check' => $this->floatOrZero($row['median_check'] ?? null),
-            'median_is_exact' => $exactMedian,
-            'items_per_check' => $this->floatOrZero($row['items_per_check'] ?? null),
-            'revenue' => $this->floatOrZero($row['revenue'] ?? null),
             // Пустой отбор — это «строк нет» (нет такой категории, магазина или периода), а не «номер документа
-            // не заполнен»: обвинять выгрузку 1С в том, чего никто не проверял, нельзя. Ответ «чеков нет» даст ветка ниже.
+            // не заполнен»: обвинять выгрузку 1С в том, чего никто не проверял, нельзя. Ответ «чеков нет» даст ветка выше.
             'documents_usable' => $totalRows === 0 || $emptyShare <= self::MAX_EMPTY_DOCUMENT_SHARE,
+            'exact_median' => $totalRows <= self::EXACT_MEDIAN_ROW_LIMIT,
         ];
     }
 
     /**
-     * Распределение чеков по величине.
+     * Всё, что нужно знать о чеках, за ОДИН проход по продажам.
+     *
+     * Раньше размер чека, четверти по величине и категории считались тремя
+     * запросами, и каждый заново группировал двадцать миллионов строк по
+     * строковому номеру документа. На живой витрине (90 дней, 19,2 млн строк,
+     * 3,35 млн чеков) третий из них — groupUniqArray по строкам категорий —
+     * шёл 31 секунду и упирался в предел времени запроса: ответ о среднем чеке
+     * вообще не приходил.
+     *
+     * Теперь строки сворачиваются в чеки один раз, а ключами служат 64-битные
+     * хеши (cityHash64): группировка по числу втрое легче группировки по
+     * строке, а массив хешей категорий — на порядок легче массива строк.
+     * Значения чека хешем не затрагиваются; хеш нужен только как идентификатор,
+     * и название категории возвращается отдельным запросом по тем категориям,
+     * которые попали в разбор. Две разные покупки с одним хешем слились бы
+     * в одну — для трёх миллионов чеков вероятность порядка 3·10⁻⁷, для
+     * шестидесяти пяти миллионов — 10⁻⁴, и ошибка тогда в одном чеке.
+     *
+     * Условная категория с хешем 0 означает «все чеки»: через неё же
+     * считаются общие среднее, медиана и четверти — без отдельных проходов.
+     * Медиана и границы четвертей берутся из отсортированного массива сумм
+     * чеков и совпадают с quantileExact(0.5) и ntile(4) цифра в цифру.
+     * Выше EXACT_MEDIAN_ROW_LIMIT массив сумм не строится: медиана — детерминированная
+     * оценка, четверти — прежним оконным запросом.
+     *
+     * @return array{
+     *     size: array{baskets: int, average_check: float, median_check: float, median_is_exact: bool, items_per_check: float, revenue: float},
+     *     groups: list<array<string, mixed>>,
+     *     categories: array<string, array{baskets: int, average: float, sum: float}>
+     * }
+     */
+    private function basketPass(string $scope, bool $exactMedian): array
+    {
+        $table = $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
+
+        $baskets = sprintf(
+            'SELECT cityHash64(document_id) AS basket_key, sum(revenue) AS check_total, count() AS check_items, '
+                .'arrayDistinct(groupArray(cityHash64(category))) AS basket_categories '
+                .'FROM %s WHERE %s AND document_id != %s GROUP BY basket_key',
+            $table,
+            $scope,
+            SqlEscaper::literal(''),
+        );
+
+        $aggregates = 'category_hash, count() AS baskets, round(avg(check_total), 2) AS average_check, '
+            .'round(sum(check_total), 2) AS revenue, round(avg(check_items), 2) AS items_per_check';
+
+        if ($exactMedian) {
+            $rows = $this->fetch(
+                'SELECT toString(category_hash) AS category_key, baskets, average_check, revenue, items_per_check, '
+                    .'if(category_hash = 0, sorted_totals[intDiv(length(sorted_totals), 2) + 1], 0) AS median_check, '
+                    .$this->quarterColumns()
+                    .' FROM (SELECT '.$aggregates.', arraySort(groupArrayIf(check_total, category_hash = 0)) AS sorted_totals '
+                    .'FROM ('.$baskets.') '
+                    .'ARRAY JOIN arrayConcat([toUInt64(0)], basket_categories) AS category_hash '
+                    .'GROUP BY category_hash)',
+            );
+        } else {
+            $rows = $this->fetch(
+                'SELECT toString(category_hash) AS category_key, baskets, average_check, revenue, items_per_check, '
+                    .'median_check FROM (SELECT '.$aggregates.', '
+                    // quantileDeterministic, а не quantile: выборка задаётся хешем номера чека, поэтому
+                    // один и тот же период даёт одно и то же число, а память ограничена.
+                    .'round(quantileDeterministicIf(0.5)(check_total, basket_key, category_hash = 0), 2) AS median_check '
+                    .'FROM ('.$baskets.') '
+                    .'ARRAY JOIN arrayConcat([toUInt64(0)], basket_categories) AS category_hash '
+                    .'GROUP BY category_hash)',
+            );
+        }
+
+        $totals = [];
+        $categories = [];
+
+        foreach ($rows as $row) {
+            if ((string) ($row['category_key'] ?? '') === '0') {
+                $totals = $row;
+
+                continue;
+            }
+
+            $categories[(string) ($row['category_key'] ?? '')] = [
+                'baskets' => (int) $this->floatOrZero($row['baskets'] ?? null),
+                'average' => $this->floatOrZero($row['average_check'] ?? null),
+                'sum' => $this->floatOrZero($row['revenue'] ?? null),
+            ];
+        }
+
+        $size = [
+            'baskets' => (int) $this->floatOrZero($totals['baskets'] ?? null),
+            'average_check' => $this->floatOrZero($totals['average_check'] ?? null),
+            'median_check' => $this->floatOrZero($totals['median_check'] ?? null),
+            // Точная медиана или оценка — часть ответа: поле уходит в вывод,
+            // и оговорка появляется не по усмотрению модели.
+            'median_is_exact' => $exactMedian,
+            'items_per_check' => $this->floatOrZero($totals['items_per_check'] ?? null),
+            'revenue' => $this->floatOrZero($totals['revenue'] ?? null),
+        ];
+
+        if ($size['baskets'] === 0) {
+            return ['size' => $size, 'groups' => [], 'categories' => []];
+        }
+
+        $groups = $exactMedian
+            ? $this->groupsFromArrays($totals, $size['revenue'])
+            : $this->sizeGroupsByWindow($scope, $size['revenue']);
+
+        return ['size' => $size, 'groups' => $groups, 'categories' => $categories];
+    }
+
+    /**
+     * Столбцы четвертей по величине чека, посчитанные по отсортированному массиву сумм.
+     *
+     * Правило то же, что у ntile(4): четверти идут по возрастанию суммы, а остаток
+     * от деления на четыре достаётся первым четвертям по одному чеку.
+     */
+    private function quarterColumns(): string
+    {
+        $quarters = '[1, 2, 3, 4]';
+        $wrap = static fn (string $expression, string $alias): string => 'if(category_hash = 0, '.$expression.', []) AS '.$alias;
+
+        return implode(', ', [$wrap(
+            'arrayMap(k -> intDiv(length(sorted_totals), 4) + if(k <= mod(length(sorted_totals), 4), 1, 0), '.$quarters.')',
+            'group_baskets',
+        ), $wrap(
+            'arrayMap(k -> (k - 1) * intDiv(length(sorted_totals), 4) + least(k - 1, mod(length(sorted_totals), 4)), '.$quarters.')',
+            'group_offsets',
+        ), $wrap(
+            'arrayMap(k -> round(arraySum(arraySlice(sorted_totals, group_offsets[k] + 1, group_baskets[k])), 2), '.$quarters.')',
+            'group_revenue',
+        ), $wrap(
+            'arrayMap(k -> round(sorted_totals[group_offsets[k] + 1], 2), '.$quarters.')',
+            'group_from',
+        ), $wrap(
+            'arrayMap(k -> round(sorted_totals[group_offsets[k] + group_baskets[k]], 2), '.$quarters.')',
+            'group_to',
+        )]);
+    }
+
+    /**
+     * Распределение чеков по величине из массивов, пришедших с общей строкой.
      *
      * Показывает то, что среднее прячет: сколько покупок мелкие и какую долю
      * выручки приносят крупные.
      *
-     * @param  array{baskets: int, revenue: float}  $size
+     * @param  array<string, mixed>  $totals
      * @return list<array<string, mixed>>
      */
-    private function sizeGroups(string $scope, array $size): array
+    private function groupsFromArrays(array $totals, float $totalRevenue): array
+    {
+        $rows = [];
+
+        foreach ([1, 2, 3, 4] as $index) {
+            $position = $index - 1;
+
+            $rows[] = [
+                'quarter_index' => $index,
+                'baskets' => $this->arrayValue($totals, 'group_baskets', $position),
+                'revenue' => $this->arrayValue($totals, 'group_revenue', $position),
+                'from_amount' => $this->arrayValue($totals, 'group_from', $position),
+                'to_amount' => $this->arrayValue($totals, 'group_to', $position),
+            ];
+        }
+
+        return $this->formatGroups($rows, $totalRevenue);
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     */
+    private function arrayValue(array $row, string $column, int $position): float
+    {
+        $values = $row[$column] ?? [];
+
+        return is_array($values) ? $this->floatOrZero($values[$position] ?? null) : 0.0;
+    }
+
+    /**
+     * Четверти по величине чека прежним оконным запросом — для отбора, где массив сумм не помещается в память.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function sizeGroupsByWindow(string $scope, float $totalRevenue): array
     {
         $table = $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
 
         $rows = $this->fetch(sprintf(
             'SELECT quarter_index, count() AS baskets, round(sum(check_total), 2) AS revenue, '
                 .'round(min(check_total), 2) AS from_amount, round(max(check_total), 2) AS to_amount '
-                .'FROM (SELECT document_id, sum(revenue) AS check_total, '
+                .'FROM (SELECT cityHash64(document_id) AS basket_key, sum(revenue) AS check_total, '
                 .'ntile(4) OVER (ORDER BY sum(revenue)) AS quarter_index '
-                .'FROM %s WHERE %s AND document_id != %s GROUP BY document_id) '
+                .'FROM %s WHERE %s AND document_id != %s GROUP BY basket_key) '
                 .'GROUP BY quarter_index ORDER BY quarter_index',
             $table,
             $scope,
             SqlEscaper::literal(''),
         ));
 
+        return $this->formatGroups($rows, $totalRevenue);
+    }
+
+    /**
+     * @param  array<int, array<string, mixed>>  $rows
+     * @return list<array<string, mixed>>
+     */
+    private function formatGroups(array $rows, float $totalRevenue): array
+    {
         $groups = [];
         $labels = [
             1 => 'самые мелкие 25% чеков',
@@ -359,7 +509,7 @@ final class AverageCheckTool extends AnalyticsBaseTool implements RequiresGround
                 'check_from' => $this->floatOrZero($row['from_amount'] ?? null),
                 'check_to' => $this->floatOrZero($row['to_amount'] ?? null),
                 'revenue' => Metrics::round($revenue, 2),
-                'revenue_share_percent' => Metrics::share($revenue, $size['revenue']),
+                'revenue_share_percent' => Metrics::share($revenue, $totalRevenue),
             ];
         }
 
@@ -373,57 +523,90 @@ final class AverageCheckTool extends AnalyticsBaseTool implements RequiresGround
      * и средний чек остальных — вычитанием одного из другого. Никакого
      * деления на стороне модели: разница приходит готовой.
      *
+     * Категория берётся из чека один раз: чек с пятью пачками молока
+     * остаётся одним чеком с молоком, а не пятью.
+     *
+     * @param  array<string, array{baskets: int, average: float, sum: float}>  $categories  по хешу названия
      * @param  array{baskets: int, revenue: float, average_check: float}  $size
+     * @param  array{start: string, end: string, label: string, days: int}  $period
      * @return list<array<string, mixed>>
      */
-    private function drivers(string $scope, array $size): array
+    private function drivers(array $categories, array $size, array $period): array
     {
-        $table = $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
+        $eligible = [];
 
-        // Категория берётся из чека один раз: чек с пятью пачками молока
-        // остаётся одним чеком с молоком, а не пятью.
-        $rows = $this->fetch(sprintf(
-            'SELECT basket_category, count() AS baskets_with, '
-                .'round(avg(check_total), 2) AS avg_with, round(sum(check_total), 2) AS sum_with '
-                .'FROM (SELECT document_id, sum(revenue) AS check_total, groupUniqArray(category) AS basket_categories '
-                .'FROM %1$s WHERE %2$s AND document_id != %3$s GROUP BY document_id) '
-                .'ARRAY JOIN basket_categories AS basket_category '
-                .'GROUP BY basket_category ORDER BY baskets_with DESC',
-            $table,
-            $scope,
-            SqlEscaper::literal(''),
-        ));
+        foreach ($categories as $hash => $category) {
+            $basketsWithout = $size['baskets'] - $category['baskets'];
+            $share = Metrics::share((float) $category['baskets'], (float) $size['baskets']);
 
+            if ($basketsWithout > 0 && ($share ?? 0.0) >= self::MIN_BASKET_SHARE_PERCENT && ctype_digit((string) $hash)) {
+                $eligible[(string) $hash] = $share;
+            }
+        }
+
+        $names = $this->categoryNames(array_keys($eligible), $period);
         $drivers = [];
 
-        foreach ($rows as $row) {
-            $category = (string) ($row['basket_category'] ?? '');
-            $basketsWith = (int) $this->floatOrZero($row['baskets_with'] ?? null);
-            $sumWith = $this->floatOrZero($row['sum_with'] ?? null);
-            $avgWith = $this->floatOrZero($row['avg_with'] ?? null);
+        foreach ($eligible as $hash => $share) {
+            $category = $names[(string) $hash] ?? '';
 
-            $basketsWithout = $size['baskets'] - $basketsWith;
-            $share = Metrics::share((float) $basketsWith, (float) $size['baskets']);
-
-            if ($category === '' || $basketsWithout <= 0 || ($share ?? 0.0) < self::MIN_BASKET_SHARE_PERCENT) {
+            if ($category === '') {
                 continue;
             }
 
-            $avgWithout = ($size['revenue'] - $sumWith) / $basketsWithout;
+            $row = $categories[(string) $hash];
+            $basketsWithout = $size['baskets'] - $row['baskets'];
+            $avgWithout = ($size['revenue'] - $row['sum']) / $basketsWithout;
 
             $drivers[] = [
                 'category' => $category,
-                'baskets_with' => $basketsWith,
+                'baskets_with' => $row['baskets'],
                 'basket_share_percent' => $share,
-                'average_check_with' => Metrics::round($avgWith, 2),
+                'average_check_with' => Metrics::round($row['average'], 2),
                 'average_check_without' => Metrics::round($avgWithout, 2),
-                'uplift' => Metrics::round($avgWith - $avgWithout, 2),
+                'uplift' => Metrics::round($row['average'] - $avgWithout, 2),
             ];
         }
 
         usort($drivers, static fn (array $a, array $b): int => $b['uplift'] <=> $a['uplift']);
 
         return $drivers;
+    }
+
+    /**
+     * Названия категорий по хешам, которые попали в разбор.
+     *
+     * Хеш считается тем же cityHash64, что и в общем проходе. Запрос читает
+     * только два столбца за период и сворачивает их до тысячи названий.
+     *
+     * @param  list<string>  $hashes  десятичные записи 64-битных хешей
+     * @param  array{start: string, end: string, label: string, days: int}  $period
+     * @return array<string, string>
+     */
+    private function categoryNames(array $hashes, array $period): array
+    {
+        if ($hashes === []) {
+            return [];
+        }
+
+        $table = $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES);
+
+        $rows = $this->fetch(sprintf(
+            "SELECT toString(cityHash64(category)) AS category_key, category FROM %s WHERE date >= '%s' AND date <= '%s' "
+                .'GROUP BY category HAVING cityHash64(category) IN (%s)',
+            $table,
+            SqlEscaper::date($period['start']),
+            SqlEscaper::date($period['end']),
+            implode(', ', $hashes),
+        ));
+
+        $names = [];
+
+        foreach ($rows as $row) {
+            $names[(string) ($row['category_key'] ?? '')] = (string) ($row['category'] ?? '');
+        }
+
+        return $names;
     }
 
     /**

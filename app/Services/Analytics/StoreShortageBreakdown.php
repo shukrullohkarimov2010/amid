@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Analytics;
 
-use App\Services\Authorization\CategoryScope;
+use App\Services\Authorization\AccessScope;
 use App\Services\Data\ClickHouseService;
 use App\Services\Tools\InventoryAnalyticsTool;
 
@@ -49,6 +49,16 @@ final class StoreShortageBreakdown
      */
     public function for(string $store, string $start, string $end): array
     {
+        // Область доступа берётся у вошедшего пользователя запроса (и из действующего `run()`): окно детализации
+        // не покажет магазин или категорию, которых пользователь не видит, откуда бы его ни вызвали.
+        return AccessScope::run(AccessScope::forCurrentRequest(), fn (): array => $this->forScoped($store, $start, $end));
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function forScoped(string $store, string $start, string $end): array
+    {
         $days = max(1, (int) ((strtotime($end) - strtotime($start)) / 86400) + 1);
         $threshold = InventoryAnalyticsTool::STOCKOUT_DAYS_THRESHOLD;
 
@@ -71,7 +81,7 @@ final class StoreShortageBreakdown
             self::FETCH_LIMIT,
             // Под ограничением по категориям (CategoryScope::run в контроллере) условие стоит у обеих таблиц:
             // и остаток, и продажи читаются только по разрешённым категориям.
-            CategoryScope::andCondition('category'),
+            AccessScope::andCondition(AnalyticsSchema::TABLE_SALES),
         ));
 
         $items = array_map(static function (array $row) use ($days): array {

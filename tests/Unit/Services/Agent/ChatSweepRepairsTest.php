@@ -321,11 +321,22 @@ final class ChatSweepRepairsTest extends TestCase
 
     public function test_two_periods_are_compared_without_a_named_measure(): void
     {
-        $plan = $this->first('сравни сентябрь 2026 с сентябрём 2025');
+        // Два НЕсмежных месяца считаются каждый своим окном (раньше склеивались в один ряд из 13 месяцев с «лишними»
+        // месяцами между ними): разницу покажут два числа рядом, а не ряд, в котором её нужно искать.
+        $plans = $this->planner->planAll('сравни сентябрь 2026 с сентябрём 2025');
 
-        $this->assertNotNull($plan, 'Сравнение двух периодов осталось без плана.');
-        $this->assertSame(['revenue'], $plan->arguments['measures']);
-        $this->assertContains('month', $plan->arguments['dimensions']);
+        $this->assertCount(2, $plans, 'Сравнение двух периодов должно дать по плану на каждый период.');
+
+        $windows = [];
+
+        foreach ($plans as $plan) {
+            $this->assertSame(['revenue'], $plan->arguments['measures']);
+            $this->assertArrayNotHasKey('dimensions', $plan->arguments);
+            $windows[] = $plan->arguments['period_start'].'..'.$plan->arguments['period_end'];
+        }
+
+        sort($windows);
+        $this->assertSame(['2025-09-01..2025-09-30', '2026-09-01..2026-09-30'], $windows);
     }
 
     public function test_a_share_of_revenue_is_an_abc_question(): void

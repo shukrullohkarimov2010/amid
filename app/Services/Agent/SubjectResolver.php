@@ -341,7 +341,7 @@ final class SubjectResolver
 
         // Валюта: «чеков с суммой больше 1000 сомони» искало товары «Сомониён» и «Исмоили Сомони» и отвечалось их чеками.
         // Слово называет единицу суммы, а не товар. Целым словом: сыр «Сомониён» находится по остальным словам названия.
-        'сомони', 'сомонӣ', 'сомон', 'сомона', 'сомоней', 'сомонов', 'сомонии', 'tjs', 'somoni',
+        'сомони', 'сомонӣ', 'сомон', 'сомона', 'сомоней', 'сомонов', 'сомонии', 'tjs', 'somoni', 'руб', 'rub',
 
         // Местоимения, счётные и вводные слова. Найдены аудитом слов речи по живой витрине: каждое в одиночку становилось
         // названием товара, а «обе артикула» — отбором по слову «обе». Слово блокируется целиком: марки с этим началом
@@ -1162,11 +1162,24 @@ final class SubjectResolver
     }
 
     /**
+     * Строчные буквы без запятых, двоеточий и тире между словами, пробелы сжаты; знак между цифрами («25,5») остаётся.
+     *
+     * Разбор вопроса убирает эти знаки из текста, а в названиях категорий они есть («Сметана, жирность 25% и больше»):
+     * сравнение с запятой в названии и без неё в вопросе существующую категорию не находило.
+     */
+    private static function withoutPunctuation(string $text): string
+    {
+        $plain = (string) preg_replace('/(?<!\d)[,:;\x{2013}\x{2014}]|[,:;\x{2013}\x{2014}](?!\d)/u', ' ', mb_strtolower(trim($text)));
+
+        return trim((string) preg_replace('/\s+/u', ' ', $plain));
+    }
+
+    /**
      * Категория витрины, полным названием которой начинается текст; из нескольких подходящих — самая длинная.
      */
     public function categoryAtStartOf(string $text): ?string
     {
-        $text = mb_strtolower(trim($text));
+        $text = self::withoutPunctuation($text);
 
         if ($text === '') {
             return null;
@@ -1181,7 +1194,7 @@ final class SubjectResolver
         $found = null;
 
         foreach ($categories as $category) {
-            $name = mb_strtolower(trim($category));
+            $name = self::withoutPunctuation($category);
 
             if ($name !== '' && str_starts_with($text, $name)
                 && preg_match('/^[\p{L}\d]/u', mb_substr($text, mb_strlen($name))) !== 1
@@ -1675,7 +1688,11 @@ final class SubjectResolver
                 || in_array($word, self::EXACT_STOPWORDS, true)
                 || in_array($word, self::MONTH_WORDS, true)
                 || $this->startsWithAny($word, self::STOPWORD_STEMS)
-                || $this->startsWithAny($word, $exclude)) {
+                || $this->startsWithAny($word, $exclude)
+                // Служебные слова и слова вида ответа («таблицей», «процентах», «предыдущий результат») товара не называют.
+                || QuestionLexicon::isServiceWord($word)
+                || QuestionLexicon::isServiceWord($word, 'presentation')
+                || QuestionLexicon::isServiceWord($word, 'detail')) {
                 continue;
             }
 

@@ -7,6 +7,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\ChatJob;
 use App\Services\Agent\AgentService;
+use App\Services\Agent\LanguageDetector;
 use App\Services\Agent\VerifiedLine;
 use App\Services\Authorization\AccessibleScopes;
 use App\Services\Security\DataLeakPreventionLayer;
@@ -84,7 +85,7 @@ final class ChatJobController extends Controller
 
             $answer = $response->source === AgentService::SOURCE_RECEIPT_COUNT
                 ? $response->content
-                : $verifiedLine->appendTo($response->content, $response->metadata['tool_calls'] ?? []);
+                : $verifiedLine->forLanguage($response->metadata['language'] ?? (new LanguageDetector)->detect((string) $job->query))->appendTo($response->content, $response->metadata['tool_calls'] ?? []);
 
             $job->update([
                 'response' => $answer,

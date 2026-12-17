@@ -19,6 +19,7 @@ use App\Services\Agent\VerifiedLine;
 use App\Services\Agent\WarehouseResolver;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\PeriodResolver;
+use App\Services\Authorization\AccessScope;
 use App\Services\Authorization\CategoryScope;
 use App\Services\Data\ClickHouseService;
 use App\Services\Data\ReadOnlyQueryGuard;
@@ -141,6 +142,41 @@ final class AbsentGoodsAnswersTest extends TestCase
         $this->assertStringContainsString('Такого товара нет', (string) $result['answer']);
         $this->assertStringContainsString('есть такой вкус', (string) $result['answer']);
         $this->assertStringContainsString('• Чипсы — Чипсы Лейс Лобстер', (string) $result['answer']);
+    }
+
+    public function test_a_store_limited_user_gets_the_check_over_their_stores_only(): void
+    {
+        $seen = [];
+        $mart = new class($this->lobsterCategories(), $seen) extends ClickHouseService
+        {
+            public function __construct(private readonly array $categories, private array &$seen) {}
+
+            public function readQuery(string $query): array
+            {
+                $this->seen[] = $query;
+
+                return match (true) {
+                    str_contains($query, 'AS branded') => [['matched' => 5, 'branded' => 1]],
+                    str_contains($query, 'AS matched') => $this->categories,
+                    str_contains($query, 'arraySlice(groupArray(name)') => [['category' => 'Чипсы', 'samples' => 'Чипсы Лейс Лобстер', 'revenue' => 100]],
+                    default => [['name' => 'Чипсы Лейс Лобстер']],
+                };
+            }
+        };
+
+        AccessScope::run(
+            new AccessScope(null, ['Магазин А']),
+            fn (): array => $this->check($mart, $this->llm('{"categories": [], "flavor": [1], "accessory": []}'))
+                ->review('продажи лобстеров за ноябрь', [$this->lobsterPlan()]),
+        );
+
+        $sales = array_values(array_filter($seen, static fn (string $query): bool => str_contains($query, 'sum(revenue)')));
+
+        $this->assertNotEmpty($sales, 'проверка читала продажи');
+
+        foreach ($sales as $query) {
+            $this->assertStringContainsString("warehouse IN ('Магазин А')", $query, 'чтение продаж идёт по магазинам пользователя');
+        }
     }
 
     public function test_a_word_that_merely_coincides_is_not_mentioned_at_all(): void

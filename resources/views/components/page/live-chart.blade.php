@@ -24,6 +24,17 @@
         'tooltipTitles' => array_values($tooltipTitles),
     ];
     $format = fn ($v): string => $v === null ? 'нет данных' : number_format((float) $v, $decimals, ',', "\u{00A0}").($unit !== '' ? "\u{00A0}".$unit : '');
+
+    /*
+     * Полоска доли и подсветка пика — только когда показатель один, значения неотрицательные
+     * и не все одинаковы: иначе полоска ничего не сравнивает.
+     */
+    $values = count($datasets) === 1
+        ? array_map(fn ($v) => is_numeric($v) ? (float) $v : null, array_values($datasets[0]['data'] ?? []))
+        : [];
+    $known = array_values(array_filter($values, fn ($v) => $v !== null));
+    $peak = $known === [] ? 0.0 : max($known);
+    $withBars = $known !== [] && min($known) >= 0 && $peak > 0 && count(array_unique($known)) > 1;
 @endphp
 
 <x-page.section :eyebrow="$eyebrow" :title="$title" :description="$description" {{ $attributes }}>
@@ -39,26 +50,39 @@
             @endif
         </figure>
 
-        <details class="g-data-table mt-4">
-            <summary class="cursor-pointer text-sm font-semibold text-brand-700 hover:text-brand-800">Показать данные таблицей</summary>
-            <div class="table-wrap mt-3">
+        <details class="g-data-table dt-details mt-4">
+            <summary class="dt-toggle">
+                <x-page.icon name="chevron-right" class="dt-toggle-icon h-4 w-4" />
+                <span class="dt-toggle-closed">Показать данные таблицей</span>
+                <span class="dt-toggle-open">Скрыть таблицу</span>
+            </summary>
+            <div class="dt-wrap">
                 <div class="table-scroll">
-                    <table class="table">
+                    <table class="dt">
                         <caption class="sr-only">{{ $label }}</caption>
                         <thead>
                             <tr>
                                 <th scope="col">{{ $tableHead }}</th>
+                                @if ($withBars)
+                                    <th scope="col" class="dt-bar-col"><span class="sr-only">Доля от наибольшего значения</span></th>
+                                @endif
                                 @foreach ($datasets as $dataset)
-                                    <th scope="col" class="text-right">{{ $dataset['label'] }}</th>
+                                    <th scope="col" class="dt-num">{{ $dataset['label'] }}</th>
                                 @endforeach
                             </tr>
                         </thead>
                         <tbody>
                             @foreach ($labels as $i => $name)
-                                <tr>
-                                    <th scope="row" class="font-medium text-graphite-800">{{ $tooltipTitles[$i] ?? $name }}</th>
+                                <tr @class(['is-peak' => $withBars && ($values[$i] ?? null) === $peak])>
+                                    <th scope="row">{{ $tooltipTitles[$i] ?? $name }}</th>
+                                    @if ($withBars)
+                                        <td class="dt-bar-col" aria-hidden="true">
+                                            <span class="dt-bar"><span class="dt-bar-fill" style="width: {{ round((($values[$i] ?? 0) / $peak) * 100, 1) }}%"></span></span>
+                                        </td>
+                                    @endif
                                     @foreach ($datasets as $dataset)
-                                        <td class="text-right tabular-nums">{{ $format($dataset['data'][$i] ?? null) }}</td>
+                                        @php($cell = $dataset['data'][$i] ?? null)
+                                        <td @class(['dt-num', 'is-zero' => is_numeric($cell) && (float) $cell === 0.0, 'is-empty' => $cell === null])>{{ $format($cell) }}</td>
                                     @endforeach
                                 </tr>
                             @endforeach

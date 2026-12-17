@@ -8,7 +8,7 @@ use App\Contracts\LLMDriver;
 use App\DTO\Agent\QueryPlan;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\SqlEscaper;
-use App\Services\Authorization\CategoryScope;
+use App\Services\Authorization\AccessScope;
 use App\Services\Data\ClickHouseService;
 use App\Support\WordStart;
 use Illuminate\Support\Facades\Cache;
@@ -313,7 +313,7 @@ final class AbsentProductCheck
             $this->headCondition($words),
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
             $this->wordsCondition($words),
-            CategoryScope::andCondition('category'),
+            AccessScope::andCondition(AnalyticsSchema::TABLE_NOMENCLATURE),
             self::CATEGORIES_FOR_VERDICT + 1,
         )));
 
@@ -363,7 +363,7 @@ final class AbsentProductCheck
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES),
             str_replace('lowerUTF8(name)', 'lowerUTF8(product_name)', $this->wordsCondition($words)),
             implode(', ', $categories),
-            CategoryScope::andCondition('category'),
+            AccessScope::andCondition(AnalyticsSchema::TABLE_SALES),
         ));
 
         $listed = [];
@@ -490,7 +490,7 @@ final class AbsentProductCheck
             SqlEscaper::literal($words[0]),
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
             implode(', ', array_map(static fn (string $category): string => SqlEscaper::literal($category), $categories)),
-            CategoryScope::andCondition('category'),
+            AccessScope::andCondition(AnalyticsSchema::TABLE_NOMENCLATURE),
         ));
 
         if ((int) ($found[0]['wide'] ?? 0) <= (int) ($found[0]['strict'] ?? 0)) {
@@ -543,7 +543,7 @@ final class AbsentProductCheck
                 SqlEscaper::literal($stem),
                 $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
                 $this->wordsCondition($words),
-                CategoryScope::andCondition('category'),
+                AccessScope::andCondition(AnalyticsSchema::TABLE_NOMENCLATURE),
             ));
 
             if (! isset($found[0]['matched'], $found[0]['branded']) || (int) $found[0]['matched'] === 0 || (int) $found[0]['branded'] > 0) {
@@ -708,7 +708,7 @@ final class AbsentProductCheck
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES),
             str_replace('lowerUTF8(name)', 'lowerUTF8(product_name)', $this->wordsCondition($words)),
             $within,
-            CategoryScope::andCondition('category'),
+            AccessScope::andCondition(AnalyticsSchema::TABLE_SALES),
             self::NAMES_SHOWN,
         ));
 
@@ -718,7 +718,7 @@ final class AbsentProductCheck
                 $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
                 $this->wordsCondition($words),
                 $within,
-                CategoryScope::andCondition('category'),
+                AccessScope::andCondition(AnalyticsSchema::TABLE_NOMENCLATURE),
                 self::NAMES_SHOWN,
             ));
         }

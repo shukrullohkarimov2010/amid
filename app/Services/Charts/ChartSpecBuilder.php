@@ -63,9 +63,6 @@ final class ChartSpecBuilder
      */
     private const POPULATION_FIELDS = ['total_skus', 'total_rows', 'total_items', 'total_found', 'total_products', 'rows_in_selection', 'items_total'];
 
-    /** Порог, ниже которого доли читаются кольцом лучше, чем столбцами. */
-    private const MAX_SLICES = 6;
-
     /**
      * @param  array<int, ToolCall>  $toolCalls
      * @return array<string, mixed>|null
@@ -114,6 +111,7 @@ final class ChartSpecBuilder
                 // из тысячи шестисот позиций.
                 $spec['totals'] = $this->declaredTotals($toolCall->result);
                 $spec['sample_of'] = $this->sampleSize($toolCall->result, count($rows));
+                $spec['selection_complete'] = $this->selectionIsShownInFull($toolCall->result, count($rows));
                 $spec['partial_labels'] = $this->declaredPartialLabels($toolCall->result);
                 // Откуда строки: по вызову таблица находит запрос, которым листаются её страницы.
                 $spec['call_id'] = $toolCall->id;
@@ -287,6 +285,10 @@ final class ChartSpecBuilder
         // по которому шёл анализ, под служебным именем. На графике выходили
         // два одинаковых столбца рядом и две одинаковые карточки, одна из
         // которых подписана латиницей.
+        $measures = array_values(array_filter($measures, static fn (string $measure): bool => ! array_filter($rows, static fn (array $row): bool => ! is_numeric($row[$measure] ?? null))));
+        if ($measures === []) {
+            return null;
+        }
         $measures = $this->withoutDuplicateSeries($measures, $rows);
 
         $datasets = [];
@@ -307,7 +309,7 @@ final class ChartSpecBuilder
                 // по ней клиент разводит деньги и штуки на разные оси.
                 'unit' => Measures::isMoney($measure) ? 'money' : 'count',
                 'data' => array_map(
-                    static fn (array $row): float => round((float) ($row[$measure] ?? 0), 3),
+                    static fn (array $row): float => round((float) $row[$measure], 3),
                     $rows,
                 ),
             ];
@@ -576,6 +578,21 @@ final class ChartSpecBuilder
      * это число: сумма по части, подписанная «итого», — не приблизительный
      * ответ, а неверный.
      */
+    /**
+     * Инструмент назвал размер всей выборки, и он равен числу показанных строк: перечень не усечён.
+     * Без названного размера полнота неизвестна, и «хвост» нельзя считать суммой показанного.
+     */
+    private function selectionIsShownInFull(mixed $result, int $shown): bool
+    {
+        if (! is_array($result) || ! is_array($result['data'] ?? null)) {
+            return false;
+        }
+
+        $total = $result['data']['rows_in_selection'] ?? null;
+
+        return is_numeric($total) && (int) $total === $shown && ($result['data']['truncated'] ?? false) !== true;
+    }
+
     private function sampleSize(mixed $result, int $shown): ?int
     {
         if (! is_array($result) || ! is_array($result['data'] ?? null)) {
@@ -810,7 +827,7 @@ final class ChartSpecBuilder
 
         // Один показатель на немногих категориях — это доли, и кольцо
         // показывает их нагляднее столбцов.
-        if (count($measures) === 1 && count($rows) <= self::MAX_SLICES) {
+        if (count($measures) === 1 && count($rows) <= RequestedChartType::MAX_SLICES) {
             return 'doughnut';
         }
 

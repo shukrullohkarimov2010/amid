@@ -54,6 +54,26 @@ class ChatStreamConversationTest extends TestCase
         $this->assertStringContainsString('"conversation_id":'.$conversation->id, $content);
     }
 
+    public function test_the_next_turn_uses_the_ranking_from_the_saved_reply(): void
+    {
+        $ranking = ['scope' => 'scope-hash', 'arguments' => ['dimensions' => ['category'], 'order_by' => 'margin']];
+        $received = [];
+        $this->mock(AgentService::class)->shouldReceive('streamQuery')->twice()
+            ->andReturnUsing(function (string $query, ?User $user, array $options) use ($ranking, &$received): Generator {
+                $received[] = $options['previous_ranking'] ?? null;
+                yield "event: token\ndata: ".json_encode(['token' => 'Готово'])."\n\n";
+                yield "event: done\ndata: ".json_encode(['source' => 'llm', 'ranking' => $ranking])."\n\n";
+            });
+        $user = User::factory()->create();
+        $this->actingAs($user)->postJson('/chat/stream', ['query' => 'Рейтинг категорий'])->assertOk()->streamedContent();
+        $thread = Conversation::query()->sole();
+        $this->postJson('/chat/stream', [
+            'query' => 'А у лидера?', 'conversation_id' => $thread->id,
+            'options' => ['previous_ranking' => ['scope' => 'from-client']],
+        ])->assertOk()->streamedContent();
+        $this->assertSame([null, $ranking], $received);
+    }
+
     /**
      * Варианты уточняющего вопроса приходят в событии done и должны пережить перезагрузку страницы:
      * историю страница читает из сохранённого сообщения, а не из потока.

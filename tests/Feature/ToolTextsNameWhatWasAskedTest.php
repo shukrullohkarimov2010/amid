@@ -169,6 +169,23 @@ final class ToolTextsNameWhatWasAskedTest extends TestCase
         $this->assertStringNotContainsString('2025 —', $warning);
     }
 
+    public function test_an_explicit_window_keeps_requested_dates_while_reporting_loaded_dates(): void
+    {
+        $this->fakeClickHouse([
+            ['match' => 'min(date) AS first_date', 'rows' => [['first_date' => '2024-09-29', 'last_date' => '2026-09-28', 'rows' => 1000]]],
+            ['match' => 'max(updated_at) AS updated_at', 'rows' => [['updated_at' => '2026-09-28 03:00:00']]],
+            ['match' => 'm_revenue', 'rows' => [['m_revenue' => 203.8, 'source_row_count' => 7]]],
+        ]);
+
+        $result = app(PivotQueryTool::class)->execute([
+            'measures' => ['revenue'], 'period_start' => '2024-09-01', 'period_end' => '2024-09-30',
+        ]);
+        $this->assertSame('2024-09-01', $result['data']['requested_period']['start']);
+        $this->assertSame('2024-09-29', $result['data']['period']['start']);
+        $this->assertSame('2024-09-30', $result['data']['period']['end']);
+        $this->assertStringContainsString('не полностью', $result['data']['period_warning']);
+    }
+
     public function test_a_period_cut_by_the_question_itself_is_not_called_incomplete(): void
     {
         $this->fakeClickHouse([

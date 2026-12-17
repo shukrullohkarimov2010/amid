@@ -276,17 +276,23 @@ final class LevelsAreNeverHiddenTest extends TestCase
      */
     public function test_the_shortfall_total_is_the_population_not_the_shown_rows(): void
     {
+        // Перечень, итог и разбивка по магазинам приходят одним запросом (GROUPING SETS), уровень — в grouping_level:
+        // 0 — пара, 2 — магазин, 3 — итог. Правило стоит первым: запрос содержит «AS stores», как и справка о свежести.
         $this->fakeClickHouse([
-            ...$this->freshness(),
-            ['match' => 'AS stores', 'rows' => [['pairs' => 249, 'stores' => 39, 'shortfall' => 8_056_226.77]]],
-            ['match' => 'GROUP BY warehouse ORDER BY shortfall DESC', 'rows' => [
-                ['warehouse' => 'Гипермаркет Север', 'pairs' => 12, 'shortfall' => 410_000.5],
+            ['match' => 'grouping_level', 'rows' => [
+                [
+                    'grouping_level' => 0, 'product_name' => 'Виски «Купаж» 0,5 л', 'warehouse' => 'Гипермаркет Север',
+                    'fact_total' => 15000.0, 'expected_total' => 115000.0, 'shortfall' => 100000.0,
+                    'quantity_total' => 90.0, 'weak_months' => 3, 'months_with_sales' => 3,
+                ],
+                ['grouping_level' => 2, 'warehouse' => 'Гипермаркет Север', 'pairs' => 12, 'shortfall' => 410_000.5],
+                ['grouping_level' => 3, 'pairs' => 249, 'stores' => 39, 'shortfall' => 8_056_226.77],
             ]],
-            ['match' => 'weak_months', 'rows' => [[
-                'product_name' => 'Виски «Купаж» 0,5 л', 'warehouse' => 'Гипермаркет Север', 'sku' => 'ALCO-00001',
-                'category' => 'Алкогольная продукция', 'fact_total' => 15000.0, 'expected_total' => 115000.0,
-                'shortfall' => 100000.0, 'quantity_total' => 90.0, 'weak_months' => 3, 'months_with_sales' => 3,
+            ['match' => 'any(sku) AS sku', 'rows' => [[
+                'product_name' => 'Виски «Купаж» 0,5 л', 'warehouse' => 'Гипермаркет Север',
+                'sku' => 'ALCO-00001', 'category' => 'Алкогольная продукция',
             ]]],
+            ...$this->freshness(),
         ]);
 
         $data = app(UnderperformanceTool::class)->execute(['period' => 'last_90_days', 'limit' => 1])['data'];

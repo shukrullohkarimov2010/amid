@@ -33,10 +33,10 @@ final class WidgetSpecValidator
     {
         $types = [];
 
-        foreach (['ai-widgets', 'ai-insight-widgets', 'ai-pro-widgets', 'ai-topic-widgets'] as $module) {
+        foreach (['ai-widgets', 'ai-insight-widgets', 'ai-pro-widgets', 'ai-topic-widgets', 'ai-result-widgets'] as $module) {
             $source = (string) file_get_contents(dirname(__DIR__, 4).'/resources/js/'.$module.'.js');
 
-            if (preg_match('/export const (?:WIDGETS|INSIGHT_WIDGETS|PRO_WIDGETS|TOPIC_WIDGETS) = \{(.*?)\n\};/s', $source, $block) !== 1) {
+            if (preg_match('/export const (?:WIDGETS|INSIGHT_WIDGETS|PRO_WIDGETS|TOPIC_WIDGETS|RESULT_WIDGETS) = \{(.*?)\n\};/s', $source, $block) !== 1) {
                 continue;
             }
 

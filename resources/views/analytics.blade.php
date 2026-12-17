@@ -1,218 +1,143 @@
 <x-app-layout>
     {{--
         Аналитика использования (admin, marketer, financial-analyst).
-        Данные: $metrics (за сегодня), $dailyQueries (7 дней: date, total, avg_time), $recentQueries (последние записи журнала).
-        Всё, что показано, посчитано из этих переменных на странице; новых запросов к базе нет, цифры не достраиваются.
+        Данные: $dailyQueries (по дням выбранного периода), $sources (ответы по источникам за период), $recentQueries (последние записи
+        журнала с автором), $metrics['indexed_documents']. Период выбирается в ссылке (?days=7|14|30). Ничего не достраивается:
+        день без запросов — «нет данных», а не ноль.
     --}}
     @php
-        $days = $dailyQueries->values();
-        $dayCount = $days->count();
-        $totalWeek = (int) $days->sum('total');
-        $todayDay = $days->last();
-        $yesterdayDay = $dayCount > 1 ? $days->get($dayCount - 2) : null;
-        $todayTotal = (int) $metrics['total_queries'];
-        $hasWeek = $totalWeek > 0;
-        $hasHistory = $hasWeek || $todayTotal > 0 || $recentQueries->isNotEmpty();
+        $rangeEnd = now();
+        $monthName = fn ($date): string => $date->translatedFormat('F');
+        $rangeText = function (\Illuminate\Support\Carbon $from, \Illuminate\Support\Carbon $to): string {
+            return $from->isSameMonth($to)
+                ? $from->format('j').'–'.$to->translatedFormat('j F Y')
+                : $from->translatedFormat('j M').' – '.$to->translatedFormat('j M Y');
+        };
+        $currentRange = $rangeText($rangeStart, $rangeEnd);
+
+        $periodDays = $dailyQueries->values();
+        $totalPeriod = (int) $periodDays->sum('total');
+        $hasPeriod = $totalPeriod > 0;
+        $hasHistory = $hasPeriod || $recentQueries->isNotEmpty();
+        $weighted = $periodDays->sum(fn ($day): float => (int) $day->total * (float) $day->avg_time);
+        $avgSeconds = $hasPeriod ? number_format($weighted / $totalPeriod / 1000, 1, ',', ' ') : null;
+        $cacheRate = $hasPeriod ? (int) round($periodDays->sum('cache_hits') / $totalPeriod * 100) : null;
+
+        $dayLabels = $periodDays->map(fn ($day): string => \Illuminate\Support\Carbon::parse($day->date)->translatedFormat('j M'))->all();
+        $dayTitles = $periodDays->map(fn ($day): string => \Illuminate\Support\Carbon::parse($day->date)->translatedFormat('l, j F'))->all();
+        $countSeries = $periodDays->map(fn ($day): int => (int) $day->total)->all();
+        $timeSeries = $periodDays->map(fn ($day): ?int => (int) $day->total > 0 ? (int) round((float) $day->avg_time) : null)->all();
+        $cacheSeries = $periodDays->map(fn ($day): ?int => (int) $day->total > 0 ? (int) round($day->cache_hits / $day->total * 100) : null)->all();
+        $peakDay = $hasPeriod ? $periodDays->sortByDesc('total')->first() : null;
         $lastQuery = $recentQueries->first();
-        $lastAt = $lastQuery?->created_at?->format('d.m в H:i');
-
-        $dayLabels = $days->map(fn ($day): string => \Illuminate\Support\Carbon::parse($day->date)->translatedFormat('D d.m'))->all();
-        $dayTitles = $days->map(fn ($day): string => \Illuminate\Support\Carbon::parse($day->date)->translatedFormat('l, j F'))->all();
-        $countSeries = $days->map(fn ($day): int => (int) $day->total)->all();
-        // День без запросов — «нет данных», а не «0 мс».
-        $timeSeries = $days->map(fn ($day): ?int => (int) $day->total > 0 ? (int) round((float) $day->avg_time) : null)->all();
-
-        $weekAvgTime = $hasWeek
-            ? (int) round($days->sum(fn ($day): float => (int) $day->total * (float) $day->avg_time) / $totalWeek)
-            : null;
-
-        $peakDay = $hasWeek ? $days->sortByDesc('total')->first() : null;
-        $timeDays = $days->filter(fn ($day): bool => (int) $day->total > 0)->values();
-        $fastDay = $timeDays->sortBy('avg_time')->first();
-        $slowDay = $timeDays->sortByDesc('avg_time')->first();
-        $shortDate = fn ($day): string => \Illuminate\Support\Carbon::parse($day->date)->translatedFormat('j F');
-
-        // Сравнение «сегодня к вчера»: процент только при ненулевом «вчера».
-        $queriesDelta = null;
-        $queriesTone = 'neutral';
-        if ($yesterdayDay && (int) $yesterdayDay->total > 0 && $todayTotal > 0) {
-            $change = (int) round(($todayTotal - (int) $yesterdayDay->total) / (int) $yesterdayDay->total * 100);
-            $queriesDelta = $change >= 200
-                ? '×'.number_format($todayTotal / (int) $yesterdayDay->total, 1, ',', '').' к вчера'
-                : ($change > 0 ? '+' : '').$change.'% к вчера';
-            $queriesTone = $change > 0 ? 'up' : 'neutral';
-        } elseif ($yesterdayDay && (int) $yesterdayDay->total === 0 && $todayTotal > 0) {
-            $queriesDelta = 'Вчера запросов не было';
-        }
-
-        $timeDelta = null;
-        $timeTone = 'neutral';
-        if ($yesterdayDay && (int) $yesterdayDay->total > 0 && $todayTotal > 0 && (float) $yesterdayDay->avg_time > 0) {
-            $change = (int) round(($metrics['average_response_time'] - (float) $yesterdayDay->avg_time) / (float) $yesterdayDay->avg_time * 100);
-            $timeDelta = $change >= 200
-                ? '×'.number_format($metrics['average_response_time'] / (float) $yesterdayDay->avg_time, 1, ',', '').' к вчера'
-                : ($change > 0 ? '+' : '').$change.'% к вчера';
-            $timeTone = $change < 0 ? 'up' : ($change > 0 ? 'down' : 'neutral');
-        }
-
-        $sourceMeta = [
-            'llm' => ['Ответ модели', 0],
-            'cache' => ['Из кэша', 1],
-            'policy' => ['Правила доступа', 2],
-            'clarification' => ['Уточнение', 3],
-            'error' => ['Ошибка', 7],
-        ];
-        $sourceGroups = $recentQueries->groupBy('source')->map->count()->sortDesc();
-        $sourceLabels = $sourceGroups->keys()->map(fn ($key): string => $sourceMeta[$key][0] ?? (string) $key)->all();
-        $sourceColors = $sourceGroups->keys()->map(fn ($key): int => $sourceMeta[$key][1] ?? 8)->all();
-        $sourceValues = $sourceGroups->values()->all();
-        $topSource = $sourceGroups->isEmpty() ? null : $sourceLabels[0];
-
-        $emptyWeekText = $hasHistory
-            ? 'За последние 7 дней запросов не было. Последний был '.$lastAt.'.'
+        $emptyText = $hasHistory
+            ? 'За выбранный период запросов не было. Последний был '.$lastQuery?->created_at?->format('d.m в H:i').'.'
             : 'График появится, когда в чате будут заданы первые вопросы.';
+
+        $sourceItems = $sources->map(fn (int $count, string $source): array => [
+            'label' => \App\Support\QuerySources::label($source),
+            'value' => $count,
+            'color' => \App\Support\QuerySources::color($source),
+        ])->values()->all();
+        $periodWord = $days === 7 ? 'за неделю' : 'за '.$days.' дней';
     @endphp
 
     <x-slot name="header">
-        <x-page.header
-            eyebrow="Контроль работы"
-            title="Аналитика"
-            description="Как используется ассистент: нагрузка, скорость ответов и источники за последние 7 дней."
-        >
-            <x-page.source-status />
-            <a href="{{ route('chat') }}" class="{{ $hasHistory ? 'btn-secondary' : 'btn-primary' }}">
-                <x-page.icon name="chat" class="h-4 w-4" /> {{ $hasHistory ? 'Открыть чат' : 'Задать первый вопрос' }}
-            </a>
-        </x-page.header>
+        <div class="h-head">
+            <h1 class="h-title">Аналитика</h1>
+
+            <form method="get" action="{{ route('analytics') }}" x-data class="h-range" aria-label="Период аналитики">
+                <x-page.icon name="calendar" class="h-5 w-5" />
+                <label for="analytics-days" class="sr-only">Период</label>
+                <select id="analytics-days" name="days" class="h-range-select" @change="$el.form.requestSubmit()">
+                    @foreach ($periods as $period)
+                        <option value="{{ $period }}" @selected($period === $days)>
+                            {{ $period === $days ? $currentRange : $rangeText(now()->subDays($period - 1)->startOfDay(), $rangeEnd) }}
+                        </option>
+                    @endforeach
+                </select>
+                <x-page.icon name="chevron-down" class="h-range-chevron h-4 w-4" />
+                <noscript><button type="submit" class="btn-secondary btn-sm">Показать</button></noscript>
+            </form>
+        </div>
     </x-slot>
 
-    <div class="g-page space-y-8">
+    <div class="g-page space-y-6">
         <section class="grid gap-5 sm:grid-cols-2 xl:grid-cols-4" aria-label="Ключевые показатели">
             <x-page.kpi
-                label="Запросов за 7 дней"
-                :value="number_format($totalWeek, 0, ',', ' ')"
-                :delta="$queriesDelta"
-                :tone="$queriesTone"
-                :hint="$hasWeek ? 'Сегодня: '.number_format($todayTotal, 0, ',', ' ').($yesterdayDay ? ' · вчера: '.number_format((int) $yesterdayDay->total, 0, ',', ' ') : '') : 'За неделю запросов не было'"
-                :spark="$hasWeek ? $countSeries : null"
-                spark-label="Запросы по дням за неделю"
-                icon="chat"
-                :muted="! $hasWeek"
+                accent="green"
+                icon="chart"
+                :label="'Запросов '.$periodWord"
+                :value="number_format($totalPeriod, 0, ',', ' ')"
+                :spark="$hasPeriod ? $countSeries : null"
+                spark-label="Запросы по дням"
+                :muted="! $hasPeriod"
             />
             <x-page.kpi
-                label="Среднее время ответа"
-                :value="$weekAvgTime !== null ? number_format($weekAvgTime, 0, ',', ' ').' мс' : '—'"
-                :delta="$timeDelta"
-                :tone="$timeTone"
-                :hint="$weekAvgTime !== null ? 'За 7 дней; сегодня: '.($todayTotal > 0 ? number_format((int) $metrics['average_response_time'], 0, ',', ' ').' мс' : 'нет запросов') : 'Появится после первого запроса'"
-                :spark="$hasWeek ? $timeSeries : null"
-                spark-label="Среднее время ответа по дням за неделю"
+                accent="blue"
                 icon="clock"
-                :muted="$weekAvgTime === null"
+                label="Время ответа"
+                :value="$avgSeconds !== null ? $avgSeconds.' с' : '—'"
+                :spark="$hasPeriod ? $timeSeries : null"
+                spark-label="Среднее время ответа по дням"
+                :muted="$avgSeconds === null"
             />
             <x-page.kpi
-                label="Доля ответов из кэша"
-                :value="$todayTotal > 0 ? $metrics['cache_hit_rate'].'%' : '—'"
-                :hint="$todayTotal > 0 ? 'Среди '.number_format($todayTotal, 0, ',', ' ').' запросов сегодня' : 'Сегодня запросов не было'"
-                icon="bolt"
-                :muted="$todayTotal === 0"
+                accent="amber"
+                icon="layers"
+                label="Ответы из кэша"
+                :value="$cacheRate !== null ? $cacheRate.'%' : '—'"
+                :spark="$hasPeriod ? $cacheSeries : null"
+                spark-label="Доля ответов из кэша по дням"
+                :muted="$cacheRate === null"
             />
             <x-page.kpi
-                label="Документов в базе"
-                :value="number_format((int) $metrics['indexed_documents'], 0, ',', ' ')"
-                :hint="$metrics['indexed_documents'] > 0 ? 'Доступно для поиска' : 'Документы пока не добавлены'"
+                accent="violet"
                 icon="file"
+                label="Документов"
+                :value="number_format((int) $metrics['indexed_documents'], 0, ',', ' ')"
                 :muted="(int) $metrics['indexed_documents'] === 0"
             />
         </section>
 
         @if ($hasHistory)
-            <div class="grid gap-8 xl:grid-cols-5">
+            <div class="grid gap-6 xl:grid-cols-5">
                 <x-page.live-chart
                     class="xl:col-span-3"
-                    eyebrow="Нагрузка"
                     title="Запросы по дням"
-                    description="Сколько вопросов задали ассистенту в каждый из последних 7 дней."
                     type="line"
                     :labels="$dayLabels"
                     :tooltip-titles="$dayTitles"
                     :datasets="[['label' => 'Запросов', 'data' => $countSeries, 'color' => 0]]"
                     unit="зап."
-                    label="Линейный график: количество запросов по дням за последние 7 дней"
+                    label="Линейный график: количество запросов по дням за выбранный период"
                     table-head="День"
-                    height="h-72"
-                    :summary="$hasWeek ? 'Всего за 7 дней: '.number_format($totalWeek, 0, ',', ' ').'. Больше всего — '.$shortDate($peakDay).': '.number_format((int) $peakDay->total, 0, ',', ' ').'.' : null"
-                    :empty="! $hasWeek"
-                    empty-title="За 7 дней запросов нет"
-                    :empty-text="$emptyWeekText"
+                    height="h-64"
+                    :summary="$hasPeriod ? 'Всего за период: '.number_format($totalPeriod, 0, ',', ' ').'. Больше всего — '.\Illuminate\Support\Carbon::parse($peakDay->date)->translatedFormat('j F').': '.number_format((int) $peakDay->total, 0, ',', ' ').'.' : null"
+                    :empty="! $hasPeriod"
+                    empty-title="За период запросов нет"
+                    :empty-text="$emptyText"
                 >
                     <a href="{{ route('chat') }}" class="btn-primary btn-sm">Задать вопрос</a>
                 </x-page.live-chart>
 
-                <x-page.live-chart
-                    class="xl:col-span-2"
-                    eyebrow="Источники"
-                    title="Откуда берутся ответы"
-                    :description="'По последним записям журнала ('.$recentQueries->count().'): из кэша, ответ модели и другие.'"
-                    type="doughnut"
-                    :labels="$sourceLabels"
-                    :datasets="[['label' => 'Обращений', 'data' => $sourceValues, 'color' => $sourceColors]]"
-                    unit="обращ."
-                    label="Кольцевая диаграмма: источники ответов в последних обращениях"
-                    table-head="Источник"
-                    height="h-72"
-                    :summary="$topSource ? 'Чаще всего ответ даёт источник «'.$topSource.'»: '.$sourceValues[0].' из '.$recentQueries->count().' последних обращений.' : null"
-                    :empty="$recentQueries->isEmpty()"
-                    empty-icon="database"
-                    empty-title="Источников пока нет"
-                    empty-text="Появятся, когда ассистент ответит на первые вопросы."
-                >
-                    <a href="{{ route('chat') }}" class="btn-secondary btn-sm">Открыть чат</a>
-                </x-page.live-chart>
-            </div>
-
-            <div class="grid gap-8 xl:grid-cols-5">
-                <x-page.live-chart
-                    class="xl:col-span-3"
-                    eyebrow="Скорость"
-                    title="Среднее время ответа по дням"
-                    description="Среднее время обработки запроса в миллисекундах. В дни без запросов линия прерывается."
-                    type="line"
-                    :labels="$dayLabels"
-                    :tooltip-titles="$dayTitles"
-                    :datasets="[['label' => 'Среднее время', 'data' => $timeSeries, 'color' => 1]]"
-                    unit="мс"
-                    label="Линейный график: среднее время ответа по дням за последние 7 дней"
-                    table-head="День"
-                    :summary="$fastDay ? 'Быстрее всего ответы были '.$shortDate($fastDay).' ('.number_format((int) round((float) $fastDay->avg_time), 0, ',', ' ').' мс), медленнее всего — '.$shortDate($slowDay).' ('.number_format((int) round((float) $slowDay->avg_time), 0, ',', ' ').' мс).' : null"
-                    :empty="! $hasWeek"
-                    empty-icon="clock"
-                    empty-title="Времени ответа пока нет"
-                    :empty-text="$emptyWeekText"
-                />
-
-                <x-page.section class="xl:col-span-2" eyebrow="Кэш" title="Попадания в кэш сегодня" description="Повторный вопрос отдаётся из кэша без обращения к модели.">
-                    @if ($todayTotal > 0)
-                        <div class="flex flex-col items-center gap-4 sm:flex-row sm:justify-center xl:flex-col 2xl:flex-row">
-                            <x-page.ring :value="$metrics['cache_hit_rate']" label="Доля ответов из кэша сегодня" />
-                            <p class="max-w-[14rem] text-center text-sm leading-6 text-graphite-600 sm:text-left xl:text-center 2xl:text-left">
-                                Из кэша пришло {{ $metrics['cache_hit_rate'] }}% ответов среди {{ number_format($todayTotal, 0, ',', ' ') }} запросов за сегодня.
-                            </p>
-                        </div>
+                <x-page.section class="donut-card xl:col-span-2" title="Источники ответов">
+                    @if ($sourceItems !== [])
+                        <x-page.donut :items="$sourceItems" label="Источники ответов за выбранный период" />
                     @else
-                        <x-page.empty icon="bolt" title="Сегодня запросов не было" text="Доля кэша считается по запросам за текущий день и появится после первого вопроса." class="!py-9" />
+                        <x-page.empty icon="database" title="Источников пока нет" text="Появятся, когда ассистент ответит на первые вопросы." class="!py-9">
+                            <a href="{{ route('chat') }}" class="btn-secondary btn-sm">Открыть чат</a>
+                        </x-page.empty>
                     @endif
                 </x-page.section>
             </div>
 
-            <x-page.section eyebrow="Журнал" title="Последние обращения" description="Что спрашивали недавно, чем ответили и за сколько.">
-                <x-slot name="actions"><span class="badge-neutral">{{ $recentQueries->count() }} {{ $recentQueries->count() === 1 ? 'запись' : 'записей' }}</span></x-slot>
-
-                <x-page.query-list :queries="$recentQueries" empty-title="Запросов ещё не было" empty-text="История появится после первого сообщения в чате." />
+            <x-page.section title="Последние обращения">
+                <x-page.query-table :queries="$recentQueries" />
             </x-page.section>
         @else
-            <x-page.section eyebrow="Графики" title="Здесь появится картина работы помощника">
-                <x-page.empty icon="chart" title="Пока нечего показывать" text="Нагрузка по дням, скорость ответов, источники ответов и доля кэша заполнятся автоматически после первых вопросов в чате." class="!py-14">
+            <x-page.section title="Здесь появится картина работы помощника">
+                <x-page.empty icon="chart" title="Пока нечего показывать" text="Нагрузка по дням, источники ответов и доля кэша заполнятся автоматически после первых вопросов в чате." class="!py-14">
                     <a href="{{ route('chat') }}" class="btn-primary btn-sm">Задать первый вопрос</a>
                 </x-page.empty>
             </x-page.section>

@@ -10,7 +10,10 @@ use App\Exceptions\DataSourceUnavailableException;
 use App\Services\Agent\SubjectResolver;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\SqlEscaper;
+use App\Services\Analytics\SupplierGroups;
+use App\Services\Authorization\AccessScope;
 use App\Services\Authorization\CategoryScope;
+use App\Services\Authorization\StoreScope;
 use App\Services\Data\ClickHouseService;
 use Illuminate\Support\Facades\Cache;
 
@@ -75,12 +78,15 @@ final class FilterValueResolver
      *     arguments: array<string, mixed>,
      *     resolutions: list<array{column: string, requested: string, resolved: string}>,
      *     not_found: list<array{column: string, requested: string, suggestions: list<string>, available_count: int, available_values?: list<string>}>,
-     *     blocked: bool
+     *     blocked: bool,
+     *     expanded: list<string>,
+     *     without_rows: list<array<string, mixed>>,
+     *     supplier_matches: array<string, list<string>>
      * }
      */
     public function check(string $table, array $arguments): array
     {
-        $result = ['arguments' => $arguments, 'resolutions' => [], 'not_found' => [], 'blocked' => false, 'expanded' => [], 'without_rows' => []];
+        $result = ['arguments' => $arguments, 'resolutions' => [], 'not_found' => [], 'blocked' => false, 'expanded' => [], 'without_rows' => [], 'supplier_matches' => []];
 
         if (! $this->schema->hasTable($table) || ! is_array($arguments['filters'] ?? null)) {
             return $result;
@@ -118,6 +124,10 @@ final class FilterValueResolver
             array_push($result['resolutions'], ...$outcome['resolutions']);
             array_push($result['not_found'], ...$outcome['not_found']);
             array_push($result['without_rows'], ...$outcome['without_rows']);
+
+            if ($filter['column'] === 'supplier') {
+                $result['supplier_matches'] += $outcome['matches'];
+            }
 
             if ($outcome['expanded']) {
                 $result['expanded'][] = $filter['column'];
@@ -392,7 +402,9 @@ final class FilterValueResolver
      *     values: list<string>,
      *     resolutions: list<array{column: string, requested: string, resolved: string}>,
      *     not_found: list<array{column: string, requested: string, suggestions: list<string>, available_count: int, available_values?: list<string>}>,
-     *     expanded: bool
+     *     expanded: bool,
+     *     matches: array<string, list<string>>,
+     *     without_rows: list<array<string, mixed>>
      * }
      */
     private function resolveFilter(string $column, array $requested, array $known, string $table): array
@@ -409,6 +421,7 @@ final class FilterValueResolver
         $expanded = false;
         $refreshed = false;
         $withoutRows = [];
+        $matchesByRequest = [];
 
         foreach ($requested as $value) {
             $matches = $index[self::normalize($value)] ?? null;
@@ -431,9 +444,12 @@ final class FilterValueResolver
                 }
             }
 
-            if ($matches !== null) {
+            $family = in_array($column, self::EXPANDABLE_COLUMNS, true) ? $this->nameFamily($value, $known, $matches !== null) : [];
+
+            if ($matches !== null && count($family) < 2) {
                 // Совпавшее написание: точное, если есть, иначе все варианты, различающиеся только регистром.
-                array_push($values, ...(in_array($value, $matches, true) ? [$value] : $matches));
+                $matchesByRequest[$value] = in_array($value, $matches, true) ? [$value] : $matches;
+                array_push($values, ...$matchesByRequest[$value]);
 
                 continue;
             }
@@ -447,11 +463,9 @@ final class FilterValueResolver
                 continue;
             }
 
-            // «Туркуаз» — не название поставщика, а начало названий: «Туркуаз Арнест», «Туркуаз Рошен». Слово, стоящее целым словом
-            // в нескольких значениях, раскрывается до них всех, а не объявляется ненайденным.
-            $family = in_array($column, self::EXPANDABLE_COLUMNS, true) ? $this->nameFamily($value, $known) : [];
-
             if ($family !== []) {
+                $matchesByRequest[$value] = $family;
+
                 foreach ($family as $name) {
                     $values[] = $name;
                     $resolutions[] = ['column' => $column, 'requested' => $value, 'resolved' => $name];
@@ -483,6 +497,7 @@ final class FilterValueResolver
             'not_found' => $notFound,
             'expanded' => $expanded,
             'without_rows' => $withoutRows,
+            'matches' => $matchesByRequest,
         ];
     }
 
@@ -494,7 +509,8 @@ final class FilterValueResolver
         $normalized = self::normalize($requested);
 
         foreach ($this->storeDirectory() as $name) {
-            if (self::normalize($name) === $normalized) {
+            // Магазин вне области пользователя для него не существует: ни название, ни «есть, но без строк» не раскрываются.
+            if (self::normalize($name) === $normalized && StoreScope::allows($name)) {
                 return $name;
             }
         }
@@ -509,21 +525,19 @@ final class FilterValueResolver
      */
     private function storeDirectory(): array
     {
-        try {
-            /** @var list<string> $names */
-            $names = Cache::remember('analytics:store-directory', self::CACHE_TTL_SECONDS, function (): array {
-                $rows = $this->clickHouse->readQuery(sprintf(
-                    'SELECT DISTINCT name FROM %s.stores WHERE name != %s ORDER BY name LIMIT %d',
-                    (string) config('services.clickhouse.database', 'analytics'),
-                    SqlEscaper::literal(''),
-                    self::MAX_KNOWN_VALUES,
-                ));
+        // Справочник не ответил — значит, проверить, есть ли такой магазин, не удалось. Пустой список читался бы как
+        // «такого магазина нет», и ответ утверждал бы то, чего источник не подтвердил: отказ источника идёт дальше.
+        /** @var list<string> $names */
+        $names = Cache::remember('analytics:store-directory', self::CACHE_TTL_SECONDS, function (): array {
+            $rows = $this->clickHouse->readQuery(sprintf(
+                'SELECT DISTINCT name FROM %s.stores WHERE name != %s ORDER BY name LIMIT %d',
+                (string) config('services.clickhouse.database', 'analytics'),
+                SqlEscaper::literal(''),
+                self::MAX_KNOWN_VALUES,
+            ));
 
-                return array_values(array_filter(array_map(static fn (array $row): string => (string) ($row['name'] ?? ''), $rows), static fn (string $name): bool => $name !== ''));
-            });
-        } catch (DataSourceUnavailableException) {
-            return [];
-        }
+            return array_values(array_filter(array_map(static fn (array $row): string => (string) ($row['name'] ?? ''), $rows), static fn (string $name): bool => $name !== ''));
+        });
 
         if ($names === []) {
             Cache::forget('analytics:store-directory');
@@ -551,7 +565,7 @@ final class FilterValueResolver
                 SqlEscaper::literal($store),
                 $dateColumn,
                 $this->schema->qualifiedName($table),
-                $this->schema->hasColumn($table, 'category') ? CategoryScope::andCondition('category') : '',
+                AccessScope::andCondition($table),
             ));
         } catch (DataSourceUnavailableException) {
             return [];
@@ -603,11 +617,26 @@ final class FilterValueResolver
      * @param  list<string>  $known
      * @return list<string>
      */
-    private function nameFamily(string $requested, array $known): array
+    private function nameFamily(string $requested, array $known, bool $hasExactMatch): array
     {
         $needle = self::normalize($requested);
 
         if (mb_strlen($needle) < 3 || preg_match('/\p{L}/u', $needle) !== 1) {
+            return [];
+        }
+
+        $groups = new SupplierGroups;
+        $word = $groups->groupWord($requested);
+
+        if ($word !== null && self::normalize($word) === $needle) {
+            $byPrefix = array_values(array_filter($known, static fn (string $name): bool => self::normalize($groups->groupWord($name) ?? '') === $needle));
+
+            if ($byPrefix !== []) {
+                return count($byPrefix) <= (int) config('chat.supplier_groups.max_family', 100) ? $byPrefix : [];
+            }
+        }
+
+        if ($hasExactMatch || ($word === null && ! str_contains($needle, ' '))) {
             return [];
         }
 
@@ -750,46 +779,45 @@ final class FilterValueResolver
     {
         // Под ограничением по категориям список значений свой: другим категориям он не принадлежит
         // и в общий кэш попасть не должен.
-        $scope = CategoryScope::active();
-        $key = 'analytics:filter-values:'.$table.':'.$column.($scope === null ? '' : ':scope:'.md5(implode("\n", $scope)));
+        $scope = AccessScope::active();
+        $key = 'analytics:filter-values:'.$table.':'.$column.($scope->isRestricted() ? ':scope:'.$scope->hash : '');
 
+        if ($column === 'category') {
+            $key .= ':complete';
+        }
         if ($fresh) {
             Cache::forget($key);
         }
 
-        try {
-            /** @var list<string> $values */
-            $values = Cache::remember($key, self::CACHE_TTL_SECONDS, function () use ($table, $column): array {
-                $rows = $this->clickHouse->readQuery(sprintf(
-                    'SELECT DISTINCT %1$s AS value FROM %2$s WHERE %1$s != %3$s%5$s ORDER BY value LIMIT %4$d',
-                    $column,
-                    $this->schema->qualifiedName($table),
-                    SqlEscaper::literal(''),
-                    self::MAX_KNOWN_VALUES + 1,
-                    $this->schema->hasColumn($table, 'category') ? CategoryScope::andCondition('category') : '',
-                ));
+        /** @var list<string> $values */
+        $values = Cache::remember($key, self::CACHE_TTL_SECONDS, function () use ($table, $column): array {
+            $rows = $this->clickHouse->readQuery(sprintf(
+                'SELECT DISTINCT %1$s AS value FROM %2$s WHERE %1$s != %3$s%5$s ORDER BY value%4$s',
+                $column,
+                $this->schema->qualifiedName($table),
+                SqlEscaper::literal(''),
+                $column === 'category' ? '' : ' LIMIT '.(self::MAX_KNOWN_VALUES + 1),
+                AccessScope::andCondition($table),
+            ));
 
-                $values = [];
+            $values = [];
 
-                foreach ($rows as $row) {
-                    $value = (string) ($row['value'] ?? '');
+            foreach ($rows as $row) {
+                $value = (string) ($row['value'] ?? '');
 
-                    if ($value !== '') {
-                        $values[] = $value;
-                    }
+                if ($value !== '') {
+                    $values[] = $value;
                 }
+            }
 
-                return $values;
-            });
-        } catch (DataSourceUnavailableException) {
-            return [];
-        }
+            return $values;
+        });
 
         if ($values === []) {
             Cache::forget($key);
         }
 
-        return count($values) > self::MAX_KNOWN_VALUES ? [] : $values;
+        return $column !== 'category' && count($values) > self::MAX_KNOWN_VALUES ? [] : $values;
     }
 
     /**
@@ -846,5 +874,11 @@ final class FilterValueResolver
                 return null;
             }
         };
+    }
+
+    /** @return list<string> */
+    public function categoriesFor(string $table, bool $refresh = false): array
+    {
+        return $this->knownValues($table, 'category', $refresh);
     }
 }

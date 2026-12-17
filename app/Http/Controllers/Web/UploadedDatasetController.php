@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Web;
 
 use App\Http\Controllers\Controller;
-use App\Jobs\DropUploadedDatasetTableJob;
 use App\Jobs\IngestUploadedDatasetJob;
 use App\Models\Document;
 use App\Models\UploadedDataset;
@@ -204,20 +203,22 @@ final class UploadedDatasetController extends Controller
         return $this->json(['active' => null]);
     }
 
-    public function destroy(Request $request, string $dataset, RAGService $rag): JsonResponse
+    public function destroy(Request $request, string $dataset, RAGService $rag, DatasetIngestRunner $runner): JsonResponse
     {
         $record = $this->findOrFail($request, $dataset);
+
+        // Таблицу в витрине убираем первой и до любых других изменений: если витрина не отвечает, ничего не
+        // тронуто, файл остаётся в списке, и удаление можно повторить. DROP TABLE требует консольного
+        // контекста, поэтому идёт отдельным процессом (очередь с драйвером sync выполнила бы его в веб-запросе
+        // и получила отказ сторожа записи — файл не удалялся без единого сообщения).
+        if ($record->isTabular() && $record->clickhouse_table !== null && ! $runner->dropTable($record->clickhouse_table)) {
+            return $this->json(['message' => 'Не удалось удалить таблицу файла из витрины. Файл оставлен в списке — попробуйте ещё раз.'], 503);
+        }
 
         if ($record->isDocument() && $record->rag_category !== null) {
             foreach (Document::query()->where('category', $record->rag_category)->pluck('id') as $id) {
                 $rag->removeDocument((int) $id);
             }
-        }
-
-        if ($record->isTabular() && $record->clickhouse_table !== null) {
-            // DROP TABLE требует консольного контекста (см. TabularDatasetIngestor) —
-            // тот же сторож, что и у остальной записи в ClickHouse.
-            DropUploadedDatasetTableJob::dispatch($record->clickhouse_table);
         }
 
         Storage::disk(config('uploads.disk'))->delete($record->storage_path);

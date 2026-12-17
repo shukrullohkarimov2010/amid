@@ -39,11 +39,41 @@ final class WordStart
 
         // «е» и «ё» — одна буква: пользователь пишет «зеленая», в справочнике «Зелёная». Различие делало основу
         // «зелен» началом слова «зелень», и вопрос про марку «Зелёная Миля» отвечался другим товаром.
-        $spellings = array_map(static fn (string $spelling): string => strtr($spelling, ['ё' => '[её]', 'е' => '[её]']), $spellings);
+        $unify = static fn (string $spelling): string => strtr($spelling, ['ё' => '[её]', 'е' => '[её]']);
 
-        $body = count($spellings) === 1 ? $spellings[0] : '(?:'.implode('|', $spellings).')';
+        // Слитное название линейки бывает записано в справочнике несколькими словами («Максфреш» и «Макс Фреш»).
+        // Слово в вопросе — первое написание: к нему добавляются варианты с ОДНИМ необязательным разделителем между
+        // двумя частями. Шаблон на каждой букве раздувал SQL в четыре раза (521 знак вместо 131 для «виноградник»)
+        // и вместе с пятью транслитерациями не нёс пользы: линейка состоит из двух слов, а не из десяти.
+        $alternatives = array_map($unify, [$spellings[0], ...self::splitOnce($spellings[0])]);
+
+        foreach (array_slice($spellings, 1) as $spelling) {
+            $alternatives[] = $unify($spelling);
+        }
+
+        $body = count($alternatives) === 1 ? $alternatives[0] : '(?:'.implode('|', $alternatives).')';
 
         return '(^|[^0-9a-zа-яё])'.$body.'[a-zа-яё]{0,2}($|[^0-9a-zа-яё])';
+    }
+
+    /**
+     * Написания слова с разделителем (пробел или дефис) в одном месте: «макс[ -]фреш», «максф[ -]реш».
+     *
+     * Части короче трёх букв не бывают словом линейки, поэтому разрез ставится только между ними. Слово короче шести
+     * букв не режется вовсе: «кола» не двойное название.
+     *
+     * @return list<string>
+     */
+    private static function splitOnce(string $word): array
+    {
+        $letters = preg_split('//u', $word, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $variants = [];
+
+        for ($at = 3; $at <= count($letters) - 3; $at++) {
+            $variants[] = implode('', array_slice($letters, 0, $at)).'[[:space:]-]'.implode('', array_slice($letters, $at));
+        }
+
+        return $variants;
     }
 
     /**

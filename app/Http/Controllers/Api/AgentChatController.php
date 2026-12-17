@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Api;
 
 use App\DTO\ToolCall as ToolCallDTO;
+use App\Enums\AnswerStatus;
 use App\Exceptions\DataSourceUnavailableException;
 use App\Exceptions\LlmConnectionException;
 use App\Http\Controllers\Controller;
@@ -14,6 +15,9 @@ use App\Models\QueryLog;
 use App\Models\User;
 use App\Services\Agent\AgentResponse;
 use App\Services\Agent\AgentService;
+use App\Services\Agent\AnswerStatusResolver;
+use App\Services\Agent\LanguageChoice;
+use App\Services\Agent\LanguageDetector;
 use App\Services\Agent\VerifiedLine;
 use App\Services\Authorization\AccessibleScopes;
 use App\Services\Chat\ConversationService;
@@ -62,6 +66,8 @@ final class AgentChatController extends Controller
                 'options.period_override.start' => ['required_with:options.period_override', 'date_format:Y-m-d'],
                 'options.period_override.end' => ['required_with:options.period_override', 'date_format:Y-m-d', 'after_or_equal:options.period_override.start'],
                 // Подсказки, уже показанные под прошлыми ответами: чтобы не предлагать их подряд.
+                // Язык ответа, выбранный человеком: допустимые значения отбирает LanguageChoice::valid, прочие отбрасываются.
+                'options.language' => ['sometimes', 'nullable'],
                 'options.shown_suggestions' => ['sometimes', 'array', 'max:12'],
                 'options.shown_suggestions.*' => ['string', 'max:300'],
             ]);
@@ -75,6 +81,8 @@ final class AgentChatController extends Controller
         $query = $validated['query'];
         $user = $request->user();
         $options = $validated['options'] ?? [];
+        // Кадр диалога берётся только из сохранённого ответа; присланный клиентом отбрасывается.
+        unset($options['frame'], $options['previous_ranking']);
 
         // Быстрого пути мимо агента здесь нет намеренно. Он отправлял любой
         // вопрос со словом «сколько» или «склад» прямо в поиск по номенклатуре
@@ -107,6 +115,7 @@ final class AgentChatController extends Controller
 
                 return response()->json([
                     'error' => 'Верификация данных не пройдена. Попробуйте снова или обратитесь в поддержку.',
+                    'status' => AnswerStatus::TechnicalError->value,
                     'incident_id' => $verification->incidentId,
                 ], 422);
             }
@@ -126,6 +135,7 @@ final class AgentChatController extends Controller
 
                 return response()->json([
                     'error' => 'Ответ содержит неавторизованные данные. Заблокировано службой безопасности.',
+                    'status' => AnswerStatus::Forbidden->value,
                 ], 422);
             }
 
@@ -135,7 +145,7 @@ final class AgentChatController extends Controller
             $payload = $response->toArray();
             // Строка добавляется после проверок: её составило приложение из самих запросов, а не модель.
             if ($response->source !== AgentService::SOURCE_RECEIPT_COUNT) {
-                $payload['content'] = $this->verifiedLine->appendTo($response->content, $response->metadata['tool_calls'] ?? []);
+                $payload['content'] = $this->verifiedLine->forLanguage($response->metadata['language'] ?? (new LanguageDetector)->detect($query))->appendTo($response->content, $response->metadata['tool_calls'] ?? []);
             }
 
             return response()->json($payload);
@@ -145,6 +155,7 @@ final class AgentChatController extends Controller
 
             return response()->json([
                 'code' => 'llm_unavailable',
+                'status' => AnswerStatus::SourceUnavailable->value,
                 'error' => 'Языковая модель временно недоступна. Повторите попытку позже.',
             ], 503);
         } catch (DataSourceUnavailableException $e) {
@@ -152,6 +163,7 @@ final class AgentChatController extends Controller
 
             return response()->json([
                 'code' => 'datasource_unavailable',
+                'status' => AnswerStatus::SourceUnavailable->value,
                 'error' => DataSourceUnavailableException::userMessage(),
             ], 503);
         } catch (\Throwable $e) {
@@ -163,6 +175,7 @@ final class AgentChatController extends Controller
 
             return response()->json([
                 'error' => 'Не удалось обработать запрос. Попробуйте ещё раз.',
+                'status' => AnswerStatus::TechnicalError->value,
                 'message' => config('app.debug') ? $e->getMessage() : null,
             ], 500);
         }
@@ -207,6 +220,8 @@ final class AgentChatController extends Controller
                 'options.period_override.start' => ['required_with:options.period_override', 'date_format:Y-m-d'],
                 'options.period_override.end' => ['required_with:options.period_override', 'date_format:Y-m-d', 'after_or_equal:options.period_override.start'],
                 // Подсказки, уже показанные под прошлыми ответами: чтобы не предлагать их подряд.
+                // Язык ответа, выбранный человеком: допустимые значения отбирает LanguageChoice::valid, прочие отбрасываются.
+                'options.language' => ['sometimes', 'nullable'],
                 'options.shown_suggestions' => ['sometimes', 'array', 'max:12'],
                 'options.shown_suggestions.*' => ['string', 'max:300'],
             ]);
@@ -237,6 +252,8 @@ final class AgentChatController extends Controller
         $query = $validated['query'];
         $user = $request->user();
         $options = $validated['options'] ?? [];
+        // Кадр диалога берётся только из сохранённого ответа; присланный клиентом отбрасывается.
+        unset($options['frame'], $options['previous_ranking']);
         $ipAddress = $request->ip();
         $userAgent = $request->userAgent();
 
@@ -275,6 +292,18 @@ final class AgentChatController extends Controller
 
             // Read the context before appending the new question, or it lands twice.
             $options['history'] = $this->conversations->context($conversation);
+            $options['previous_ranking'] = $this->conversations->lastRanking($conversation);
+
+            // Язык, который человек выбрал словами («отвечай по-английски»), держится до конца разговора.
+            $options['language'] = LanguageChoice::valid($options['language'] ?? null) ?? $this->conversations->lastLanguageChoice($conversation);
+
+            if (config('chat.dialogue_state')) {
+                $frame = $this->conversations->lastFrame($conversation);
+
+                if ($frame !== null) {
+                    $options['frame'] = $frame;
+                }
+            }
 
             // Ветка видит больше обычного чата: окно и сводка; обычному чату лимит не передаётся.
             if ($this->conversations->isBranch($conversation)) {
@@ -300,6 +329,8 @@ final class AgentChatController extends Controller
         return response()->stream(function () use ($chatJob, $conversation, $query, $user, $options, $lock): void {
             $fullContent = '';
             $metadata = [];
+            $dialogueFrame = null;
+            $ranking = null;
             $webEvidence = null;
             $verifiedLine = '';
 
@@ -353,10 +384,15 @@ final class AgentChatController extends Controller
                         $webEvidence = $metadata['web_evidence'] ?? null;
                         unset($metadata['web_evidence']);
 
+                        // Кадр диалога — служебное состояние: клиенту не отдаётся, пишется в сообщение ассистента.
+                        $dialogueFrame = $metadata['frame'] ?? null;
+                        $ranking = $metadata['ranking'] ?? null;
+                        unset($metadata['frame'], $metadata['ranking']);
+
                         // «Проверено: …» идёт перед done отдельным токеном. В $fullContent не входит: проверка ниже
                         // сверяет только то, что написала модель.
                         if (! in_array($metadata['source'] ?? null, ['clarification', AgentService::SOURCE_RECEIPT_COUNT], true)) {
-                            $verifiedLine = $this->verifiedLine->tailFor($metadata['tool_calls'] ?? [], $fullContent);
+                            $verifiedLine = $this->verifiedLine->forLanguage($metadata['language'] ?? (new LanguageDetector)->detect($query))->tailFor($metadata['tool_calls'] ?? [], $fullContent);
 
                             if ($verifiedLine !== '') {
                                 echo "event: token\ndata: ".json_encode(['token' => "\n\n".$verifiedLine], JSON_UNESCAPED_UNICODE)."\n\n";
@@ -437,6 +473,10 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
                         }
                     }
 
+                    echo $this->statusEvent(
+                        $friendlyMessage === 'Верификация данных не пройдена. Попробуйте снова или обратитесь в поддержку.' ? AnswerStatus::TechnicalError : AnswerStatus::SourceUnavailable,
+                        'verification_failed',
+                    );
                     echo "event: verification_failed\ndata: ".json_encode([
                         'error' => $friendlyMessage,
                         'incident_id' => $verification->incidentId,
@@ -465,6 +505,7 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
                         'completed_at' => now(),
                     ]);
 
+                    echo $this->statusEvent(AnswerStatus::Forbidden, 'leak_prevention');
                     echo "event: verification_failed\ndata: ".json_encode([
                         'error' => 'Ответ содержит неавторизованные данные. Заблокировано службой безопасности.',
                     ], JSON_UNESCAPED_UNICODE)."\n\n";
@@ -486,7 +527,7 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
 
                 // Only a verified, leak-checked answer is written to the thread —
                 // anything the checks rejected must never come back as context.
-                $this->conversations->append($conversation, $user, 'assistant', $fullContent, $metadata);
+                $this->conversations->append($conversation, $user, 'assistant', $fullContent, $metadata + array_filter(['frame' => $dialogueFrame, 'ranking' => $ranking]));
             } catch (LlmConnectionException $e) {
                 Log::error('LLM connection failed during stream', [
                     'user_id' => $user?->id,
@@ -500,6 +541,7 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
                     'completed_at' => now(),
                 ]);
 
+                echo $this->statusEvent(AnswerStatus::SourceUnavailable, 'llm_unavailable');
                 echo "event: error\ndata: ".json_encode([
                     'code' => 'llm_unavailable',
                     'error' => 'Языковая модель временно недоступна. Повторите попытку позже.',
@@ -517,6 +559,10 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
                     'completed_at' => now(),
                 ]);
 
+                echo $this->statusEvent(
+                    AnswerStatusResolver::forResult(['success' => false, 'code' => 'data_source_unavailable', 'reason' => method_exists($e, 'reason') ? $e->reason() : null]) ?? AnswerStatus::SourceUnavailable,
+                    'datasource_unavailable',
+                );
                 echo "event: error\ndata: ".json_encode([
                     'code' => 'datasource_unavailable',
                     'error' => DataSourceUnavailableException::userMessage(),
@@ -534,6 +580,7 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
                     'completed_at' => now(),
                 ]);
 
+                echo $this->statusEvent(AnswerStatus::TechnicalError, 'internal_error');
                 echo "event: error\ndata: ".json_encode([
                     'code' => 'internal_error',
                     'error' => 'Произошла ошибка. Мы уже разбираемся.',
@@ -577,6 +624,7 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
             'execution_time_ms' => 0,
             'total_tool_calls' => 0,
             'source' => 'widgets',
+            'status' => AnswerStatus::Ok->value,
             'is_data_query' => false,
             'tool_calls' => [],
             'chart' => null,
@@ -614,6 +662,7 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
             $emit('conversation', ['conversation_id' => $conversation->getKey(), 'title' => $conversation->title]);
             $emit('start', ['query' => $query]);
             $emit('token', ['token' => $command['reply']]);
+            $emit('status', ['status' => AnswerStatus::Ok->value]);
             $emit('done', $metadata);
         }, 200, [
             'Content-Type' => 'text/event-stream',
@@ -640,6 +689,14 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
         } catch (\Throwable $e) {
             Log::warning('Не удалось записать лог запроса', ['error' => $e->getMessage()]);
         }
+    }
+
+    /**
+     * Событие потока `status` (контракт C6): машинный статус для случаев, которых сам агент не видел.
+     */
+    private function statusEvent(AnswerStatus $status, string $code): string
+    {
+        return "event: status\ndata: ".json_encode(['status' => $status->value, 'code' => $code], JSON_UNESCAPED_UNICODE)."\n\n";
     }
 
     /**

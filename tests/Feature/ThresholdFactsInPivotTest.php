@@ -121,7 +121,7 @@ final class ThresholdFactsInPivotTest extends TestCase
         ]);
 
         $this->assertStringContainsString(
-            "(document_id IN (SELECT document_id FROM analytics.sales WHERE date >= '2026-10-01' AND date <= '2026-10-31' GROUP BY document_id HAVING sum(revenue) > 1000))",
+            "(document_id IN (SELECT document_id FROM analytics.sales WHERE date >= '2026-10-01' AND date <= '2026-10-31' GROUP BY document_id HAVING round(sum(revenue), 2) > 1000))",
             $sql,
         );
     }

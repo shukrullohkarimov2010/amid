@@ -58,6 +58,9 @@ final class UnderperformanceTool extends AnalyticsBaseTool
 
     private const MAX_LIMIT = 30;
 
+    /** Сколько магазинов с наибольшим недобором назвать в итоге. */
+    private const TOP_STORES = 5;
+
     /** На сколько дней запаса хватает, прежде чем это уже дефицит. */
     private const STOCKOUT_DAYS = 14.0;
 
@@ -117,7 +120,8 @@ final class UnderperformanceTool extends AnalyticsBaseTool
             $period = $this->resolvePeriod($arguments);
             $limit = $this->rowLimit($user, $arguments['limit'] ?? null, self::DEFAULT_LIMIT, self::MAX_LIMIT);
 
-            $rows = $this->fetch($this->buildQuery($period, $arguments, $limit));
+            $overview = $this->overview($period, $arguments, $limit);
+            $rows = $overview['pairs'];
 
             if ($rows === []) {
                 return $this->success(
@@ -132,8 +136,8 @@ final class UnderperformanceTool extends AnalyticsBaseTool
                 );
             }
 
-            $explained = $this->explain($rows, $period);
-            $population = $this->population($period, $arguments, count($explained));
+            $explained = $this->explain($this->withDetails($rows, $period, $arguments), $period);
+            $population = $this->population($overview, count($explained));
 
             return $this->success(
                 [
@@ -159,24 +163,78 @@ final class UnderperformanceTool extends AnalyticsBaseTool
     }
 
     /**
-     * Отбор пар «товар — магазин» с устойчивым недобором.
+     * Отбор пар «товар — магазин» с устойчивым недобором, итог по всей совокупности и разбивка по магазинам.
      *
      * Сама формула живёт в ShortfallQuery: по ней же считается замер
      * эффекта рекомендации через несколько недель, и две копии разошлись бы
-     * при первой правке.
+     * при первой правке. Все три части приходят ОДНИМ запросом, то есть одним
+     * проходом по таблице продаж: три отдельных запроса повторяли тот же расчёт
+     * три раза (62 секунды на живой витрине вместо девяти).
      *
      * @param  array{start: string, end: string, label: string, days: int}  $period
      * @param  array<string, mixed>  $arguments
+     * @return array{pairs: list<array<string, mixed>>, stores: list<array<string, mixed>>, total: array<string, mixed>|null}
      */
-    private function buildQuery(array $period, array $arguments, int $limit): string
+    private function overview(array $period, array $arguments, int $limit): array
     {
-        return (new ShortfallQuery($this->schema))->ranked(
+        $sql = (new ShortfallQuery($this->schema))->overview(
             $period,
             $this->shortfallFilters($arguments),
             self::WEAK_MONTH_RATIO,
             self::MIN_EXPECTED,
             self::MIN_WEAK_MONTHS,
             $limit,
+            self::TOP_STORES,
+        );
+
+        $overview = ['pairs' => [], 'stores' => [], 'total' => null];
+
+        foreach ($this->fetch($sql) as $row) {
+            match ((int) $this->floatOrZero($row['grouping_level'] ?? null)) {
+                ShortfallQuery::LEVEL_PAIR => $overview['pairs'][] = $row,
+                ShortfallQuery::LEVEL_STORE => $overview['stores'][] = $row,
+                ShortfallQuery::LEVEL_TOTAL => $overview['total'] = $row,
+                default => null,
+            };
+        }
+
+        return $overview;
+    }
+
+    /**
+     * Дополнить пары артикулом и категорией.
+     *
+     * Общий запрос их не несёт: any(sku) и any(category) по всем строкам продаж
+     * прибавляли к проходу около трёх секунд ради десяти пар.
+     *
+     * @param  list<array<string, mixed>>  $rows
+     * @param  array{start: string, end: string, label: string, days: int}  $period
+     * @param  array<string, mixed>  $arguments
+     * @return list<array<string, mixed>>
+     */
+    private function withDetails(array $rows, array $period, array $arguments): array
+    {
+        $pairs = array_map(
+            static fn (array $row): array => [
+                'product_name' => (string) ($row['product_name'] ?? ''),
+                'warehouse' => (string) ($row['warehouse'] ?? ''),
+            ],
+            $rows,
+        );
+
+        $details = [];
+
+        foreach ($this->fetch((new ShortfallQuery($this->schema))->pairDetails($period, $this->shortfallFilters($arguments), $pairs)) as $detail) {
+            $details[($detail['product_name'] ?? '').'|'.($detail['warehouse'] ?? '')] = $detail;
+        }
+
+        return array_map(
+            static function (array $row) use ($details): array {
+                $detail = $details[($row['product_name'] ?? '').'|'.($row['warehouse'] ?? '')] ?? [];
+
+                return $row + ['sku' => $detail['sku'] ?? null, 'category' => $detail['category'] ?? null];
+            },
+            $rows,
         );
     }
 
@@ -536,23 +594,15 @@ final class UnderperformanceTool extends AnalyticsBaseTool
     }
 
     /**
-     * Итог по всей совокупности пар и крупнейшие магазины по недобору.
+     * Итог по ВСЕЙ совокупности отобранных пар: перечень ограничен пределом строк, и «найдено 10 пар
+     * на 980 тысяч» было пределом, а не итогом.
      *
-     * Совокупность считается отдельным запросом без предела строк; если он ничего не вернул,
-     * итогом остаются показанные строки, а `complete` ложно.
-     *
-     * @param  array<string, mixed>  $arguments
-     * @param  array{start: string, end: string, label: string, days: int}  $period
+     * @param  array{pairs: list<array<string, mixed>>, stores: list<array<string, mixed>>, total: array<string, mixed>|null}  $overview
      * @return array{pairs: int, stores: int, shortfall: float, top_stores: list<array<string, mixed>>, complete: bool}
      */
-    private function population(array $period, array $arguments, int $shown): array
+    private function population(array $overview, int $shown): array
     {
-        $filters = $this->shortfallFilters($arguments);
-
-        $query = new ShortfallQuery($this->schema);
-        $args = [$period, $filters, self::WEAK_MONTH_RATIO, self::MIN_EXPECTED, self::MIN_WEAK_MONTHS];
-
-        $total = $this->fetch($query->population(...$args))[0] ?? [];
+        $total = $overview['total'] ?? [];
         $pairs = (int) $this->floatOrZero($total['pairs'] ?? null);
 
         if ($pairs < $shown) {
@@ -565,7 +615,7 @@ final class UnderperformanceTool extends AnalyticsBaseTool
                 'pairs' => (int) $this->floatOrZero($row['pairs'] ?? null),
                 'shortfall' => Metrics::round($this->floatOrZero($row['shortfall'] ?? null), 2),
             ],
-            $this->fetch($query->population(...$args, byStore: true)),
+            $overview['stores'],
         );
 
         return [

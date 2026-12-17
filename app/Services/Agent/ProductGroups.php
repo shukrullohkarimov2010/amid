@@ -126,6 +126,31 @@ final class ProductGroups
     }
 
     /**
+     * Полное название группы или перечисление групп в поиске по справочнику.
+     *
+     * @return array<string, list<string>>
+     */
+    public static function categoriesForLookup(string $query): array
+    {
+        $parts = preg_split('/\s+и\s+|\s*,\s*/u', str_replace('ё', 'е', mb_strtolower(trim($query))));
+        $groups = [];
+        foreach ($parts ?: [] as $part) {
+            foreach (self::groups() as $definition) {
+                if ($part === str_replace('ё', 'е', mb_strtolower($definition['title']))
+                    || preg_match('/^(?:'.$definition['words'].')$/uD', $part) === 1) {
+                    $groups[$definition['title']] = $definition['categories'];
+
+                    continue 2;
+                }
+            }
+
+            return [];
+        }
+
+        return $groups;
+    }
+
+    /**
      * Упаковка, названная в вопросе: «в стеклянной бутылке», «в асептической упаковке».
      */
     public static function packagingNamedIn(string $question): ?string

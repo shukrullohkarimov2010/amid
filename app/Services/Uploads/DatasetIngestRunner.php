@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Uploads;
 
 use App\Models\UploadedDataset;
+use Illuminate\Support\Facades\Log;
 use Symfony\Component\Process\PhpExecutableFinder;
 use Symfony\Component\Process\Process;
 
@@ -23,6 +24,9 @@ class DatasetIngestRunner
 {
     /** Дольше этого разбор считается зависшим. */
     private const TIMEOUT_SECONDS = 900;
+
+    /** Удаление таблицы — один запрос; дольше этого ClickHouse явно не отвечает. */
+    private const DROP_TIMEOUT_SECONDS = 120;
 
     public function run(UploadedDataset $dataset): void
     {
@@ -55,6 +59,37 @@ class DatasetIngestRunner
             UploadErrorMessage::log($tail, (int) $dataset->getKey());
             $this->fail($dataset, UploadErrorMessage::SYSTEM_FAILURE);
         }
+    }
+
+    /**
+     * Удалить таблицу файла из витрины консольным процессом (`uploads:drop-table`).
+     *
+     * Тот же довод, что и у разбора: запись в ClickHouse разрешена только из консоли, а очередь с драйвером `sync`
+     * исполняет задание в самом веб-запросе. Возвращает, удалось ли удалить; причина (без технических подробностей
+     * для пользователя) уходит в журнал.
+     */
+    public function dropTable(string $table): bool
+    {
+        $php = (new PhpExecutableFinder)->find(false) ?: PHP_BINARY;
+
+        $process = new Process([$php, base_path('artisan'), 'uploads:drop-table', $table], base_path(), $this->environment());
+        $process->setTimeout(self::DROP_TIMEOUT_SECONDS);
+
+        try {
+            $process->run();
+        } catch (\Throwable $exception) {
+            Log::error('Не удалось удалить таблицу загруженного файла', ['table' => $table, 'type' => $exception::class, 'details' => mb_substr($exception->getMessage(), 0, 500)]);
+
+            return false;
+        }
+
+        if (! $process->isSuccessful()) {
+            Log::error('Не удалось удалить таблицу загруженного файла', ['table' => $table, 'details' => trim(mb_substr($process->getErrorOutput().' '.$process->getOutput(), -300))]);
+
+            return false;
+        }
+
+        return true;
     }
 
     /**

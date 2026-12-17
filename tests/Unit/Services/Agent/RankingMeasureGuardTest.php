@@ -103,4 +103,11 @@ class RankingMeasureGuardTest extends TestCase
         $this->assertSame('Тренд.', $guard->ensure('Тренд.', [$this->call(['order_by' => 'quantity', 'dimensions' => ['product_name']], 'analyze_trend')], true));
         $this->assertSame('Остаток.', $guard->ensure('Остаток.', [$this->call(['table' => 'stock', 'order_by' => 'quantity', 'dimensions' => ['category']])], true));
     }
+
+    public function test_exact_selection_on_the_only_dimension_does_not_imply_a_ranking(): void
+    {
+        $call = $this->call(['measures' => ['margin'], 'dimensions' => ['warehouse'], 'order_by' => 'margin',
+            'filters' => [['column' => 'warehouse', 'operator' => 'eq', 'value' => 'Филиал']]]);
+        $this->assertSame('Итого 400', (new RankingMeasureGuard)->ensure('Итого 400', [$call], false));
+    }
 }

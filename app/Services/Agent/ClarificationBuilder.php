@@ -51,6 +51,9 @@ final class ClarificationBuilder
         'category' => 'по категориям',
         'product_name' => 'по товарам',
         'month' => 'по месяцам',
+        'week' => 'по неделям',
+        'day' => 'по дням',
+        'sku' => 'по артикулам',
     ];
 
     /**
@@ -141,6 +144,12 @@ final class ClarificationBuilder
                     "Динамика продаж товара {$name} по месяцам",
                     "Цена товара {$name}",
                 ];
+        } elseif ($known['measure'] === null && isset(self::DIMENSION_PHRASES[$known['dimension'] ?? ''])) {
+            $breakdown = self::DIMENSION_PHRASES[$known['dimension']];
+            $question = "Какой показатель показать {$breakdown}".($known['period_phrase'] === null ? '' : " {$period}").'?';
+            foreach (self::MEASURE_WORDS as $word) {
+                $candidates[] = "{$word} {$breakdown} {$period}";
+            }
         } elseif ($measure !== null || ($known['dimension'] ?? null) !== null) {
             $question = 'Уточните, в каком разрезе показать данные?';
             $word = $measure ?? 'Выручка';
@@ -325,7 +334,12 @@ final class ClarificationBuilder
     public function forUnknownStore(string $phrase, string $query): ?array
     {
         $words = preg_split('/[^\p{L}]+/u', mb_strtolower($phrase), -1, PREG_SPLIT_NO_EMPTY) ?: [];
-        array_shift($words);
+
+        // Первое слово названия — формат («Гипермаркета Луна»), и по нему магазины не различаются. Название из одного слова
+        // («Спутник») формата не содержит: его первое слово и есть имя.
+        if (count($words) > 1) {
+            array_shift($words);
+        }
 
         try {
             $stores = array_values(array_filter(

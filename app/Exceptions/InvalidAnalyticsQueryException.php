@@ -16,6 +16,20 @@ use InvalidArgumentException;
 final class InvalidAnalyticsQueryException extends InvalidArgumentException
 {
     /**
+     * Имя колонки, показателя или разреза, которого нет в схеме: по нему семантический слой узнаёт,
+     * что названо то, чего в данных нет вовсе («чистая прибыль»), а не опечатку.
+     */
+    public ?string $identifier = null;
+
+    private static function naming(string $identifier, string $message): self
+    {
+        $exception = new self($message);
+        $exception->identifier = $identifier;
+
+        return $exception;
+    }
+
+    /**
      * @param  list<string>  $allowed
      */
     public static function unknownTable(string $table, array $allowed): self
@@ -32,7 +46,7 @@ final class InvalidAnalyticsQueryException extends InvalidArgumentException
      */
     public static function unknownColumn(string $column, string $table, array $allowed): self
     {
-        return new self(sprintf(
+        return self::naming($column, sprintf(
             'Колонка «%s» отсутствует в таблице «%s». Доступны: %s.',
             $column,
             $table,
@@ -45,7 +59,7 @@ final class InvalidAnalyticsQueryException extends InvalidArgumentException
      */
     public static function unknownMeasure(string $measure, string $table, array $allowed): self
     {
-        return new self(sprintf(
+        return self::naming($measure, sprintf(
             'Показатель «%s» не определён для таблицы «%s». Доступны: %s.',
             $measure,
             $table,
@@ -58,7 +72,7 @@ final class InvalidAnalyticsQueryException extends InvalidArgumentException
      */
     public static function unknownDimension(string $dimension, string $table, array $allowed): self
     {
-        return new self(sprintf(
+        return self::naming($dimension, sprintf(
             'Разрез «%s» недоступен для таблицы «%s». Доступны: %s.',
             $dimension,
             $table,

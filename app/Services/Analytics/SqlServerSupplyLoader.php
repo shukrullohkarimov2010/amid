@@ -137,8 +137,12 @@ final class SqlServerSupplyLoader
     ): array {
         $this->log = $log ?? static function (string $message): void {};
 
-        if ($days < 1 || $days > 400) {
-            throw new InvalidArgumentException('Окно должно быть от 1 до 400 дней.');
+        // Верхняя граница — страховка от случайной огромной выгрузки; для разовой загрузки всей истории документов
+        // её поднимают настройкой, а не правкой кода.
+        $maxDays = max(1, (int) config('one-c-exchange.sqlserver_retail.supply.max_window_days', 400));
+
+        if ($days < 1 || $days > $maxDays) {
+            throw new InvalidArgumentException(sprintf('Окно должно быть от 1 до %d дней.', $maxDays));
         }
 
         $entities = array_values(array_unique($entities));

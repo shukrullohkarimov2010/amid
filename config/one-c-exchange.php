@@ -268,6 +268,8 @@ return [
             'retail_prefix' => env('EXCHANGE_SQLSRV_SUPPLY_RETAIL', '[192.168.90.82].Retail.dbo.'),
             // Бухгалтерская база: контрагенты, поступления и возвраты поставщикам, оприходования, инвентаризации.
             'accounting_prefix' => env('EXCHANGE_SQLSRV_SUPPLY_ACCOUNTING', '[192.168.90.84].Accounting.dbo.'),
+            // Наибольшее окно выгрузки в днях; по умолчанию 400, для разовой загрузки всей истории поднимается переменной.
+            'max_window_days' => (int) env('EXCHANGE_SQLSRV_SUPPLY_MAX_DAYS', 400),
         ],
     ],
 

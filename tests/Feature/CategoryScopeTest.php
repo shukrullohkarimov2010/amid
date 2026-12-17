@@ -86,6 +86,14 @@ final class CategoryScopeTest extends TestCase
                     return [['first_date' => '2026-09-05', 'last_date' => '2026-12-03', 'rows' => 1000]];
                 }
 
+                if (str_contains($query, 'AS available_rows')) {
+                    return [['available_rows' => 1000, 'period_rows' => 0]];
+                }
+
+                if (str_contains($query, 'AS m_sku_count')) {
+                    return [['m_sku_count' => 1, 'source_row_count' => 1]];
+                }
+
                 if (str_contains($query, 'SELECT DISTINCT category AS value')) {
                     $all = ['Игрушки', 'Книга', 'Молочка'];
 
@@ -105,7 +113,9 @@ final class CategoryScopeTest extends TestCase
      */
     private function isMartMetadata(string $query): bool
     {
-        return str_contains($query, 'min(date)') || str_contains($query, 'max(updated_at)') || str_contains($query, 'max(period)');
+        return str_contains($query, 'min(date)') || str_contains($query, 'max(updated_at)') || str_contains($query, 'max(period)')
+            // Полнота последних дней (DATA-010): число строк и магазинов по датам, без категорий и товаров — сведения о самой витрине.
+            || str_contains($query, 'AS day, count() AS lines');
     }
 
     private function pivot(ClickHouseService $warehouse): PivotQueryTool
@@ -165,6 +175,30 @@ final class CategoryScopeTest extends TestCase
         }
     }
 
+    /**
+     * DATA-004: производные отборы («штучные», «не продавались в периоде») и пояснение «из них на складе» ходят
+     * в другие таблицы подзапросами. Витрина-проверка отказывает любому запросу, где обращений к таблицам больше,
+     * чем условий по категориям, поэтому каждый запрос здесь проходит её целиком.
+     */
+    public function test_derived_filters_and_their_follow_up_queries_stay_inside_the_scope(): void
+    {
+        $manager = $this->userWithRole('category-manager', 'Игрушки', 'Книга');
+
+        $piece = $this->ask($manager, ['measures' => ['quantity'], 'dimensions' => ['product_name'], 'filters' => [['column' => 'piece_goods', 'operator' => 'eq', 'value' => 1]]]);
+        $this->assertTrue($piece['success'] ?? false, json_encode($piece, JSON_UNESCAPED_UNICODE));
+
+        $this->queries = [];
+        $unsold = $this->pivot($this->warehouse())->execute(
+            ['table' => 'nomenclature', 'measures' => ['sku_count'], 'filters' => [['column' => 'unsold_in_period', 'operator' => 'between', 'value' => ['2026-09-10', '2026-09-30']]]],
+            $manager,
+        );
+        $this->assertTrue($unsold['success'] ?? false, json_encode($unsold, JSON_UNESCAPED_UNICODE));
+
+        $stocked = array_values(array_filter($this->queries, static fn (string $q): bool => str_contains($q, 'AS stocked')));
+        $this->assertCount(1, $stocked, 'Пояснение «из них на складе» должно выполняться.');
+        $this->assertSame(3, substr_count($stocked[0], CategoryScope::marker()), 'Справочник, продажи и остатки — по условию на каждое обращение.');
+    }
+
     public function test_the_role_limit_reaches_every_query_of_a_role_that_sees_all_categories(): void
     {
         RoleCategoryAccess::sync('marketer', 'module.analytics', ['Книга']);
@@ -208,6 +242,7 @@ final class CategoryScopeTest extends TestCase
         $result = $this->ask($this->userWithRole('category-manager', 'Игрушки', 'Книга'), ['measures' => ['revenue'], 'dimensions' => ['product_name']]);
 
         $this->assertTrue($result['success']);
+        $this->assertSame('no_rows_in_period', $result['data']['diagnosis']);
         $this->assertSame(['Игрушки', 'Книга'], $result['data']['category_scope']);
         $this->assertStringContainsString('«Игрушки», «Книга»', $result['data']['answer_guidance']);
         $this->assertStringContainsString('Не называй это нулевыми продажами', $result['data']['answer_guidance']);

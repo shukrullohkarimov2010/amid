@@ -7,6 +7,7 @@ namespace App\Services\Agent;
 use App\DTO\ToolCall;
 use App\Services\Analytics\Metrics;
 use App\Support\Currency;
+use App\Support\NumberFormat;
 
 /**
  * План действий по росту продаж, собранный приложением из посчитанного.
@@ -458,7 +459,7 @@ final class GrowthReserveSummary
     private function money(float $value): string
     {
         // Без валюты — число без единицы: знак, которого база не называла, не пишется.
-        return trim($this->number(Metrics::round($value, 2)).' '.(Currency::connectedSymbol() ?? ''));
+        return trim($this->number(Metrics::round($value, 2)).' '.(Currency::connectedSymbol(NumberFormat::language()) ?? ''));
     }
 
     /** Разряды и запятая — тот же вид, что и в остальном ответе. */
@@ -466,6 +467,6 @@ final class GrowthReserveSummary
     {
         $decimals = $value == floor($value) ? 0 : 2;
 
-        return number_format($value, $decimals, ',', "\u{00A0}");
+        return NumberFormat::number($value, $decimals, null, "\u{00A0}");
     }
 }

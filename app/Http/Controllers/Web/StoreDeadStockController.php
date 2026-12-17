@@ -9,7 +9,8 @@ use App\Http\Controllers\Controller;
 use App\Services\Analytics\DataFreshnessProbe;
 use App\Services\Analytics\StoreDeadStockBreakdown;
 use App\Services\Analytics\VirtualStockRule;
-use App\Services\Authorization\CategoryScope;
+use App\Services\Authorization\AccessScope;
+use App\Services\Charts\DrilldownAccess;
 use App\Services\Tools\InventoryAnalyticsTool;
 use App\Services\Uploads\ActiveSourceResolver;
 use Illuminate\Http\JsonResponse;
@@ -20,7 +21,9 @@ use Illuminate\Http\Request;
  *
  * Клиент присылает точное название магазина и период панели; перечень считает витрина запросом, а не языковая модель,
  * поэтому окно не расходится ни с базой, ни с таблицей, из которой открыто. Только чтение. Доступ — тот же, что у
- * инструмента аналитики запасов: право «Остатки и склады» и его ограничение по категориям.
+ * инструмента аналитики запасов: право «Остатки и склады» и его ограничение по категориям; сверх того — область
+ * пользователя по магазинам (`AccessScope`, контракт C2): магазин вне области не открывается совсем (403), а не
+ * показывается пустым.
  */
 final class StoreDeadStockController extends Controller
 {
@@ -66,6 +69,12 @@ final class StoreDeadStockController extends Controller
             return response()->json(['message' => self::NO_CATEGORIES_MESSAGE], 403);
         }
 
+        $scope = DrilldownAccess::scope($user, $categories);
+
+        if (! DrilldownAccess::storeAllowed($scope, $validated['store'])) {
+            return response()->json(['message' => DrilldownAccess::OUTSIDE_STORES_MESSAGE], 403);
+        }
+
         // Загруженный файл — другой источник: остатков по магазинам в нём нет, и подставлять витрину нельзя.
         if ($user !== null && $activeSource->hasActiveDataset($user)) {
             return response()->json([
@@ -74,8 +83,8 @@ final class StoreDeadStockController extends Controller
         }
 
         try {
-            $result = CategoryScope::run(
-                $categories,
+            $result = AccessScope::run(
+                $scope,
                 fn (): array => $breakdown->for($validated['store'], $validated['start'], $validated['end']),
             );
         } catch (DataSourceUnavailableException) {
@@ -97,6 +106,7 @@ final class StoreDeadStockController extends Controller
 
         return response()->json([
             ...$result,
+            'scope' => DrilldownAccess::describe($scope),
             'data_first' => $first,
             'data_last' => $last,
             'method' => 'Как получено: остаток — на текущий момент (в витрине нет истории остатков), доступный остаток — остаток минус резерв. '

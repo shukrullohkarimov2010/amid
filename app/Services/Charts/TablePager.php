@@ -7,6 +7,7 @@ namespace App\Services\Charts;
 use App\DTO\Analytics\PivotSpec;
 use App\DTO\ToolCall;
 use App\Models\User;
+use App\Services\Authorization\AccessScope;
 use App\Services\Data\ClickHouseService;
 use App\Services\Tools\ToolRegistry;
 use App\Support\Measures;
@@ -41,7 +42,7 @@ final class TablePager
      * @param  list<string>  $columns  колонки таблицы, как их увидит клиент: подпись, затем показатели
      * @return array{token: string, size: int, total: int, page: int}|null
      */
-    public static function describe(array $toolCalls, array $chart, array $columns, int $shownRows): ?array
+    public static function describe(array $toolCalls, array $chart, array $columns, int $shownRows, ?int $pageSize = null): ?array
     {
         $callId = $chart['call_id'] ?? null;
         $call = null;
@@ -81,6 +82,9 @@ final class TablePager
             return null;
         }
 
+        if ($pageSize !== null) {
+            $shownRows = max(1, min($pageSize, $shownRows));
+        }
         $pages = (int) ceil(((int) $total) / $shownRows);
 
         if ($pages < 2 || ($pages - 1) * $shownRows > PivotSpec::MAX_OFFSET) {
@@ -148,11 +152,26 @@ final class TablePager
         $arguments['limit'] = $size;
         $arguments['offset'] = ($page - 1) * $size;
 
-        $result = ClickHouseService::withoutWrites(fn (): array => $tool->execute($arguments, $user));
+        // Область листающего ставится явно: ключ мог быть выдан другому пользователю (разговор передан, ключ сохранён
+        // в истории), а строки и их число обязаны быть по области того, кто листает.
+        $result = ClickHouseService::withoutWrites(fn (): array => AccessScope::runFor($user, fn (): array => $tool->execute($arguments, $user)));
         $rows = $result['data']['rows'] ?? null;
 
         if (($result['success'] ?? false) !== true || ! is_array($rows)) {
             throw new \InvalidArgumentException('Страницу получить не удалось. Повторите попытку позже.');
+        }
+
+        // Число строк рейтинга — из этого же запроса, а не из ключа: у листающего с более узкой областью их меньше,
+        // и число из чужого ключа открыло бы ему размер чужого рейтинга.
+        $fresh = $result['data']['rows_in_selection'] ?? null;
+
+        if (is_numeric($fresh)) {
+            $total = max(0, (int) $fresh);
+            $pages = max(1, (int) ceil($total / $size));
+
+            if ($page > $pages) {
+                throw new \InvalidArgumentException(sprintf('Такой страницы нет: в таблице страниц — %d.', $pages));
+            }
         }
 
         $label = $payload['label'];

@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Analytics;
 
-use App\Services\Authorization\CategoryScope;
+use App\Services\Authorization\AccessScope;
 use App\Services\Data\ClickHouseService;
 use App\Support\WordStart;
 
@@ -71,7 +71,7 @@ final class ClosestProducts
             'SELECT product_name AS name FROM %s WHERE %s%s GROUP BY product_name ORDER BY sum(revenue) DESC, product_name LIMIT %d',
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES),
             str_replace('lowerUTF8(name)', 'lowerUTF8(product_name)', implode(' AND ', $conditions)),
-            CategoryScope::andCondition('category'),
+            AccessScope::andCondition(AnalyticsSchema::TABLE_SALES),
             self::LIMIT,
         ));
 
@@ -83,7 +83,7 @@ final class ClosestProducts
             'SELECT name FROM %s WHERE is_active = 1 AND %s%s GROUP BY name ORDER BY name LIMIT %d',
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
             implode(' AND ', $conditions),
-            CategoryScope::andCondition('category'),
+            AccessScope::andCondition(AnalyticsSchema::TABLE_NOMENCLATURE),
             self::LIMIT,
         );
 

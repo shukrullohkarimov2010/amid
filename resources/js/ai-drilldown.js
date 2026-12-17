@@ -11,6 +11,7 @@
  * контейнере панели, а само окно лежит в body (у панели contain: paint обрезал бы его по границе).
  */
 
+import { createPager, rangeLabel } from './ai-table-pager';
 import { amount, el, getCurrency, percent, setCurrency, show, showAligned } from './ai-viz-core';
 
 const THEME_VARIABLES = ['--ai-line', '--ai-text', '--ai-muted', '--ai-ink', '--ai-surface', '--ai-plane', '--ai-accent'];
@@ -46,7 +47,7 @@ function closeOpenDrilldown() {
  *
  * @param {{kicker: string, title: string, ariaLabel: string, period: {start: string, end: string, data_first?: string|null, data_last?: string|null}, anchor?: HTMLElement, endpoint: string, loadingText: string, failureText: string, requestBody: object, render: (payload: object, view: object) => void}} options
  */
-function openDrilldownShell({ kicker: kickerText, title, ariaLabel, period, anchor, endpoint, loadingText, failureText, requestBody, render }) {
+function openDrilldownShell({ kicker: kickerText, title, ariaLabel, period = {}, searchable = false, anchor, endpoint, loadingText, failureText, requestBody, render }) {
     closeOpenDrilldown();
 
     const opener = document.activeElement;
@@ -127,7 +128,20 @@ function openDrilldownShell({ kicker: kickerText, title, ariaLabel, period, anch
     const method = el('div', 'ai-drilldown-method');
     method.style.cssText = 'margin-top:.75rem;color:var(--ai-muted);font-size:.75rem;';
 
-    dialog.append(head, bar, body, method);
+    const dated = Boolean(period.start && period.end);
+    const search = el('input');
+    const navigation = el('div');
+    dialog.append(head);
+    if (dated) dialog.append(bar);
+    if (searchable) {
+        search.type = 'search';
+        search.maxLength = 100;
+        search.placeholder = 'Найти товар по названию, коду или артикулу';
+        search.setAttribute('aria-label', search.placeholder);
+        search.style.cssText = 'width:100%;font:inherit;padding:.5rem;border-radius:.5rem;background:var(--ai-surface);color:var(--ai-ink);border:1px solid var(--ai-line);';
+        dialog.append(search, navigation);
+    }
+    dialog.append(body, method);
     backdrop.append(dialog);
     document.body.append(backdrop);
 
@@ -175,7 +189,8 @@ function openDrilldownShell({ kicker: kickerText, title, ariaLabel, period, anch
 
     const view = { body, method, periodText, message, appendNotes };
 
-    const load = async () => {
+    const load = async (page = 1) => {
+        if (closed) return;
         const own = ++request;
         const start = from.value;
         const end = to.value;
@@ -183,12 +198,13 @@ function openDrilldownShell({ kicker: kickerText, title, ariaLabel, period, anch
         periodText.textContent = `Период: ${dayMonthYear(start)} – ${dayMonthYear(end)}`;
         method.textContent = '';
 
-        if (!ISO_DAY.test(start) || !ISO_DAY.test(end) || start > end) {
+        if (dated && (!ISO_DAY.test(start) || !ISO_DAY.test(end) || start > end)) {
             message('Укажите период: дата начала не позже даты конца.', true);
 
             return;
         }
 
+        navigation.replaceChildren();
         message(loadingText);
         apply.disabled = true;
 
@@ -201,7 +217,7 @@ function openDrilldownShell({ kicker: kickerText, title, ariaLabel, period, anch
                     Accept: 'application/json',
                     'X-CSRF-TOKEN': document.querySelector('meta[name="csrf-token"]')?.content ?? '',
                 },
-                body: JSON.stringify({ ...requestBody, start, end }),
+                body: JSON.stringify({ ...requestBody, ...(dated ? { start, end } : {}), ...(searchable ? { page, search: search.value.trim() } : {}) }),
             });
             const payload = await response.json().catch(() => null);
 
@@ -214,6 +230,12 @@ function openDrilldownShell({ kicker: kickerText, title, ariaLabel, period, anch
             }
 
             render(payload, view);
+            if (searchable && payload.total > payload.size && payload.size > 0) {
+                const pager = createPager({ pages: Math.ceil(payload.total / payload.size), load });
+                pager.show(payload.page);
+                navigation.append(pager.element);
+            }
+            dialog.scrollTop = 0;
         } catch {
             if (!closed && own === request) message('Не удалось связаться с сервером. Попробуйте ещё раз.', true);
         } finally {
@@ -221,7 +243,14 @@ function openDrilldownShell({ kicker: kickerText, title, ariaLabel, period, anch
         }
     };
 
-    apply.addEventListener('click', load);
+    let timer;
+    search.addEventListener('input', () => {
+        ++request;
+        clearTimeout(timer);
+        navigation.replaceChildren();
+        timer = setTimeout(() => load(), 250);
+    });
+    apply.addEventListener('click', () => load());
     [from, to].forEach((input) => input.addEventListener('keydown', (event) => {
         if (event.key === 'Enter') load();
     }));
@@ -596,5 +625,53 @@ export function openStoreDeadStock({ store, period, currency, anchor }) {
         failureText: 'Не удалось получить список товаров. Попробуйте ещё раз.',
         requestBody: { store },
         render,
+    });
+}
+
+export function openCategoryProducts({ category, period, anchor, source, selection }) {
+    const context = { nomenclature: 'Номенклатура', sales: 'Товары с продажами', stock: 'Товары в остатках' };
+    openDrilldownShell({
+        kicker: context[source],
+        title: category,
+        ariaLabel: `Товары категории «${category}»`,
+        period: source === 'sales' ? period ?? {} : {},
+        searchable: true,
+        anchor,
+        endpoint: '/chat/category-products',
+        loadingText: 'Загружаю товары…',
+        failureText: 'Не удалось получить товары категории.',
+        requestBody: { category, source, selection },
+        render(payload, { body, method }) {
+            const { items, total, page, size } = payload;
+            const first = (page - 1) * size + 1;
+            const count = el('p', null, `Товаров в выборке — ${show(total)}`);
+            count.style.cssText = 'font-weight:600;margin:.75rem 0;color:var(--ai-ink)';
+            count.setAttribute('role', 'status');
+            if (total > size) count.append(' · ' + rangeLabel(first, first + items.length - 1, total));
+            body.replaceChildren(count);
+            method.textContent = 'Каждый код товара учтён один раз.' + (payload.scope?.limited ? ' Действуют ограничения доступа.' : '');
+            if (!items.length) return;
+            const scroll = el('div', 'ai-table-scroll');
+            scroll.style.overflow = 'auto';
+            const table = el('table', 'ai-table');
+            const head = el('thead');
+            const header = el('tr');
+            const columns = { name: 'Товар', sku: 'Код', article: 'Артикул', unit: 'Ед. изм.' };
+            if (source !== 'nomenclature') columns.quantity = source === 'sales' ? 'Продано' : 'Остаток по учёту';
+            Object.values(columns).forEach(label => header.append(el('th', null, label)));
+            head.append(header);
+            const rows = el('tbody');
+            items.forEach(item => {
+                const row = el('tr');
+                Object.keys(columns).forEach(key => {
+                    const value = key === 'quantity' ? show(item[key]) : String(item[key] ?? '');
+                    row.append(el('td', key === 'quantity' ? 'is-num' : null, value || '—'));
+                });
+                rows.append(row);
+            });
+            table.append(head, rows);
+            scroll.append(table);
+            body.append(scroll);
+        },
     });
 }

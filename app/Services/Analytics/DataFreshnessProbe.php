@@ -8,6 +8,7 @@ use App\Exceptions\DataSourceUnavailableException;
 use App\Services\Authorization\CategoryScope;
 use App\Services\Data\ClickHouseService;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 /**
@@ -64,6 +65,108 @@ final class DataFreshnessProbe
         }
 
         return $measured;
+    }
+
+    /**
+     * Полнота последних дней продаж: до какого дня данные полны и какие крайние дни загружены частично.
+     *
+     * `max(date)` называет последний день, в котором есть хоть одна строка, а не последний полный. Выгрузка,
+     * остановленная посреди дня, оставляет «последним днём» его половину — и сравнение недель с ним
+     * даёт минус там, где на деле плюс. Критерий — объём дня против медианы тех же дней недели
+     * (`DayCompleteness`, порог `semantic-layer.thresholds.complete_day_ratio`).
+     *
+     * Сбой проверки не скрывается: он пишется в журнал, а ответ говорит «не определено» (`available = false`),
+     * и вызывающий берёт `sales_last_date` так, как брал всегда.
+     *
+     * @return array{
+     *     last_date: string|null,
+     *     complete_through: string|null,
+     *     partial_days: list<array{date: string, lines: int, stores: int, expected_lines: int, expected_stores: int, share: float}>,
+     *     ratio: float,
+     *     judged: bool,
+     *     available: bool
+     * }
+     */
+    public function completeness(): array
+    {
+        $ratio = (float) config('semantic-layer.thresholds.complete_day_ratio', 0.85);
+        $weeks = max(2, (int) config('semantic-layer.thresholds.complete_day_baseline_weeks', 4));
+        $lookback = max(1, (int) config('semantic-layer.thresholds.complete_day_lookback_days', 10));
+
+        $unknown = ['last_date' => null, 'complete_through' => null, 'partial_days' => [], 'ratio' => $ratio, 'judged' => false, 'available' => false];
+
+        $probe = $this->probe();
+        $last = $probe['sales_last_date'] ?? null;
+
+        if (! is_string($last) || $last === '') {
+            return $unknown;
+        }
+
+        $last = substr($last, 0, 10);
+        $key = 'analytics:day-completeness:'.md5(implode('|', [$last, (string) ($probe['sales_rows'] ?? ''), $ratio, $weeks, $lookback]));
+        $cached = Cache::get($key);
+
+        if (is_array($cached)) {
+            return $cached;
+        }
+
+        $from = (new \DateTimeImmutable($last))->modify('-'.($lookback + $weeks * 7).' days')->format('Y-m-d');
+
+        try {
+            $rows = CategoryScope::withoutScope(fn (): array => $this->clickHouse->readQuery(sprintf(
+                "SELECT toString(date) AS day, count() AS lines, uniqExact(warehouse) AS stores FROM %s WHERE date >= '%s' GROUP BY date ORDER BY date",
+                $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES),
+                $from,
+            )));
+        } catch (Throwable $e) {
+            Log::warning('Day completeness could not be measured', [
+                'reason' => $e instanceof DataSourceUnavailableException ? $e->reason() : 'unknown',
+                'error' => $e->getMessage(),
+            ]);
+
+            return $unknown;
+        }
+
+        $days = [];
+
+        foreach ($rows as $row) {
+            if (isset($row['day'])) {
+                $days[] = ['date' => (string) $row['day'], 'lines' => (int) ($row['lines'] ?? 0), 'stores' => (int) ($row['stores'] ?? 0)];
+            }
+        }
+
+        if ($days === []) {
+            return $unknown;
+        }
+
+        $result = DayCompleteness::evaluate($days, $ratio, $weeks, $lookback) + ['available' => true];
+
+        Cache::put($key, $result, self::CACHE_TTL_SECONDS);
+
+        return $result;
+    }
+
+    /**
+     * Последний полный день продаж либо null, если определить нельзя (витрина молчит или ни один из последних дней не полон).
+     */
+    public function completeThrough(): ?string
+    {
+        $completeness = $this->completeness();
+
+        return $completeness['available'] ? $completeness['complete_through'] : null;
+    }
+
+    /**
+     * Даты крайних неполных дней продаж (может быть пусто).
+     *
+     * @return list<string>
+     */
+    public function partialTailDates(): array
+    {
+        return array_values(array_map(
+            static fn (array $day): string => $day['date'],
+            $this->completeness()['partial_days'],
+        ));
     }
 
     /**

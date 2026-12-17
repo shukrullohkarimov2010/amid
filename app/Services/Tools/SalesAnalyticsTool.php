@@ -270,6 +270,13 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             throw DataSourceUnavailableException::clickHouse();
         }
 
+        if ($rows === []) {
+            $this->confirmEmpty($where);
+
+            return $this->success(['metric' => 'revenue', 'period' => $dateRange, 'status' => 'no_data', 'no_data_for_period' => true,
+                'conclusion' => 'За выбранный период с указанными условиями продаж не найдено.', 'data_source' => 'clickhouse']);
+        }
+
         $data = array_map(static fn (array $row): array => [
             'date' => $row['group_key'] ?? null,
             'value' => (float) ($row['total'] ?? 0),
@@ -292,7 +299,7 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
     {
         $where = $this->buildWhereClause($dateRange, $category, $warehouse);
 
-        $query = 'SELECT '
+        $query = 'SELECT count() AS source_row_count, '
             .'sum(revenue) AS total_revenue, '
             .'sum(cost) AS total_cost, '
             .'sum(margin) AS total_margin '
@@ -303,6 +310,16 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
 
         if ($rows === null) {
             throw DataSourceUnavailableException::clickHouse();
+        }
+
+        if ($rows === []) {
+            throw DataSourceUnavailableException::clickHouse();
+        }
+        if (isset($rows[0]['source_row_count']) && (int) $rows[0]['source_row_count'] === 0) {
+            $this->confirmEmpty($where);
+
+            return $this->success(['metric' => 'margin', 'period' => $dateRange, 'status' => 'no_data', 'no_data_for_period' => true,
+                'conclusion' => 'За выбранный период с указанными условиями продаж не найдено.', 'data_source' => 'clickhouse']);
         }
 
         $row = $rows[0] ?? [];
@@ -317,7 +334,7 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             'total_revenue' => $totalRevenue,
             'total_cost' => $totalCost,
             'total_margin' => $totalMargin,
-            'margin_percent' => $totalRevenue > 0 ? round(($totalMargin / $totalRevenue) * 100, 2) : 0.0,
+            'margin_percent' => $totalRevenue > 0 ? round(($totalMargin / $totalRevenue) * 100, 2) : null,
             'data_source' => 'clickhouse',
         ]);
     }
@@ -329,7 +346,7 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
     {
         $where = $this->buildWhereClause($dateRange, $category, $warehouse);
 
-        $query = 'SELECT '
+        $query = 'SELECT count() AS source_row_count, '
             .'count(DISTINCT document_id) AS total_transactions, '
             .'sum(revenue) AS total_revenue '
             ."FROM {$this->table('sales')} "
@@ -341,6 +358,16 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             throw DataSourceUnavailableException::clickHouse();
         }
 
+        if ($rows === []) {
+            throw DataSourceUnavailableException::clickHouse();
+        }
+        if (isset($rows[0]['source_row_count']) && (int) $rows[0]['source_row_count'] === 0) {
+            $this->confirmEmpty($where);
+
+            return $this->success(['metric' => 'average_check', 'period' => $dateRange, 'status' => 'no_data', 'no_data_for_period' => true,
+                'conclusion' => 'За выбранный период с указанными условиями продаж не найдено.', 'data_source' => 'clickhouse']);
+        }
+
         $row = $rows[0] ?? [];
         $totalTransactions = (int) ($row['total_transactions'] ?? 0);
         $totalRevenue = (float) ($row['total_revenue'] ?? 0);
@@ -349,7 +376,7 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             'metric' => 'average_check',
             'period' => $dateRange,
             'currency' => Currency::connected(),
-            'average_check' => $totalTransactions > 0 ? round($totalRevenue / $totalTransactions, 2) : 0.0,
+            'average_check' => $totalTransactions > 0 ? round($totalRevenue / $totalTransactions, 2) : null,
             'total_transactions' => $totalTransactions,
             'total_revenue' => $totalRevenue,
             'data_source' => 'clickhouse',
@@ -378,6 +405,13 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
 
         if ($rows === null) {
             throw DataSourceUnavailableException::clickHouse();
+        }
+
+        if ($rows === []) {
+            $this->confirmEmpty($where);
+
+            return $this->success(['metric' => 'top_products', 'period' => $dateRange, 'status' => 'no_data', 'no_data_for_period' => true,
+                'conclusion' => 'За выбранный период с указанными условиями продаж не найдено.', 'data_source' => 'clickhouse']);
         }
 
         $products = [];
@@ -440,11 +474,11 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
         $comparisonWhere = $this->buildWhereClause($comparisonRange, $category, $warehouse);
 
         // Optimized: single query via UNION ALL to get both periods in one HTTP call
-        $query = 'SELECT sum(revenue) AS revenue, sum(margin) AS margin, '
+        $query = 'SELECT sum(revenue) AS revenue, sum(margin) AS margin, count() AS source_row_count, '
             ."'current' AS period_label "
             ."FROM {$this->table('sales')} WHERE {$currentWhere} "
             .'UNION ALL '
-            .'SELECT sum(revenue) AS revenue, sum(margin) AS margin, '
+            .'SELECT sum(revenue) AS revenue, sum(margin) AS margin, count() AS source_row_count, '
             ."'comparison' AS period_label "
             ."FROM {$this->table('sales')} WHERE {$comparisonWhere}";
 
@@ -454,22 +488,39 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             throw DataSourceUnavailableException::clickHouse();
         }
 
-        $current = ['revenue' => 0.0, 'margin' => 0.0];
-        $comparison = ['revenue' => 0.0, 'margin' => 0.0];
-
+        $sides = [];
         foreach ($rows as $row) {
             $label = $row['period_label'] ?? '';
-            if ($label === 'current') {
-                $current = [
-                    'revenue' => (float) ($row['revenue'] ?? 0),
-                    'margin' => (float) ($row['margin'] ?? 0),
-                ];
-            } elseif ($label === 'comparison') {
-                $comparison = [
-                    'revenue' => (float) ($row['revenue'] ?? 0),
-                    'margin' => (float) ($row['margin'] ?? 0),
-                ];
+            if (! in_array($label, ['current', 'comparison'], true) || array_key_exists($label, $sides)
+                || ! is_numeric($row['revenue'] ?? null) || ! is_numeric($row['margin'] ?? null)) {
+                throw DataSourceUnavailableException::clickHouse();
             }
+            $sides[$label] = isset($row['source_row_count']) && (int) $row['source_row_count'] === 0
+                ? null : ['revenue' => (float) $row['revenue'], 'margin' => (float) $row['margin']];
+        }
+        if (count($sides) !== 2) {
+            throw DataSourceUnavailableException::clickHouse();
+        }
+
+        $current = $sides['current'];
+        $comparison = $sides['comparison'];
+        if ($current === null || $comparison === null) {
+            $payload = ['current_period' => $dateRange, 'comparison_period' => $comparisonRange, 'currency' => Currency::connected()];
+            $missing = [];
+            foreach (['current' => $currentWhere, 'comparison' => $comparisonWhere] as $side => $where) {
+                $range = $payload[$side.'_period'];
+                if ($sides[$side] === null) {
+                    $this->confirmEmpty($where);
+                    $missing[] = $range['start'].' — '.$range['end'];
+                } else {
+                    $payload[$side.'_period_only'] = ['period' => $range] + $sides[$side];
+                }
+            }
+            $payload['status'] = count($missing) === 2 ? 'no_data' : 'partial';
+            $payload['no_data_for_period'] = count($missing) === 2;
+            $payload['conclusion'] = 'Нет строк продаж с заданным отбором за '.implode(' и ', $missing).'. Изменение вычислить нельзя.';
+
+            return $payload;
         }
 
         $currentRevenue = $current['revenue'];
@@ -513,6 +564,16 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
                 'margin_pct' => $comparisonMargin > 0 ? round((($currentMargin - $comparisonMargin) / $comparisonMargin) * 100, 2) : null,
             ],
         ];
+
+        $parts = [];
+        foreach (['revenue' => 'Выручка', 'margin' => 'Маржа'] as $key => $label) {
+            $percent = $payload['changes'][$key.'_pct'];
+            $parts[] = sprintf('%s за %s – %s относительно %s – %s: изменение на %s%s%s.',
+                $label, $dateRange['start'], $dateRange['end'], $comparisonRange['start'], $comparisonRange['end'],
+                number_format($payload['changes'][$key.'_abs'], 2, ',', ' '), $payload['currency'] ? ' '.$payload['currency'] : '',
+                $percent === null ? ' (процент не определён)' : ' ('.number_format($percent, 2, ',', ' ').' %)');
+        }
+        $payload['conclusion'] = implode(' ', $parts);
 
         if ($comparisonRevenue <= 0 || $comparisonMargin <= 0) {
             $payload['changes']['pct_note'] = 'Процент не рассчитан там, где за период сравнения нулевая база: это не «0 %», а отсутствие базы для сравнения.';
@@ -577,12 +638,14 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
         // Сравнение с прошлым годом при данных, начинающихся позже: текущий
         // период посчитан, не хватает только базы. Его цифры не прячутся.
         if ($currentSide === 'inside') {
-            $current = $this->compareRanges($dateRange, $dateRange, $category, $warehouse)['current'];
-            $payload['current_period_only'] = [
-                'period' => $dateRange,
-                'revenue' => $current['revenue'],
-                'margin' => $current['margin'],
-            ];
+            $current = $this->compareRanges($dateRange, $dateRange, $category, $warehouse)['current'] ?? null;
+            if ($current !== null) {
+                $payload['current_period_only'] = [
+                    'period' => $dateRange,
+                    'revenue' => $current['revenue'],
+                    'margin' => $current['margin'],
+                ];
+            }
         }
 
         if ($afterEnd && ! $beforeStart) {
@@ -894,7 +957,7 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             .'sum(revenue) AS revenue, '
             .'sum(margin) AS margin, '
             .'count(DISTINCT document_id) AS total_orders, '
-            .'1 AS is_summary '
+            .'count() AS source_row_count, 1 AS is_summary '
             ."FROM {$this->table('sales')} "
             ."WHERE {$where} "
             .'UNION ALL '
@@ -903,7 +966,7 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             .'sum(revenue) AS revenue, '
             .'0 AS margin, '
             .'0 AS total_orders, '
-            .'0 AS is_summary '
+            .'0 AS source_row_count, 0 AS is_summary '
             ."FROM {$this->table('sales')} "
             ."WHERE {$where} "
             .'GROUP BY category ORDER BY revenue DESC LIMIT 1';
@@ -912,6 +975,20 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
 
         if ($rows === null) {
             throw DataSourceUnavailableException::clickHouse();
+        }
+
+        if ($rows === []) {
+            throw DataSourceUnavailableException::clickHouse();
+        }
+        $summary = array_values(array_filter($rows, static fn (array $item): bool => (int) ($item['is_summary'] ?? 0) === 1))[0] ?? null;
+        if ($summary === null) {
+            throw DataSourceUnavailableException::clickHouse();
+        }
+        if (isset($summary['source_row_count']) && (int) $summary['source_row_count'] === 0) {
+            $this->confirmEmpty($where);
+
+            return $this->success(['metric' => 'summary', 'period' => $dateRange, 'status' => 'no_data', 'no_data_for_period' => true,
+                'conclusion' => 'За выбранный период с указанными условиями продаж не найдено.', 'data_source' => 'clickhouse']);
         }
 
         $revenue = 0.0;
@@ -935,8 +1012,8 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             'currency' => Currency::connected(),
             'revenue' => $revenue,
             'margin' => $margin,
-            'margin_percent' => $revenue > 0 ? round(($margin / $revenue) * 100, 2) : 0.0,
-            'average_check' => $totalOrders > 0 ? round($revenue / $totalOrders, 2) : 0.0,
+            'margin_percent' => $revenue > 0 ? round(($margin / $revenue) * 100, 2) : null,
+            'average_check' => $totalOrders > 0 ? round($revenue / $totalOrders, 2) : null,
             'total_orders' => $totalOrders,
             'top_category' => $topCategory,
             'data_source' => 'clickhouse',
@@ -1084,6 +1161,14 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             ]);
 
             return null;
+        }
+    }
+
+    private function confirmEmpty(string $where): void
+    {
+        $check = $this->queryClickHouse("SELECT count() AS matching_rows FROM {$this->table('sales')} WHERE {$where} LIMIT 1");
+        if (! in_array($check[0]['matching_rows'] ?? null, [0, '0'], true)) {
+            throw DataSourceUnavailableException::clickHouse();
         }
     }
 }

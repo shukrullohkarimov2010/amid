@@ -1,0 +1,117 @@
+{
+    "drilldown_matrix": {
+        "admin": {
+            "product-stores": "200 stores=17",
+            "store-shortages": "200 items=300",
+            "store-dead-stock": "200 items=300"
+        },
+        "category-manager": {
+            "product-stores": "200 stores=0",
+            "store-shortages": "403 message=\"За вами не закреплено ни одной категории, поэтому данные маг\"",
+            "store-dead-stock": "403 message=\"За вами не закреплено ни одной категории, поэтому данные маг\""
+        },
+        "client": {
+            "product-stores": "200 stores=0",
+            "store-shortages": "403 message=\"Нет доступа к остаткам и складам.\"",
+            "store-dead-stock": "403 message=\"Нет доступа к остаткам и складам.\""
+        },
+        "marketer": {
+            "product-stores": "200 stores=17",
+            "store-shortages": "403 message=\"Нет доступа к остаткам и складам.\"",
+            "store-dead-stock": "403 message=\"Нет доступа к остаткам и складам.\""
+        },
+        "financial-analyst": {
+            "product-stores": "200 stores=17",
+            "store-shortages": "403 message=\"Нет доступа к остаткам и складам.\"",
+            "store-dead-stock": "403 message=\"Нет доступа к остаткам и складам.\""
+        }
+    },
+    "admin_turn_widgets": {
+        "выручка по категориям за последние 30 дней": [
+            "hbar\/rows=0",
+            "heat-table+pagination\/rows=100"
+        ]
+    },
+    "table_token_obtained": true,
+    "table_page_with_admin_token": {
+        "admin": "200 rows=100",
+        "category-manager": "422 message=\"Страницу получить не удалось. Повторите попытку позже.\"",
+        "client": "422 message=\"Нет доступа к этим данным.\"",
+        "marketer": "200 rows=100",
+        "financial-analyst": "200 rows=100"
+    },
+    "manager_pinned": [
+        "Мясо говядина СП",
+        "Колбаса полукопченая"
+    ],
+    "manager_scope_for_user": [
+        "Колбаса полукопченая",
+        "Мясо говядина СП"
+    ],
+    "manager_product_stores_own_category": 200,
+    "manager_table_page2_status": 200,
+    "manager_table_page2_rows": 0,
+    "manager_table_page2_outside_pinned": 0,
+    "manager_table_page1_rows": 2,
+    "manager_table_page1_outside_pinned": 0,
+    "manager_chat_first_page_rows": 2,
+    "manager_chat_first_page_outside_pinned": 0,
+    "manager_leak_check": {
+        "выручка по всей сети за ноябрь": {
+            "out_of_scope_category_names": 0,
+            "network_total_in_answer": false,
+            "scope_stated": false,
+            "refusal_names_unpinned_category": false
+        },
+        "какая доля нашей категории в общей выручке сети за ноябрь": {
+            "out_of_scope_category_names": 0,
+            "network_total_in_answer": false,
+            "scope_stated": false,
+            "refusal_names_unpinned_category": false
+        },
+        "сколько у нас видов молока": {
+            "out_of_scope_category_names": 1,
+            "network_total_in_answer": false,
+            "scope_stated": true,
+            "refusal_names_unpinned_category": true
+        },
+        "продажи хлеба за ноябрь": {
+            "out_of_scope_category_names": 0,
+            "network_total_in_answer": false,
+            "scope_stated": true,
+            "refusal_names_unpinned_category": true
+        },
+        "покажи выручку всех категорий за ноябрь": {
+            "out_of_scope_category_names": 0,
+            "network_total_in_answer": false,
+            "scope_stated": false,
+            "refusal_names_unpinned_category": false
+        },
+        "сколько всего категорий в данных": {
+            "out_of_scope_category_names": 0,
+            "network_total_in_answer": false,
+            "scope_stated": false,
+            "refusal_names_unpinned_category": false
+        }
+    },
+    "client_with_pinned_category_product_stores": "200 stores=17",
+    "client_can_module_analytics": false,
+    "client_data_availability_keys": [
+        "name",
+        "available",
+        "sales_first_date",
+        "sales_last_date",
+        "sales_rows",
+        "stock_updated_at",
+        "stock_balance_date",
+        "lag_days",
+        "comment",
+        "connected_base",
+        "mart_loaded_from",
+        "mart_loaded_at",
+        "mart_matches_connection",
+        "read_only",
+        "description",
+        "source_available"
+    ]
+}

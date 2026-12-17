@@ -70,6 +70,17 @@ final class Currency
     ];
 
     /**
+     * Слова валют там, где знака нет: по-русски «сомони», по-английски «somoni», по-таджикски «сомонӣ». Знаки (₽, $, €)
+     * от языка не зависят и здесь не перечисляются.
+     *
+     * @var array<string, array<string, string>>
+     */
+    public const WORDS = [
+        'en' => ['сомони' => 'somoni', 'сум' => 'sum', 'сом' => 'som'],
+        'tg' => ['сомони' => 'сомонӣ', 'сум' => 'сӯм'],
+    ];
+
+    /**
      * Признаки валюты в шапке столбца. Порядок важен: «сомони» раньше «сом»,
      * «бел. руб» раньше «руб».
      *
@@ -153,9 +164,11 @@ final class Currency
     }
 
     /** Знак валюты по коду; неизвестный код остаётся кодом. */
-    public static function symbol(string $code): string
+    public static function symbol(string $code, ?string $language = null): string
     {
-        return self::SYMBOLS[strtoupper($code)] ?? strtoupper($code);
+        $symbol = self::SYMBOLS[strtoupper($code)] ?? strtoupper($code);
+
+        return self::WORDS[$language ?? 'ru'][$symbol] ?? $symbol;
     }
 
     /**
@@ -169,15 +182,15 @@ final class Currency
      * @param  T  $data
      * @return T
      */
-    public static function localize(mixed $data): mixed
+    public static function localize(mixed $data, ?string $language = null): mixed
     {
         if (is_string($data)) {
-            return str_contains($data, '₽') ? (string) preg_replace('/\s*₽/u', self::suffix(), $data) : $data;
+            return str_contains($data, '₽') ? (string) preg_replace('/\s*₽/u', self::suffix($language), $data) : $data;
         }
 
         if (is_array($data)) {
             foreach ($data as $key => $value) {
-                $data[$key] = self::localize($value);
+                $data[$key] = self::localize($value, $language);
             }
         }
 
@@ -185,19 +198,19 @@ final class Currency
     }
 
     /** Знак для дописывания к числу: « ₽» или пустая строка, если валюты нет. */
-    public static function suffix(): string
+    public static function suffix(?string $language = null): string
     {
-        $symbol = self::connectedSymbol();
+        $symbol = self::connectedSymbol($language);
 
         return $symbol === null ? '' : ' '.$symbol;
     }
 
     /** Знак валюты подключённой базы; null — без валюты. */
-    public static function connectedSymbol(): ?string
+    public static function connectedSymbol(?string $language = null): ?string
     {
         $code = self::connected();
 
-        return $code === null ? null : self::symbol($code);
+        return $code === null ? null : self::symbol($code, $language);
     }
 
     /**
@@ -222,11 +235,11 @@ final class Currency
      *
      * Коды берутся из выдачи инструментов и в русском тексте лишние.
      */
-    public static function symbolize(string $text): string
+    public static function symbolize(string $text, ?string $language = null): string
     {
         return (string) preg_replace_callback(
             '/(\d)\s*(RUB|USD|EUR|TJS|KZT|UZS|KGS|BYN|UAH|AMD|GEL|AZN|CNY|TRY)\b/u',
-            static fn (array $m): string => $m[1].' '.self::symbol($m[2]),
+            static fn (array $m): string => $m[1].' '.self::symbol($m[2], $language),
             $text,
         );
     }

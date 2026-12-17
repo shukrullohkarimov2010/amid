@@ -33,6 +33,34 @@ final class ChatAllowsOneActiveAnswerPerUserTest extends TestCase
             });
     }
 
+    public function test_the_same_user_id_in_two_databases_can_answer_concurrently(): void
+    {
+        $original = [$_ENV, $_SERVER];
+        try {
+            $_SERVER['DB_URL'] = $_ENV['DB_URL'] = '';
+            $_SERVER['DB_DATABASE'] = $_ENV['DB_DATABASE'] = 'first_chat_test';
+            $first = require config_path('cache.php');
+            $_SERVER['DB_DATABASE'] = $_ENV['DB_DATABASE'] = 'second_chat_test';
+            $second = require config_path('cache.php');
+        } finally {
+            [$_ENV, $_SERVER] = $original;
+        }
+        $this->assertNotSame($first['prefix'], $second['prefix']);
+        $key = 'chat-stream:user:test-'.uniqid();
+        $firstStore = Cache::build($first['stores']['file']);
+        $secondStore = Cache::build($second['stores']['file']);
+        $firstLock = $firstStore->lock($key, 30);
+        $secondLock = $secondStore->lock($key, 30);
+        try {
+            $this->assertTrue($firstLock->get());
+            $this->assertFalse($firstStore->lock($key, 30)->get());
+            $this->assertTrue($secondLock->get());
+        } finally {
+            $firstLock->release();
+            $secondLock->release();
+        }
+    }
+
     public function test_a_second_question_is_refused_while_the_first_is_still_answering(): void
     {
         $user = User::factory()->create();

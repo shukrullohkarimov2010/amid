@@ -17,15 +17,19 @@ use App\DTO\Agent\Audience;
 use App\DTO\Agent\QueryPlan;
 use App\DTO\ToolCall;
 use App\DTO\ToolCallDefinition;
+use App\Enums\AnswerStatus;
 use App\Enums\FinishReason;
 use App\Exceptions\DataSourceUnavailableException;
 use App\Models\OneCSetting;
 use App\Models\User;
 use App\Services\Analytics\AnalyticsSchema;
+use App\Services\Analytics\SourceHealth;
 use App\Services\Analytics\ClosestProducts;
 use App\Services\Analytics\MartOrigin;
+use App\Services\Analytics\Provenance;
+use App\Services\Analytics\SupplierGroups;
 use App\Services\Authorization\AccessControlService;
-use App\Services\Authorization\CategoryScope;
+use App\Services\Authorization\AccessScope;
 use App\Services\Charts\ChartSpecBuilder;
 use App\Services\Charts\WidgetBuilder;
 use App\Services\Data\ClickHouseService;
@@ -46,6 +50,8 @@ use App\Services\Verification\SourceCitationChecker;
 use App\Services\Verification\TextProvenanceChecker;
 use App\Support\Currency;
 use App\Support\Measures;
+use App\Support\NumberFormat;
+use App\Support\SeriesLabels;
 use Carbon\CarbonImmutable;
 use Generator;
 use Illuminate\Support\Facades\Log;
@@ -111,6 +117,8 @@ class AgentService
 
     /** Запрос не уложился в отведённое время: источник жив, данные есть, ответа нет. */
     private const TOOL_ERROR_TIMEOUT = 'data_source_timeout';
+
+    private const VERIFICATION_FAILED = 'Не удалось подтвердить ответ по данным источника. Непроверенные значения скрыты.';
 
     private const CHECK_FAILED = 'Проверить не удалось: при обращении к данным произошёл сбой. Это не значит, что данных нет, '
         .'и дело не в формулировке. Повторите вопрос через минуту.';
@@ -292,6 +300,9 @@ class AgentService
         .'Например: «выручка за прошлый месяц», «топ 10 товаров по количеству», '
         .'«чего не хватает на складах».';
 
+    /** Период назван словами, которых словарь не знает: молча подставлять срок по умолчанию нельзя. */
+    public const ASK_PERIOD = 'Не удалось распознать период в вопросе («:word»). Назовите его, например: «за прошлый месяц», «за последние 7 дней» или «за ноябрь» — и я посчитаю.';
+
     private const THANKS = 'Пожалуйста. Если понадобится ещё что-то посчитать — спрашивайте.';
 
     /**
@@ -310,6 +321,15 @@ class AgentService
      * на такую реплику выглядит непониманием простого слова.
      */
     private const ACKNOWLEDGED = 'Понял. Спрашивайте, когда понадобится посчитать.';
+
+    /** Подтверждение выбора языка: одна фраза на каждый язык; текст берётся из `lang/<язык>.json` на выбранном языке. */
+    private const LANGUAGE_CONFIRMED_RUSSIAN = 'Хорошо, дальше отвечаю по-русски. Вернуться к языку вопроса можно просьбой «отвечай на языке вопроса».';
+
+    private const LANGUAGE_CONFIRMED_ENGLISH = 'Хорошо, дальше отвечаю по-английски. Вернуться к языку вопроса можно просьбой «отвечай на языке вопроса».';
+
+    private const LANGUAGE_CONFIRMED_TAJIK = 'Хорошо, дальше отвечаю по-таджикски. Вернуться к языку вопроса можно просьбой «отвечай на языке вопроса».';
+
+    private const LANGUAGE_CONFIRMED_AUTO = 'Хорошо, дальше отвечаю на языке вашего вопроса.';
 
     private const CANNOT_INTERPRET = 'Я не понял, что именно посчитать по этому вопросу — переформулируйте, '
         ."пожалуйста.\n\nПо данным магазина я могу измерить:\n"
@@ -517,6 +537,18 @@ class AgentService
 
     /** @var list<array{from: string, to: string}> как поняты слова с опечатками в текущем вопросе */
     private array $typoCorrections = [];
+
+    /** Кадр удавшегося запроса текущего вопроса (`meta.frame` ответа); null — состояние диалога выключено или плана нет */
+    private ?DialogueFrame $frameForAnswer = null;
+
+    /** Язык вопроса (ru, tg, en): на нём пишется ответ; задаётся в начале каждого вопроса */
+    private string $answerLanguage = LanguageDetector::RUSSIAN;
+
+    /** Явный выбор языка, который надо запомнить в разговоре: ru, tg, en или `auto` (вернуться к языку вопроса); null — выбора нет */
+    private ?string $languageRecord = null;
+
+    /** Реплика была одной просьбой выбрать язык: на неё отвечает подтверждение, без обращения к данным */
+    private bool $languageDirectiveOnly = false;
 
     public function __construct(
         private readonly LLMDriver $llm,
@@ -875,21 +907,19 @@ class AgentService
             return null;
         }
 
-        $money = static fn (mixed $value): string => number_format((float) $value, 2, ',', ' ');
-        $units = static fn (mixed $value): string => number_format((float) $value, 0, ',', ' ');
+        $money = static fn (mixed $value): string => NumberFormat::number((float) $value, 2);
+        $units = static fn (mixed $value): string => NumberFormat::number((float) $value, 0);
         $cost = (float) ($totals['stock_real_cost'] ?? 0);
 
-        $text = sprintf(
-            '%s: товара на %s ₽ по цене последней продажи%s. Остаток — %s ед. (часть товара весовая, поэтому это не штуки), доступно за вычетом резерва — %s ед. '
-                .'Данные на момент последней выгрузки остатков.',
-            $scope === null ? 'По всей сети (магазины и распределительные центры)' : mb_strtoupper(mb_substr($scope, 0, 1)).mb_substr($scope, 1),
-            $money($totals['stock_value']),
-            $cost > 0 ? sprintf(', %s ₽ по себестоимости', $money($cost)) : '',
-            $units($totals['stock_quantity'] ?? 0),
-            $units($totals['stock_available'] ?? 0),
-        );
+        $text = $this->say(':scope: товара на :value ₽ по цене последней продажи:cost. Остаток — :quantity ед. (часть товара весовая, поэтому это не штуки), доступно за вычетом резерва — :available ед. Данные на момент последней выгрузки остатков.', [
+            'scope' => $scope === null ? $this->say('По всей сети (магазины и распределительные центры)') : mb_strtoupper(mb_substr($scope, 0, 1)).mb_substr($scope, 1),
+            'value' => $money($totals['stock_value']),
+            'cost' => $cost > 0 ? $this->say(', :cost ₽ по себестоимости', ['cost' => $money($cost)]) : '',
+            'quantity' => $units($totals['stock_quantity'] ?? 0),
+            'available' => $units($totals['stock_available'] ?? 0),
+        ]);
 
-        return Currency::localize($text);
+        return Currency::localize($text, $this->answerLanguage);
     }
 
     /**
@@ -1023,6 +1053,150 @@ class AgentService
     }
 
     /**
+     * @param  list<array{role: string, content: string}>  $context
+     * @param  array<string, mixed>  $options
+     * @return array{content: string, metadata: array<string, mixed>}|null
+     */
+    private function analyzeConversation(string $query, array $context, bool $onDataset, ?User $user, array $options): ?array
+    {
+        $analysis = new ConversationalAnalysis;
+        if ($onDataset || ! config('chat.planner_enabled', true) || ! $analysis->applies($query, $context !== [])
+            || $this->asksOutsideInfo($query)) {
+            return null;
+        }
+
+        if (! $analysis->refersToResult($query) && preg_match('/чек|корзин|недостач|излишк/iu', $query)) {
+            $plans = $this->planner->planAll($query);
+            if (count($plans) === 1) {
+                $args = $plans[0]->arguments;
+                if (isset($args['other_category']) || isset($args['partner_dimension'])
+                    || (in_array('shortage_amount', $args['measures'] ?? [], true) && in_array('surplus_amount', $args['measures'] ?? [], true))) {
+                    return null;
+                }
+            }
+        }
+
+        $tools = [];
+        foreach ($this->getAuthorizedToolDefinitions($user) as $definition) {
+            if (in_array($definition->name, ConversationalAnalysis::TOOLS, true)) {
+                $tools[$definition->name] = $definition;
+            }
+        }
+        if (! isset($tools['run_pivot_query'], $tools['calculate'])) {
+            return null;
+        }
+
+        $messages = $this->withChosenPeriodInstruction([['role' => 'system', 'content' => $analysis->instructions()]]);
+        $messages = [...$messages, ...$context, ['role' => 'user', 'content' => $query]];
+        $conversation = implode("\n", array_column($context, 'content'));
+        $priorQuestions = $this->userQuestionsIn($context);
+        $userHistory = implode("\n", $priorQuestions);
+        $calls = [];
+        $used = 0;
+        $ranking = $options['previous_ranking'] ?? null;
+        $scopeHash = AccessScope::forUser($user)->hash;
+        if (! $analysis->refersToResult($query) || ($ranking['scope'] ?? null) !== $scopeHash || ! is_array($ranking['arguments'] ?? null)) {
+            $ranking = null;
+        }
+        if ($ranking !== null) {
+            $arguments = $ranking['arguments'];
+            $arguments['limit'] = min(20, max(2, (int) ($arguments['limit'] ?? 10)));
+            $replay = $this->callWithChosenPeriod(new ToolCall('previous_ranking', 'run_pivot_query', $arguments));
+            $result = $this->executeToolWithGuard($replay, $user, [], $query, $conversation);
+            if (($result['success'] ?? false) === true) {
+                $calls[] = new ToolCall($replay->id, $replay->name, $replay->arguments, $result);
+                $messages[] = ['role' => 'assistant', 'content' => '', 'tool_calls' => $this->formatToolCalls([$replay])];
+                $messages[] = ['role' => 'tool', 'tool_call_id' => $replay->id, 'content' => json_encode($analysis->evidence($result), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)];
+                $messages[] = ['role' => 'user', 'content' => 'Это повтор исходного рейтинга. Сохрани его разрез, точные имена и отборы. Для общего итога сохрани фильтры рейтинга и убери разрез. Для другого периода измени даты. Ответь на последний вопрос: '.$query];
+                $used++;
+            }
+        }
+        $requestedGroupCalculation = false;
+        for ($round = 0; $round <= self::MAX_TOOL_CALL_DEPTH + 1; $round++) {
+            $lastRound = $round === self::MAX_TOOL_CALL_DEPTH + 1 || $used >= self::MAX_TOOL_CALLS;
+            if ($lastRound && $calls !== []) {
+                $messages[] = ['role' => 'user', 'content' => 'Заверши исходный вопрос по уже полученным результатам витрины и расчётам. Если для части ответа не хватает отдельной величины, назови её и приведи проверенные результаты остальных частей. Исходный вопрос: '.$query];
+            }
+            $response = $this->llm->chat($messages, $lastRound ? [] : array_values($tools), $options);
+            if ($response->finishReason === FinishReason::Error) {
+                return null;
+            }
+            if ($response->toolCalls === []) {
+                if ($calls === [] || trim($response->content) === '') {
+                    return null;
+                }
+                if (! $lastRound && ! $requestedGroupCalculation && preg_match('/продаж|продал|выруч|прибыл|рейтинг|остатк/iu', $query) === 1
+                    && array_unique(array_column($calls, 'name')) === ['resolve_entity']
+                    && array_filter($calls, static fn (ToolCall $call): bool => array_filter($call->result['data']['category_groups'] ?? []) !== []) !== []) {
+                    $messages[] = ['role' => 'assistant', 'content' => $response->content];
+                    $messages[] = ['role' => 'user', 'content' => 'Группы найдены. Получи запрошенные показатели инструментом по доступным категориям и исходным периодам.'];
+                    $requestedGroupCalculation = true;
+
+                    continue;
+                }
+                $candidate = $analysis->stockExample($query, $calls)
+                    ?? $this->answerFromExistingResults($response->content, $calls, $messages, $query, $options);
+                $unsourced = $this->provenanceChecker->findUnsourced($candidate, $calls, $query);
+                if ($unsourced !== [] && ! $lastRound) {
+                    $messages[] = ['role' => 'assistant', 'content' => $response->content];
+                    $messages[] = ['role' => 'user', 'content' => 'Проверь числа '.implode(', ', array_slice($unsourced, 0, 8)).' через инструменты. Верни полный исправленный ответ на исходный вопрос со всеми запрошенными величинами: '.$query];
+
+                    continue;
+                }
+
+                $content = $this->verifiedAnswer($candidate, $calls, $user, $query, $options);
+                $calls = $this->asExecuted($calls);
+                $widgets = (new WidgetBuilder)->build($calls, $query);
+                $rankedArguments = $analysis->rankingArguments($calls);
+
+                return [
+                    'content' => (new ChartClaimGuard)->reconcile($this->formatNumbersForReading($content), $widgets, $query),
+                    'metadata' => [
+                        'ranking' => $rankedArguments === null ? null : ['scope' => $scopeHash, 'arguments' => $rankedArguments],
+                        'tool_calls' => $calls, 'total_tool_calls' => count($calls), 'is_data_query' => true,
+                        'chart' => (new ChartSpecBuilder)->build($calls), 'widgets' => $widgets,
+                        'suggestions' => (new FollowUpSuggester($this->planner))->for($query, $calls, $this->askedBefore),
+                    ],
+                ];
+            }
+            if ($lastRound || count($response->toolCalls) + $used > self::MAX_TOOL_CALLS) {
+                return null;
+            }
+            $messages[] = ['role' => 'assistant', 'content' => $response->content, 'tool_calls' => $this->formatToolCalls($response->toolCalls)];
+            foreach ($response->toolCalls as $requested) {
+                $used++;
+                $call = $analysis->withResolvedBasketCategory($this->callWithChosenPeriod($requested), $calls);
+                if ($call->name === 'inventory_analytics' && $analysis->asksStockExample($query)) {
+                    $call = new ToolCall($call->id, $call->name, ['action' => 'coverage_example'] + $call->arguments);
+                }
+                if ($call->name === 'resolve_entity' && ($call->arguments['entity_type'] ?? '') === 'product'
+                    && preg_match('/вместе с|покупают вместе|купили вместе/iu', $query) === 1
+                    && preg_match('/артикул|штрихкод|конкретн\p{L}* товар/iu', $query) !== 1
+                    && is_string($call->arguments['query'] ?? null) && preg_match('/^\p{L}+$/u', $call->arguments['query']) === 1) {
+                    $call = new ToolCall($call->id, $call->name, ['prefer_category' => true] + $call->arguments);
+                }
+                $correction = $analysis->categoryFilterCorrection($query, $call, $calls, $priorQuestions);
+                $result = match (true) {
+                    ! isset($tools[$call->name]) => ['success' => false, 'error' => 'Выберите один из предложенных инструментов.'],
+                    $correction !== null => ['success' => false, 'error' => $correction],
+                    default => $this->executeToolWithGuard($call, $user, $calls, $query, $call->name === 'calculate' ? $userHistory : $conversation),
+                };
+                if (($result['success'] ?? false) === true) {
+                    $calls[] = new ToolCall($call->id, $call->name, $call->arguments, $result);
+                } elseif (in_array($result['code'] ?? '', [self::TOOL_ERROR_FORBIDDEN, 'category_scope', self::TOOL_ERROR_NO_CATEGORIES, 'data_source_unavailable'], true)) {
+                    return null;
+                }
+                $messages[] = [
+                    'role' => 'tool', 'tool_call_id' => $call->id,
+                    'content' => json_encode($analysis->evidence($result), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                ];
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Process a user query end-to-end with function calling loop.
      *
      * Architecture: ТЗ v2.1 Section 7.2
@@ -1036,7 +1210,23 @@ class AgentService
     public function processQuery(string $query, ?User $user = null, array $options = []): AgentResponse
     {
         $this->typoCorrections = [];
+        $this->frameForAnswer = null;
+        $this->languageRecord = null;
+        app(SourceHealth::class)->begin();
         $response = $this->answerQuery($query, $user, $options);
+        $outage = $this->outageInsteadOfMisunderstanding($response->source, $response->metadata);
+
+        if ($outage !== null) {
+            $response = new AgentResponse(
+                content: $outage,
+                source: 'error',
+                userId: $response->userId,
+                query: $response->query,
+                executionTimeMs: $response->executionTimeMs,
+                metadata: [...$response->metadata, 'clarification' => null, 'status' => AnswerStatus::TechnicalError->value, 'source_failure' => true],
+            );
+        }
+
         $note = TypoCorrector::note($this->typoCorrections);
 
         return $note === '' ? $response : new AgentResponse(
@@ -1057,11 +1247,27 @@ class AgentService
     private function answerQuery(string $query, ?User $user, array $options): AgentResponse
     {
         $startTime = microtime(true);
+        $withoutDirective = $this->useLanguageOf($query, $options);
         $this->namesWithNumbers = [];
         $this->periodOverride = $this->periodOverrideFrom($options);
-        $sanitizedQuery = $this->withoutOwnPeriod($this->understoodWords($this->sanitizeInput($query)));
 
-        $policyReply = $this->policyReplyFor($sanitizedQuery);
+        if ($this->languageDirectiveOnly) {
+            $this->typoCorrections = [];
+
+            return $this->buildResponse(
+                content: $this->languageChoiceConfirmation($query),
+                source: 'clarification',
+                status: AnswerStatus::Ok,
+                user: $user,
+                query: $query,
+                startTime: $startTime,
+                metadata: ['tool_calls' => [], 'total_tool_calls' => 0],
+            );
+        }
+
+        $sanitizedQuery = $this->withoutOwnPeriod($this->understoodWords($this->sanitizeInput($withoutDirective)));
+
+        $policyReply = $this->policyReplyFor($sanitizedQuery, $options, $user, $this->sanitizeInput($withoutDirective));
 
         if ($policyReply !== null) {
             Log::info('Request refused by policy before reaching the model', [
@@ -1140,6 +1346,7 @@ class AgentService
             return $this->buildResponse(
                 content: $smallTalk,
                 source: 'clarification',
+                status: AnswerStatus::Ok,
                 user: $user,
                 query: $query,
                 startTime: $startTime,
@@ -1164,6 +1371,7 @@ class AgentService
             return $this->buildResponse(
                 content: $this->dataGaps->answer($gap),
                 source: 'clarification',
+                status: AnswerStatus::DataGap,
                 user: $user,
                 query: $query,
                 startTime: $startTime,
@@ -1171,15 +1379,53 @@ class AgentService
             );
         }
 
-        $plans = ($onDataset || ! config('chat.planner_enabled', true)) ? [] : $this->planner->planAll(
+        $conversationAnswer = $this->analyzeConversation($sanitizedQuery, $context, $onDataset, $user, $options);
+        if ($conversationAnswer !== null) {
+            return $this->buildResponse($conversationAnswer['content'], 'llm', $user, $query, $startTime, $conversationAnswer['metadata']);
+        }
+
+        $followUp = $onDataset ? null : $this->followUpResolution($sanitizedQuery, $options);
+        $plans = $followUp?->kind === FollowUpResolution::PLANS ? $followUp->plans : (($onDataset || ! config('chat.planner_enabled', true)) ? [] : $this->planner->planAll(
             $sanitizedQuery,
             $this->audienceFor($options, $sanitizedQuery),
             $this->lastUserQuestion($context),
             $this->earlierUserQuestions($context),
-        );
-        $plans = ($onDataset || ! config('chat.planner_enabled', true)) ? $plans : $this->withAuditedProduct($plans, $sanitizedQuery, $context, $options);
+            allowProductLookup: true,
+        ));
+        if (! $onDataset && config('chat.planner_enabled', true) && $followUp?->kind !== FollowUpResolution::PLANS
+            && ($selectionAsk = (new QueryMeaningGuard)->missingSelection($sanitizedQuery, $plans)) !== null) {
+            $followUp = FollowUpResolution::clarify($selectionAsk);
+        } else {
+            $plans = ($onDataset || ! config('chat.planner_enabled', true)) ? $plans : $this->withAuditedProduct($plans, $sanitizedQuery, $context, $options);
+        }
+        $periodAsk = ($onDataset || $followUp?->kind === FollowUpResolution::PLANS) ? null : $this->unrecognisedPeriodAsk($sanitizedQuery, $plans);
+
+        if ($periodAsk !== null) {
+            return $this->buildResponse(
+                content: $periodAsk,
+                source: 'clarification',
+                status: AnswerStatus::NeedsClarification,
+                user: $user,
+                query: $query,
+                startTime: $startTime,
+                metadata: ['tool_calls' => [], 'total_tool_calls' => 0, 'is_data_query' => $isDataQuery],
+            );
+        }
+
+        if ($followUp?->kind === FollowUpResolution::CLARIFY) {
+            return $this->buildResponse(
+                content: (string) $followUp->question,
+                source: 'clarification',
+                status: AnswerStatus::NeedsClarification,
+                user: $user,
+                query: $query,
+                startTime: $startTime,
+                metadata: ['tool_calls' => [], 'total_tool_calls' => 0, 'is_data_query' => $isDataQuery],
+            );
+        }
+
         // Просьба без содержания («создай виджет»): что показать, из неё не узнать, и любой план был бы догадкой.
-        if (! $onDataset && $this->planner->isBareRequest($sanitizedQuery)) {
+        if (! $onDataset && $followUp?->kind !== FollowUpResolution::PLANS && $this->planner->isBareRequest($sanitizedQuery) && ! ($plans !== [] && $this->planner->repeatsPreviousInAnotherView($sanitizedQuery))) {
             [$askText, $clarification] = $this->bareRequestAnswer($sanitizedQuery, $this->lastUserQuestion($context), $user);
 
             return $this->buildResponse(
@@ -1200,12 +1446,15 @@ class AgentService
             return $this->buildResponse(
                 content: $absent,
                 source: 'clarification',
+                status: AnswerStatus::NoData,
                 user: $user,
                 query: $query,
                 startTime: $startTime,
                 metadata: ['tool_calls' => [], 'total_tool_calls' => 0, 'is_data_query' => $isDataQuery],
             );
         }
+
+        $this->rememberFrame($plans, $sanitizedQuery, $followUp, $options['frame'] ?? null);
 
         $missingEntity = (! $onDataset && $plans === []) ? $this->planner->missingEntity($sanitizedQuery) : null;
 
@@ -1218,6 +1467,7 @@ class AgentService
             return $this->buildResponse(
                 content: $notFound,
                 source: 'clarification',
+                status: AnswerStatus::NoData,
                 user: $user,
                 query: $query,
                 startTime: $startTime,
@@ -1275,6 +1525,7 @@ class AgentService
             return $this->buildResponse(
                 content: $this->roleRefusalText($failedPlanned),
                 source: 'clarification',
+                status: AnswerStatus::Forbidden,
                 user: $user,
                 query: $query,
                 startTime: $startTime,
@@ -1289,6 +1540,7 @@ class AgentService
             return $this->buildResponse(
                 content: $this->noAnswerText($toolCallHistory, $failedPlanned),
                 source: 'clarification',
+                status: AnswerStatusResolver::forFailedPlans($toolCallHistory, $failedPlanned),
                 user: $user,
                 query: $query,
                 startTime: $startTime,
@@ -1376,6 +1628,7 @@ class AgentService
                     return $this->buildResponse(
                         content: $noAnswer,
                         source: 'clarification',
+                        status: AnswerStatusResolver::forFailedPlans($toolCallHistory, $failedPlanned),
                         user: $user,
                         query: $query,
                         startTime: $startTime,
@@ -1486,6 +1739,9 @@ class AgentService
         $lastContent = $this->answerFromExistingResults($lastContent, $toolCallHistory, $messages, $sanitizedQuery, $options);
         $lastContent = $this->ensureRussian($lastContent, $options);
         $lastContent = $this->nonEmptyAnswer($lastContent, $toolCallHistory);
+        if (! $onDataset) {
+            $lastContent = (new QueryMeaningGuard)->clarification($sanitizedQuery, $toolCallHistory) ?? $lastContent;
+        }
 
         // Отказ «условие не применено» написан приложением: результаты инструментов отвечают на другой вопрос,
         // поэтому ни проверка чисел, ни приписки, ни график по ним к этому тексту не относятся.
@@ -1537,9 +1793,15 @@ class AgentService
             ? $lastContent
             : $this->verifiedAnswer($lastContent, $toolCallHistory, $user, $sanitizedQuery, $options);
 
+        $status = $this->finalStatus($verifiedContent, $lastContent, $clarification !== null || $conditionRefusal, $toolCallHistory, $failedPlanned);
+        if ($status === AnswerStatus::TechnicalError && $this->isRejection($verifiedContent, $lastContent)) {
+            $verifiedContent = $this->say(self::VERIFICATION_FAILED);
+        }
+
         return $this->buildResponse(
             content: (new ChartClaimGuard)->withoutPseudoDiagrams($this->formatNumbersForReading($verifiedContent)),
             source: 'llm',
+            status: $status,
             user: $user,
             query: $query,
             startTime: $startTime,
@@ -1575,34 +1837,323 @@ class AgentService
     {
         $this->typoCorrections = [];
         $noted = false;
+        $this->frameForAnswer = null;
+        $this->languageRecord = null;
+        app(SourceHealth::class)->begin();
 
         foreach ($this->streamAnswer($query, $user, $options) as $event) {
             // Строка «понял … как …» стоит перед первым куском ответа и перед каждой его заменой целиком.
-            if (preg_match('/^event: (token|replace)
-?
-data: (.*?)
-?
-
-?
-$/s', $event, $parts) === 1
+            if (preg_match('/^event: (token|replace)\r?\ndata: (.*?)\r?\n\r?\n$/s', $event, $parts) === 1
                 && ($parts[1] === 'replace' || ! $noted)
                 && ($note = TypoCorrector::note($this->typoCorrections)) !== '') {
                 $payload = json_decode($parts[2], true);
 
                 if (is_array($payload) && is_string($payload[$parts[1]] ?? null)) {
-                    $payload[$parts[1]] = $note.'
-
-'.$payload[$parts[1]];
-                    $event = 'event: '.$parts[1].'
-data: '.json_encode($payload, JSON_UNESCAPED_UNICODE).'
-
-';
+                    $payload[$parts[1]] = $note."\n\n".$payload[$parts[1]];
+                    $event = 'event: '.$parts[1]."\ndata: ".json_encode($payload, JSON_UNESCAPED_UNICODE)."\n\n";
                     $noted = true;
+                }
+            }
+
+            if (preg_match('/^event: done\r?\ndata: (.*?)\r?\n\r?\n$/s', $event, $done) === 1) {
+                $payload = json_decode($done[1], true);
+
+                if (is_array($payload)) {
+                    $outage = $this->outageInsteadOfMisunderstanding((string) ($payload['source'] ?? ''), $payload);
+
+                    if ($outage !== null) {
+                        yield "event: replace\ndata: ".json_encode(['replace' => $outage], JSON_UNESCAPED_UNICODE)."\n\n";
+
+                        $payload['source'] = 'error';
+                        $payload['status'] = AnswerStatus::TechnicalError->value;
+                        $payload['clarification'] = null;
+                        $payload['suggestions'] = [];
+                        $payload['source_failure'] = true;
+                    }
+
+                    $status = AnswerStatus::tryFrom((string) ($payload['status'] ?? ''))
+                        ?? AnswerStatusResolver::forSource((string) ($payload['source'] ?? ''));
+                    $payload['status'] = $status->value;
+                    $payload['language'] = $this->answerLanguage;
+
+                    if ($this->languageRecord !== null) {
+                        $payload['language_choice'] = $this->languageRecord;
+                    }
+
+                    if ($this->frameForAnswer !== null && in_array($status, [AnswerStatus::Ok, AnswerStatus::OkZero], true)) {
+                        $payload['frame'] = $this->frameForAnswer->toArray();
+                    }
+
+                    yield $this->statusEvent($status);
+
+                    $event = "event: done\ndata: ".json_encode($payload, JSON_UNESCAPED_UNICODE)."\n\n";
                 }
             }
 
             yield $event;
         }
+    }
+
+    /**
+     * Текст сбоя вместо «не понял» и уточнений, когда вопрос по данным остался без ответа из-за отказа источника.
+     *
+     * Поиск товара, категории и магазина при отказе витрины считает сущность ненайденной и ведёт вопрос дальше:
+     * человек получает просьбу переформулировать вопрос, который понят полностью. Отказ фиксирует `SourceHealth`;
+     * если после него ни один инструмент не отработал, честный ответ — «проверить не удалось», а не догадка.
+     *
+     * @param  array<string, mixed>  $metadata  метаданные ответа или итоговое событие потока
+     */
+    private function outageInsteadOfMisunderstanding(string $source, array $metadata): ?string
+    {
+        $health = app(SourceHealth::class);
+
+        if (! $health->hadTransientFailure() || ! in_array($source, ['clarification', 'llm'], true)) {
+            return null;
+        }
+
+        if (($metadata['is_data_query'] ?? false) !== true || (int) ($metadata['total_tool_calls'] ?? 0) > 0) {
+            return null;
+        }
+
+        return $this->say($health->onlyTimeouts() ? self::CHECK_TIMED_OUT : self::CHECK_FAILED);
+    }
+
+    /**
+     * Определить язык вопроса и включить его для ответа: от него зависят указание модели и тексты, которые пишет код
+     * (`lang/<язык>.json`). Русский остаётся умолчанием.
+     */
+    private function useLanguageOf(string $query, array $options = []): string
+    {
+        $stored = LanguageChoice::valid($options['language'] ?? null);
+        $found = LanguageChoice::in($query);
+
+        $this->languageDirectiveOnly = false;
+        $this->languageRecord = $stored;
+
+        if ($found !== null) {
+            $this->languageRecord = $found['language'];
+            $this->languageDirectiveOnly = $found['only'];
+            $stored = LanguageChoice::valid($found['language']);
+            $query = $found['rest'];
+        }
+
+        $this->answerLanguage = $stored ?? (new LanguageDetector)->detect($query);
+        app()->setLocale($this->answerLanguage);
+
+        return $query;
+    }
+
+    /**
+     * Подтверждение выбора языка, когда реплика была одной просьбой («отвечай по-английски»). Пишется на выбранном языке;
+     * «на языке вопроса» — на языке самой просьбы.
+     */
+    private function languageChoiceConfirmation(string $query): string
+    {
+        $language = $this->languageRecord === LanguageChoice::AUTO ? (new LanguageDetector)->detect($query) : $this->answerLanguage;
+
+        $this->answerLanguage = $language;
+        app()->setLocale($language);
+
+        return $this->say(match ($this->languageRecord) {
+            LanguageDetector::ENGLISH => self::LANGUAGE_CONFIRMED_ENGLISH,
+            LanguageDetector::TAJIK => self::LANGUAGE_CONFIRMED_TAJIK,
+            LanguageDetector::RUSSIAN => self::LANGUAGE_CONFIRMED_RUSSIAN,
+            default => self::LANGUAGE_CONFIRMED_AUTO,
+        });
+    }
+
+    /**
+     * Текст, который пишет код, на языке ответа: русская фраза — ключ в `lang/<язык>.json`, русский остаётся как есть.
+     *
+     * @param  array<string, string|int|float>  $replace
+     */
+    private function say(string $russian, array $replace = []): string
+    {
+        return __($russian, $replace, $this->answerLanguage);
+    }
+
+    /**
+     * «Поставщик» в нужном числе и языке: по-русски склоняется по числу, по-английски и по-таджикски — по двум формам.
+     */
+    private function supplierWord(int $count): string
+    {
+        return match ($this->answerLanguage) {
+            LanguageDetector::ENGLISH => $count === 1 ? 'supplier' : 'suppliers',
+            LanguageDetector::TAJIK => 'таъминкунанда',
+            default => SupplierGroups::plural($count),
+        };
+    }
+
+    /**
+     * Язык ответа словами для указания модели.
+     */
+    private function languageWord(): string
+    {
+        return match ($this->answerLanguage) {
+            LanguageDetector::TAJIK => 'на таджикском языке (кириллицей)',
+            LanguageDetector::ENGLISH => 'по-английски',
+            default => 'по-русски',
+        };
+    }
+
+    /**
+     * Указание модели о языке ответа: на языке вопроса; названия — как в данных.
+     */
+    private function languageDirective(): string
+    {
+        if ($this->answerLanguage === LanguageDetector::RUSSIAN) {
+            return self::LANGUAGE_DIRECTIVE;
+        }
+
+        return str_replace('только по-русски', 'только '.$this->languageWord(), self::LANGUAGE_DIRECTIVE)
+            .' Названия магазинов, категорий и товаров оставляй точно как в данных, не переводи их и не транслитерируй; '
+            .'числа, даты и валюту пиши так, как принято в языке ответа.';
+    }
+
+    /**
+     * Вопрос на английском или таджикском, где слово периода осталось непереведённым («last fortnight», «ҳафтаи оянда»):
+     * планировщик подставил бы срок по умолчанию и промолчал об этом. Вместо этого спрашиваем период.
+     *
+     * Только для не-русских вопросов и только когда по-русски период после перевода не назван (ни «за прошлый месяц»,
+     * ни месяца, ни года, ни даты): русский разбор остаётся прежним.
+     *
+     * @param  list<QueryPlan>  $plans
+     */
+    private function unrecognisedPeriodAsk(string $sanitizedQuery, array $plans): ?string
+    {
+        if ($this->answerLanguage === LanguageDetector::RUSSIAN || $plans === []) {
+            return null;
+        }
+
+        $namesPeriod = '/за\s+(?:последн|прошл|эт[уо]|вчера|сегодня|позавчера|\d)|с\s+начала|в\s+сравнении\s+с|(?:январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр)|\d{4}|\d{1,2}[.\/]\d{1,2}|(?:вчера|сегодня|позавчера)/u';
+
+        if (preg_match($namesPeriod, mb_strtolower($sanitizedQuery)) === 1) {
+            return null;
+        }
+
+        $periodWords = array_flip(QuestionLexicon::group('period_words'));
+
+        foreach (preg_split('/[^\p{L}]+/u', mb_strtolower($sanitizedQuery), -1, PREG_SPLIT_NO_EMPTY) ?: [] as $word) {
+            if (isset($periodWords[$word])) {
+                return __(self::ASK_PERIOD, ['word' => $word]);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Реплика-продолжение поверх кадра прошлого запроса (`FollowUpResolver`); null — состояние диалога выключено
+     * или кадра нет, диалог идёт по-старому.
+     *
+     * @param  array<string, mixed>  $options
+     */
+    private function followUpResolution(string $sanitizedQuery, array $options): ?FollowUpResolution
+    {
+        if (! config('chat.dialogue_state', false)) {
+            return null;
+        }
+
+        $frame = DialogueFrame::fromArray($options['frame'] ?? null);
+
+        if ($frame === null) {
+            return null;
+        }
+
+        return (new FollowUpResolver($this->planner))->resolve($sanitizedQuery, $frame, Provenance::scopeHash());
+    }
+
+    /**
+     * Запомнить удавшийся запрос кадром: он попадёт в метаданные ответа (`meta.frame`), если ответ окажется удачным.
+     *
+     * @param  list<QueryPlan>  $plans
+     */
+    private function rememberFrame(array $plans, string $sanitizedQuery, ?FollowUpResolution $edit, mixed $previous): void
+    {
+        $this->frameForAnswer = null;
+        if (! config('chat.dialogue_state', false) || $plans === []) {
+            return;
+        }
+
+        $scope = Provenance::scopeHash();
+        $current = DialogueFrame::fromPlan($plans[0], $sanitizedQuery, $this->answerLanguage, AnswerStatus::Ok->value, $scope);
+        $prior = DialogueFrame::fromArray($previous);
+        if ($prior === null || $edit?->kind !== FollowUpResolution::PLANS || $prior->parsed->scopeHash !== $scope) {
+            $this->frameForAnswer = $current;
+
+            return;
+        }
+
+        $window = null;
+        $comparing = count($plans) === 2;
+        if ($comparing) {
+            $window = $this->planner->windowOf($plans[1]->arguments);
+        } elseif (in_array('период', $edit->changes, true)) {
+            $window = $this->planner->windowOf($prior->toPlan()->arguments);
+            if ($window === $this->planner->windowOf($plans[0]->arguments)) {
+                $window = $prior->previousWindow;
+            }
+        } else {
+            $window = $prior->previousWindow;
+        }
+        $this->frameForAnswer = new DialogueFrame($current->parsed, $current->plan, $current->question, previousWindow: $window, comparing: $comparing);
+    }
+
+    /**
+     * Событие потока `status` (контракт C6): машинный статус ответа перед событием `done`.
+     */
+    private function statusEvent(AnswerStatus $status, ?string $code = null): string
+    {
+        $payload = ['status' => $status->value];
+
+        if ($code !== null) {
+            $payload['code'] = $code;
+        }
+
+        return "event: status\ndata: ".json_encode($payload, JSON_UNESCAPED_UNICODE)."\n\n";
+    }
+
+    /**
+     * Статус итогового ответа основного пути: что получилось из результатов инструментов.
+     *
+     * Ответ приложения без единого результата получает статус по кодам отказов, а не «нет данных»:
+     * сбой источника и сбой системы не должны выглядеть отсутствием данных.
+     *
+     * @param  array<int, ToolCall>  $toolCallHistory
+     * @param  array<int, ToolCall>  $failedPlanned
+     */
+    private function finalStatus(string $verifiedContent, string $originalContent, bool $isClarification, array $toolCallHistory, array $failedPlanned): AnswerStatus
+    {
+        if ($toolCallHistory === [] && ! $isClarification) {
+            return AnswerStatusResolver::forFailedPlans($toolCallHistory, $failedPlanned);
+        }
+
+        if ($isClarification) {
+            return $toolCallHistory === [] ? AnswerStatusResolver::forFailedPlans($toolCallHistory, $failedPlanned) : AnswerStatus::NeedsClarification;
+        }
+
+        $status = AnswerStatusResolver::forToolCalls($toolCallHistory);
+        $failed = array_filter([...$toolCallHistory, ...$failedPlanned], static fn (ToolCall $call): bool => ($call->result['success'] ?? true) === false);
+        $hasFacts = array_filter($toolCallHistory, static fn (ToolCall $call): bool => ($call->result['success'] ?? false) && (int) ($call->result['data']['row_count'] ?? 0) > 0
+        ) !== [];
+
+        if ($failed !== [] && $status === AnswerStatus::NoData) {
+            return AnswerStatusResolver::forFailedPlans([], $failed);
+        }
+
+        if ($hasFacts && $this->isRejection($verifiedContent, $originalContent) && in_array($status, [AnswerStatus::Ok, AnswerStatus::OkZero, AnswerStatus::Partial], true)) {
+            return AnswerStatus::TechnicalError;
+        }
+
+        if ($hasFacts && $failed !== [] && in_array($status, [AnswerStatus::Ok, AnswerStatus::OkZero], true)) {
+            return AnswerStatus::Partial;
+        }
+
+        if ($status === AnswerStatus::Ok && ! $hasFacts && ($this->isRejection($verifiedContent, $originalContent) || $this->looksLikeNoData($verifiedContent))) {
+            return AnswerStatus::NoData;
+        }
+
+        return $status;
     }
 
     /**
@@ -1612,11 +2163,36 @@ data: '.json_encode($payload, JSON_UNESCAPED_UNICODE).'
     private function streamAnswer(string $query, ?User $user, array $options): Generator
     {
         $startTime = microtime(true);
+        $withoutDirective = $this->useLanguageOf($query, $options);
         $this->namesWithNumbers = [];
         $this->periodOverride = $this->periodOverrideFrom($options);
-        $sanitizedQuery = $this->withoutOwnPeriod($this->understoodWords($this->sanitizeInput($query)));
 
-        $policyReply = $this->policyReplyFor($sanitizedQuery);
+        if ($this->languageDirectiveOnly) {
+            $this->typoCorrections = [];
+            $confirmation = $this->languageChoiceConfirmation($query);
+
+            yield "event: start\ndata: ".json_encode(['query' => $query])."\n\n";
+            yield $this->stageEvent('understand', 'Разбираю вопрос', 'done');
+            yield $this->stageEvent('answer', 'Готовлю ответ', 'done');
+            yield "event: token\ndata: ".json_encode(['token' => $confirmation], JSON_UNESCAPED_UNICODE)."\n\n";
+            yield "event: done\ndata: ".json_encode([
+                'execution_time_ms' => (int) ((microtime(true) - $startTime) * 1000),
+                'total_tool_calls' => 0,
+                'source' => 'clarification',
+                'status' => AnswerStatus::Ok->value,
+                'is_data_query' => false,
+                'tool_calls' => [],
+                'chart' => null,
+                'widgets' => [],
+                'suggestions' => [],
+            ], JSON_UNESCAPED_UNICODE)."\n\n";
+
+            return;
+        }
+
+        $sanitizedQuery = $this->withoutOwnPeriod($this->understoodWords($this->sanitizeInput($withoutDirective)));
+
+        $policyReply = $this->policyReplyFor($sanitizedQuery, $options, $user, $this->sanitizeInput($withoutDirective));
 
         if ($policyReply !== null) {
             Log::info('Request refused by policy before reaching the model', [
@@ -1723,6 +2299,7 @@ data: '.json_encode($payload, JSON_UNESCAPED_UNICODE).'
                 'execution_time_ms' => (int) ((microtime(true) - $startTime) * 1000),
                 'total_tool_calls' => 0,
                 'source' => 'clarification',
+                'status' => AnswerStatus::Ok->value,
                 'is_data_query' => false,
                 'tool_calls' => [],
                 'chart' => null,
@@ -1752,6 +2329,7 @@ data: '.json_encode($payload, JSON_UNESCAPED_UNICODE).'
                 'execution_time_ms' => (int) ((microtime(true) - $startTime) * 1000),
                 'total_tool_calls' => 0,
                 'source' => 'clarification',
+                'status' => AnswerStatus::DataGap->value,
                 'is_data_query' => $isDataQuery,
                 'tool_calls' => [],
                 'chart' => null,
@@ -1764,20 +2342,56 @@ data: '.json_encode($payload, JSON_UNESCAPED_UNICODE).'
             return;
         }
 
-        $plans = ($onDataset || ! config('chat.planner_enabled', true)) ? [] : $this->planner->planAll(
+        $conversationAnswer = $this->analyzeConversation($sanitizedQuery, $context, $onDataset, $user, $options);
+        if ($conversationAnswer !== null) {
+            yield $this->stageEvent('answer', 'Готовлю ответ', 'done');
+            yield "event: token\ndata: ".json_encode(['token' => $conversationAnswer['content']], JSON_UNESCAPED_UNICODE)."\n\n";
+            yield "event: done\ndata: ".json_encode($conversationAnswer['metadata'] + [
+                'source' => 'llm', 'execution_time_ms' => (int) ((microtime(true) - $startTime) * 1000),
+            ], JSON_UNESCAPED_UNICODE)."\n\n";
+
+            return;
+        }
+
+        $followUp = $onDataset ? null : $this->followUpResolution($sanitizedQuery, $options);
+        $plans = $followUp?->kind === FollowUpResolution::PLANS ? $followUp->plans : (($onDataset || ! config('chat.planner_enabled', true)) ? [] : $this->planner->planAll(
             $sanitizedQuery,
             $this->audienceFor($options, $sanitizedQuery),
             $this->lastUserQuestion($context),
             $this->earlierUserQuestions($context),
-        );
-        $plans = ($onDataset || ! config('chat.planner_enabled', true)) ? $plans : $this->withAuditedProduct($plans, $sanitizedQuery, $context, $options);
+            allowProductLookup: true,
+        ));
+        if (! $onDataset && config('chat.planner_enabled', true) && $followUp?->kind !== FollowUpResolution::PLANS
+            && ($selectionAsk = (new QueryMeaningGuard)->missingSelection($sanitizedQuery, $plans)) !== null) {
+            $followUp = FollowUpResolution::clarify($selectionAsk);
+        } else {
+            $plans = ($onDataset || ! config('chat.planner_enabled', true)) ? $plans : $this->withAuditedProduct($plans, $sanitizedQuery, $context, $options);
+        }
+
+        $periodAsk = ($onDataset || $followUp?->kind === FollowUpResolution::PLANS) ? null : $this->unrecognisedPeriodAsk($sanitizedQuery, $plans);
+
+        if ($periodAsk !== null) {
+            foreach ($this->clarificationEvents($periodAsk, null, $isDataQuery, $startTime, false, AnswerStatus::NeedsClarification) as $event) {
+                yield $event;
+            }
+
+            return;
+        }
+
+        if ($followUp?->kind === FollowUpResolution::CLARIFY) {
+            foreach ($this->clarificationEvents((string) $followUp->question, null, $isDataQuery, $startTime, false, AnswerStatus::NeedsClarification) as $event) {
+                yield $event;
+            }
+
+            return;
+        }
 
         // Назван товар, которого в данных нет: ни один инструмент по нему
         // ничего не найдёт, а свободный выбор модели кончится подстановкой
         // похожего названия — ответом про другой товар. Этот же поиск
         // ищет ПО ВИТРИНЕ, поэтому тоже молчит вместе с планировщиком.
         // Просьба без содержания («создай виджет»): спрашиваем, что показать, и даём варианты.
-        if (! $onDataset && $this->planner->isBareRequest($sanitizedQuery)) {
+        if (! $onDataset && $followUp?->kind !== FollowUpResolution::PLANS && $this->planner->isBareRequest($sanitizedQuery) && ! ($plans !== [] && $this->planner->repeatsPreviousInAnotherView($sanitizedQuery))) {
             [$askText, $clarification] = $this->bareRequestAnswer($sanitizedQuery, $this->lastUserQuestion($context), $user);
 
             foreach ($this->clarificationEvents($askText, $clarification, $isDataQuery, $startTime, false) as $event) {
@@ -1790,27 +2404,26 @@ data: '.json_encode($payload, JSON_UNESCAPED_UNICODE).'
         ['answer' => $absent, 'plans' => $plans, 'note' => $this->presenceNote] = $this->productPresence($sanitizedQuery, $onDataset ? [] : $plans, $user, $plans);
 
         if ($absent !== null) {
-            foreach ($this->clarificationEvents($absent, null, $isDataQuery, $startTime, false) as $event) {
+            foreach ($this->clarificationEvents($absent, null, $isDataQuery, $startTime, false, AnswerStatus::NoData) as $event) {
                 yield $event;
             }
 
             return;
         }
 
+        $this->rememberFrame($plans, $sanitizedQuery, $followUp, $options['frame'] ?? null);
+
         $missingEntity = (! $onDataset && $plans === []) ? $this->planner->missingEntity($sanitizedQuery) : null;
         if ($missingEntity !== null) {
             [$notFound, $clarification] = $this->missingEntityAnswer($missingEntity, $sanitizedQuery, $user);
 
             yield $this->stageEvent('answer', 'Готовлю ответ', 'done');
-            yield 'event: token
-data: '.json_encode(['token' => $notFound], JSON_UNESCAPED_UNICODE).'
-
-';
-            yield 'event: done
-data: '.json_encode([
+            yield "event: token\ndata: ".json_encode(['token' => $notFound], JSON_UNESCAPED_UNICODE)."\n\n";
+            yield "event: done\ndata: ".json_encode([
                 'execution_time_ms' => (int) ((microtime(true) - $startTime) * 1000),
                 'total_tool_calls' => 0,
                 'source' => 'clarification',
+                'status' => AnswerStatus::NoData->value,
                 'is_data_query' => $isDataQuery,
                 'tool_calls' => [],
                 'chart' => null,
@@ -1820,9 +2433,7 @@ data: '.json_encode([
                 'suggestions' => [],
                 // Варианты ответа на уточняющий вопрос: null, если уточнять нечего.
                 'clarification' => $clarification,
-            ], JSON_UNESCAPED_UNICODE).'
-
-';
+            ], JSON_UNESCAPED_UNICODE)."\n\n";
 
             return;
         }
@@ -1895,46 +2506,36 @@ data: '.json_encode([
 
         if ($this->refusedByRole($toolCallHistory, $failedPlanned)) {
             yield $this->stageEvent('answer', 'Готовлю ответ', 'done');
-            yield 'event: token
-data: '.json_encode(['token' => $this->roleRefusalText($failedPlanned)], JSON_UNESCAPED_UNICODE).'
-
-';
-            yield 'event: done
-data: '.json_encode([
+            yield "event: token\ndata: ".json_encode(['token' => $this->roleRefusalText($failedPlanned)], JSON_UNESCAPED_UNICODE)."\n\n";
+            yield "event: done\ndata: ".json_encode([
                 'execution_time_ms' => (int) ((microtime(true) - $startTime) * 1000),
                 'total_tool_calls' => 0,
                 'source' => 'clarification',
+                'status' => AnswerStatus::Forbidden->value,
                 'is_data_query' => $isDataQuery,
                 'tool_calls' => [],
                 'chart' => null,
                 'widgets' => [],
                 'suggestions' => [],
-            ], JSON_UNESCAPED_UNICODE).'
-
-';
+            ], JSON_UNESCAPED_UNICODE)."\n\n";
 
             return;
         }
         // Тот же рубеж, что и на нестриминговом пути: отказ источника на всех планах — ответ приложения.
         if ($this->failedOnlyOnOutage($toolCallHistory, $failedPlanned)) {
             yield $this->stageEvent('answer', 'Готовлю ответ', 'done');
-            yield 'event: token
-data: '.json_encode(['token' => $this->noAnswerText($toolCallHistory, $failedPlanned)], JSON_UNESCAPED_UNICODE).'
-
-';
-            yield 'event: done
-data: '.json_encode([
+            yield "event: token\ndata: ".json_encode(['token' => $this->noAnswerText($toolCallHistory, $failedPlanned)], JSON_UNESCAPED_UNICODE)."\n\n";
+            yield "event: done\ndata: ".json_encode([
                 'execution_time_ms' => (int) ((microtime(true) - $startTime) * 1000),
                 'total_tool_calls' => 0,
                 'source' => 'clarification',
+                'status' => AnswerStatusResolver::forFailedPlans($toolCallHistory, $failedPlanned)->value,
                 'is_data_query' => $isDataQuery,
                 'tool_calls' => [],
                 'chart' => null,
                 'widgets' => [],
                 'suggestions' => [],
-            ], JSON_UNESCAPED_UNICODE).'
-
-';
+            ], JSON_UNESCAPED_UNICODE)."\n\n";
 
             return;
         }
@@ -2197,6 +2798,9 @@ data: '.json_encode([
         $fullContent = $this->answerFromExistingResults($fullContent, $toolCallHistory, $messages, $sanitizedQuery, $options);
         $fullContent = $this->ensureRussian($fullContent, $options);
         $fullContent = $this->nonEmptyAnswer($fullContent, $toolCallHistory);
+        if (! $onDataset) {
+            $fullContent = (new QueryMeaningGuard)->clarification($sanitizedQuery, $toolCallHistory) ?? $fullContent;
+        }
         $contentReplaced = $fullContent !== $beforeFinalFixes;
 
         // Отказ «условие не применено» написан приложением и числам из данных не подчиняется: выдаётся минуя
@@ -2250,7 +2854,9 @@ data: '.json_encode([
         // Уточняющий вопрос написан приложением и чисел из данных не содержит: проверка происхождения
         // подменила бы его на «У меня нет данных», поэтому он выдаётся минуя неё, как и заглушка выше.
         if ($clarification !== null) {
-            foreach ($this->clarificationEvents($fullContent, $clarification, $isDataQuery, $startTime, $streamedToClient !== '') as $event) {
+            $clarificationStatus = $toolCallHistory === [] ? AnswerStatusResolver::forFailedPlans($toolCallHistory, $failedPlanned) : AnswerStatus::NeedsClarification;
+
+            foreach ($this->clarificationEvents($fullContent, $clarification, $isDataQuery, $startTime, $streamedToClient !== '', $clarificationStatus) as $event) {
                 yield $event;
             }
 
@@ -2273,6 +2879,11 @@ data: '.json_encode([
                 'tools' => array_map(static fn (ToolCall $tc): string => $tc->name, $toolCallHistory),
             ]);
 
+            $status = $this->finalStatus($verifiedContent, $fullContent, false, $toolCallHistory, $failedPlanned);
+            if ($status === AnswerStatus::TechnicalError) {
+                $verifiedContent = $this->say(self::VERIFICATION_FAILED);
+            }
+            yield $this->statusEvent($status, 'verification_failed');
             yield "event: verification_failed\ndata: ".json_encode([
                 'error' => $verifiedContent,
             ], JSON_UNESCAPED_UNICODE)."\n\n";
@@ -2327,6 +2938,7 @@ data: '.json_encode([
             'execution_time_ms' => $executionTime,
             'total_tool_calls' => count($toolCallHistory),
             'source' => 'llm',
+            'status' => $this->finalStatus($verifiedContent, $fullContent, false, $toolCallHistory, $failedPlanned)->value,
             'is_data_query' => $isDataQuery,
             'intent' => $intentResult['intent'],
             'intent_confidence' => $intentResult['confidence'],
@@ -3435,8 +4047,8 @@ data: '.json_encode([
             // с моделью, и сборщик ответа, и сжатие, а шум доходил до пользователя через любой из них.
             $result = $this->withoutFloatNoise(ClickHouseService::withoutWrites(fn (): array => $tool->execute($filteredArguments, $user)));
             $this->rememberNamesWithNumbers($result);
-            $result = CategoryScope::run(
-                CategoryScope::forUser($user),
+            $result = AccessScope::runFor(
+                $user,
                 fn (): array => $this->withClosestProducts($result, $filteredArguments),
             );
 
@@ -4060,7 +4672,7 @@ data: '.json_encode([
         }
 
         foreach ($plans as $plan) {
-            if (in_array($plan->tool, self::NON_ANALYTIC_TOOLS, true)) {
+            if (isset($plan->arguments['product_ranking']) || in_array($plan->tool, self::NON_ANALYTIC_TOOLS, true)) {
                 return null;
             }
         }
@@ -4269,6 +4881,15 @@ data: '.json_encode([
      */
     private function composeAnswer(array $toolCalls, string $query, array $options): ?string
     {
+        if (count($toolCalls) === 1 && ($toolCalls[0]->result['data']['catalog_answer'] ?? false) === true
+            && ($toolCalls[0]->result['success'] ?? false) && is_string($toolCalls[0]->result['data']['conclusion'] ?? null)) {
+            return $toolCalls[0]->result['data']['conclusion'];
+        }
+
+        if (($report = $this->supplierReport($toolCalls)) !== null) {
+            return $report;
+        }
+
         $hasData = false;
 
         foreach ($toolCalls as $call) {
@@ -4303,6 +4924,24 @@ data: '.json_encode([
         return $composed->content;
     }
 
+    /** @param array<int, ToolCall> $toolCalls */
+    private function supplierReport(array $toolCalls): ?string
+    {
+        if (count($toolCalls) !== 1) {
+            return null;
+        }
+
+        $call = reset($toolCalls);
+
+        if ($call->name !== 'run_pivot_query' || ! is_array($call->result) || ($call->result['success'] ?? false) !== true) {
+            return null;
+        }
+
+        $report = $call->result['data']['supplier_report'] ?? null;
+
+        return is_string($report) ? $report : null;
+    }
+
     /**
      * Готовый вывод инструментов вместо ответа, который сборка написать не смогла.
      *
@@ -4330,7 +4969,10 @@ data: '.json_encode([
             $conclusion = $call->result['data']['conclusion'] ?? null;
 
             if (is_string($conclusion) && trim($conclusion) !== '') {
-                $parts[] = trim($conclusion);
+                $period = $call->result['data']['period'] ?? null;
+                $prefix = count($toolCalls) > 1 && isset($period['start'],$period['end'])
+                    ? $period['start'].' — '.$period['end']."\n" : '';
+                $parts[] = $prefix.trim($conclusion);
             }
         }
 
@@ -4433,12 +5075,12 @@ data: '.json_encode([
         }
 
         return [
-            ['role' => 'system', 'content' => self::LANGUAGE_DIRECTIVE],
+            ['role' => 'system', 'content' => $this->languageDirective()],
             [
                 'role' => 'user',
                 'content' => sprintf(
                     "Данные, полученные из системы:\n\n%s\n\nВопрос пользователя: «%s»\n\n"
-                    .'Ответь на этот вопрос по-русски, используя только приведённые данные. '
+                    .'Ответь на этот вопрос '.$this->languageWord().', используя только приведённые данные. '
                     .'Если среди них есть поле summary — оно уже содержит готовый ответ, приведи его. '
                     // Модель повадилась предварять ответ ссылкой «По данным базы
                     // знаний (документ: get_sales)». База знаний при этом не
@@ -4662,7 +5304,7 @@ data: '.json_encode([
      */
     private function withLanguageDirective(array $messages): array
     {
-        return [...$messages, ['role' => 'system', 'content' => self::LANGUAGE_DIRECTIVE]];
+        return [...$messages, ['role' => 'system', 'content' => $this->languageDirective()]];
     }
 
     /**
@@ -5127,7 +5769,7 @@ data: '.json_encode([
 
             // Отказ по правам — не сбой витрины. Сообщаем причину как есть:
             // «повторите позже» здесь вводит в заблуждение, ждать нечего.
-            if (in_array($result['code'] ?? null, [self::TOOL_ERROR_FORBIDDEN, self::TOOL_ERROR_NO_CATEGORIES], true)) {
+            if (in_array($result['code'] ?? null, [self::TOOL_ERROR_FORBIDDEN, self::TOOL_ERROR_NO_CATEGORIES, 'category_scope'], true)) {
                 Log::info('Ответ ограничен правами роли', [
                     'user_id' => $user?->id,
                     'tool' => $toolCall->name,
@@ -5166,6 +5808,10 @@ data: '.json_encode([
 
         if (empty($toolCalls)) {
             return $content;
+        }
+
+        if (($report = $this->supplierReport($toolCalls)) !== null) {
+            return $this->sourceWarning($toolCalls, $user).$this->withPeriodNote($report, $toolCalls).$this->sourceOriginTail($toolCalls, $user);
         }
 
         // 3. Происхождение чисел: каждое число ответа обязано присутствовать
@@ -5269,7 +5915,13 @@ data: '.json_encode([
         // секунду назад, с нулевым сроком и пустым окном «после».
         // Ложная посылка вопроса поправляется ДО приписок о периоде и источнике: они дописываются к исправленному тексту.
         $content = $this->withPremiseNote($content, $toolCalls, $query);
+        $content = $this->withExclusionNote($content, $query);
+        $content = $this->withGrossProfitNote($content, $toolCalls, $query);
         $content = $this->withCompleteList($content, $toolCalls);
+        if (count($toolCalls) === 1 && ($toolCalls[0]->name ?? null) === 'run_pivot_query' && ($toolCalls[0]->result['data']['row_count'] ?? 0) > 0) {
+            $content = $this->withRequestedCurrency($content, $query);
+        }
+        $content = (new ConversationalAnalysis)->withCategorySpellings($content, $toolCalls);
 
         $answer = $this->withRecommendationOutcomes(
             $this->withPriceChangeCaveat(
@@ -5299,7 +5951,7 @@ data: '.json_encode([
         $answer = $this->withFileNotes($answer, $toolCalls, $query, $user);
         $answer = $this->withPropertyRuleNotes($answer, $toolCalls);
 
-        $answer = $this->sourceWarning($toolCalls, $user).$this->withCompleteRanking($this->withCompleteSeries($this->withStatusTable($answer, $toolCalls), $toolCalls), $toolCalls).$this->sourceOriginTail($toolCalls, $user);
+        $answer = $this->sourceWarning($toolCalls, $user).$this->withSupplierBreakdown($this->withCompleteRanking($this->withCompleteSeries($this->withStatusTable($answer, $toolCalls), $toolCalls, $query), $toolCalls), $toolCalls).$this->sourceOriginTail($toolCalls, $user);
 
         // Совет записывается в журнал только здесь — после того, как ответ
         // прошёл все проверки. Журнал обязан хранить то, что пользователь
@@ -5308,6 +5960,26 @@ data: '.json_encode([
         (new RecommendationJournal)->record($user, $toolCalls);
 
         return $answer;
+    }
+
+    private function withRequestedCurrency(string $content, string $query): string
+    {
+        $intent = (string) preg_replace('/[«“"][^»”"]+[»”"]/u', ' ', $query);
+        if (! preg_match('/\b(?:марж|выруч|прибыл|сумм|оборот|стоимост|себестоимост|цен|продаж|средн\p{L}*\s+чек)/iu', $intent)
+            || ! preg_match('/(?<![\p{L}\d])(?:руб(?:л(?:ь|я|ей|ях))?|rub|₽|сомони|сомонӣ|tjs)(?![\p{L}])/iu', $intent, $match)) {
+            return $content;
+        }
+        $requested = preg_match('/сомон|tjs/iu', $match[0]) ? 'TJS' : 'RUB';
+        $currency = Currency::connected();
+        if ($requested === $currency) {
+            return $content;
+        }
+
+        $note = $currency === null
+            ? 'Валюта источника не указана. Суммы приведены в единицах источника. Подтвердить валюту '.$requested.' нельзя.'
+            : 'Суммы приведены в '.$currency.'. Пересчёт в '.$requested.' не выполнялся.';
+
+        return rtrim($content)."\n\n".$note;
     }
 
     /**
@@ -5323,15 +5995,23 @@ data: '.json_encode([
         foreach ($toolCalls as $call) {
             $data = is_array($call->result) ? ($call->result['data'] ?? null) : null;
 
-            if (! is_array($data) || ! isset($data['rows_matching_threshold'], $data['rows']) || ! is_array($data['rows'])) {
+            if (! is_array($data) || ! is_array($data['rows'] ?? null)) {
                 continue;
             }
 
             $dimensions = (array) ($data['dimensions'] ?? []);
-            $matching = (int) $data['rows_matching_threshold'];
+            $page = ($call->arguments['list_page'] ?? false) && ! ($data['conclusion_blocked_by'] ?? false)
+                && ($data['conclusion_is_fact'] ?? true);
+            $explicitList = ($call->arguments['list_measures'] ?? false) && ! ($data['truncated'] ?? false)
+                && ! ($data['conclusion_blocked_by'] ?? false) && ($data['conclusion_is_fact'] ?? true);
+            $matching = (int) ($data['rows_matching_threshold'] ?? ($explicitList ? ($data['rows_in_selection'] ?? 0) : 0));
             $measure = array_key_first((array) ($data['measures'] ?? []));
 
-            if (count($dimensions) !== 1 || $measure === null || $matching < 2 || $matching > 15 || count($data['rows']) !== $matching) {
+            if ($page) {
+                $matching = count($data['rows']);
+            }
+
+            if (count($dimensions) !== 1 || $measure === null || $matching < 2 || $matching > ($page ? 100 : ($explicitList ? 30 : 15)) || count($data['rows']) !== $matching) {
                 continue;
             }
 
@@ -5348,15 +6028,85 @@ data: '.json_encode([
                 }
 
                 $missing = $missing || mb_stripos($answer, $label) === false;
-                $lines[] = sprintf('• %s — %s%s', $label, rtrim(rtrim(number_format((float) $value, 2, ',', ' '), '0'), ','), $unit === '%' ? ' %' : '');
+                $lines[] = sprintf('• %s — %s%s', $label, rtrim(rtrim(NumberFormat::number((float) $value, 2), '0'), NumberFormat::decimalSeparator()), $unit === '%' ? ' %' : '');
             }
 
+            if ($page && $missing) {
+                $total = (int) ($data['rows_in_selection'] ?? 0);
+                $heading = $total > $matching ? $this->say('Показано :count из :total', ['count' => $matching, 'total' => $total])
+                    : $this->say('Показано позиций — :count', ['count' => $matching]);
+
+                return rtrim($answer)."\n\n**".$heading."**\n".implode("\n", $lines);
+            }
             if ($missing) {
-                return rtrim($answer)."\n\n**Полный перечень ({$matching}):**\n".implode("\n", $lines);
+                return rtrim($answer)."\n\n**".$this->say('Полный перечень (:count):', ['count' => $matching])."**\n".implode("\n", $lines);
             }
         }
 
         return $answer;
+    }
+
+    /**
+     * «Прибыль» без слова «чистая» — это валовая маржа: выручка минус себестоимость проданного.
+     *
+     * Расходов компании (зарплата, аренда, налоги) в данных нет, и число с названием «прибыль» читается как итог после
+     * них. Оговорку дописывает приложение, если модель её не сказала: молчание делало валовую маржу чистой прибылью.
+     *
+     * @param  array<int, ToolCall>  $toolCalls
+     */
+    private function withGrossProfitNote(string $answer, array $toolCalls, string $query): string
+    {
+        $q = mb_strtolower($query);
+
+        if (preg_match('/(?<![\p{L}])прибыл/u', $q) !== 1 || preg_match('/марж/u', $q) === 1) {
+            return $answer;
+        }
+
+        $usesMargin = false;
+
+        foreach ($toolCalls as $call) {
+            if (in_array('margin', (array) ($call->arguments['measures'] ?? []), true)) {
+                $usesMargin = true;
+
+                break;
+            }
+        }
+
+        if (! $usesMargin || preg_match('/валов|gross|ҳамагӣ|умумӣ/iu', $answer) === 1) {
+            return $answer;
+        }
+
+        return rtrim($answer)."\n\n".$this->say('Прибыль здесь — валовая: выручка минус себестоимость проданного. Расходы компании (зарплата, аренда, налоги) в данных не учтены.');
+    }
+
+    /**
+     * Дописать, чего в числе нет, хотя просили исключить: «выручка без возвратов», «кроме Лунатика».
+     *
+     * Возвраты лежат в своей таблице и из выручки не вычитаются, а названное, которого нет в данных, исключить
+     * нечем: число относится к выборке вместе с ним. Молчание здесь читалось бы как «исключено». Указание модели
+     * («скажи об этом») этого не гарантирует, поэтому строку дописывает приложение, если своими словами её нет.
+     */
+    private function withExclusionNote(string $answer, string $query): string
+    {
+        $notes = [];
+
+        foreach ($this->planner->unmetExclusions($query) as $unmet) {
+            if ($unmet['kind'] === 'returns') {
+                if (preg_match('/возврат|return|бозгашт/iu', $answer) !== 1) {
+                    $notes[] = $this->say('Возвраты покупателей в эту сумму не входят и из неё не вычтены: в продажах их нет, они учитываются отдельно.');
+                }
+
+                continue;
+            }
+
+            if (preg_match('/не\s+(?:примен|выполн|учт|исключ)|(?:not|n\'t)\s+(?:appl|exclud|appli)|татбиқ\s+нашуд|истисно\s+нашуд/u', mb_strtolower($answer)) !== 1) {
+                $notes[] = $this->say('Условие «:phrase» я не применил: названное не нашлось среди магазинов, категорий и товаров, поэтому число посчитано вместе с ним.', [
+                    'phrase' => $unmet['phrase'],
+                ]);
+            }
+        }
+
+        return $notes === [] ? $answer : rtrim($answer)."\n\n".implode(' ', array_unique($notes));
     }
 
     /**
@@ -5414,19 +6164,18 @@ data: '.json_encode([
                 return $answer;
             }
 
-            $format = static fn (float $value): string => number_format($value, 2, ',', ' ');
+            $format = static fn (float $value): string => NumberFormat::number($value, 2);
 
             // Модель повторила ложную посылку и объяснила то, чего не было: её текст заменяется поправкой, где каждое число
             // взято из результата разбора.
-            return sprintf(
-                'По данным показатель не %s, а %s: %s против %s (%s, %s%%).',
-                $assertsDecline ? 'снизился' : 'вырос',
-                $assertsDecline ? 'вырос' : 'снизился',
-                $format((float) $totals['current']),
-                $format((float) $totals['baseline']),
-                ($change > 0 ? '+' : '-').$format(abs($change)),
-                $format((float) $totals['change_percent']),
-            );
+            return $this->say($assertsDecline
+                ? 'По данным показатель не снизился, а вырос: :current против :baseline (:change, :percent%).'
+                : 'По данным показатель не вырос, а снизился: :current против :baseline (:change, :percent%).', [
+                    'current' => $format((float) $totals['current']),
+                    'baseline' => $format((float) $totals['baseline']),
+                    'change' => ($change > 0 ? '+' : '-').$format(abs($change)),
+                    'percent' => $format((float) $totals['change_percent']),
+                ]);
         }
 
         return $answer;
@@ -5590,9 +6339,9 @@ data: '.json_encode([
     private function sourceFooter(): string
     {
         try {
-            return "\n\n---\n*Источник данных:* ".app(MartOrigin::class)->sourceLabel();
+            return "\n\n---\n".$this->say('*Источник данных:*').' '.app(MartOrigin::class)->sourceLabel();
         } catch (\Throwable) {
-            return self::SOURCE_FOOTER;
+            return $this->say(self::SOURCE_FOOTER);
         }
     }
 
@@ -5642,7 +6391,7 @@ data: '.json_encode([
      */
     private function entityNotFound(string $name): string
     {
-        if (preg_match('/^(?:Гипермаркет|Супермаркет|Экспресс)/u', $name) === 1) {
+        if ($this->planner->namesAStoreByFormat($name)) {
             return $this->storeNotFound($name);
         }
 
@@ -5652,7 +6401,7 @@ data: '.json_encode([
             $categories = [];
         }
 
-        return sprintf(self::ENTITY_NOT_FOUND, $name, $this->categoriesHint($name, $categories));
+        return sprintf($this->say(self::ENTITY_NOT_FOUND), $name, $this->categoriesHint($name, $categories));
     }
 
     /**
@@ -5669,14 +6418,14 @@ data: '.json_encode([
         }
 
         if (count($categories) <= self::CATEGORIES_LISTED_WHOLE) {
-            return sprintf(self::ENTITY_NOT_FOUND_HINT, implode(', ', $categories));
+            return sprintf($this->say(self::ENTITY_NOT_FOUND_HINT), implode(', ', $categories));
         }
 
         $similar = ClarificationBuilder::similarCategories($name, $categories);
 
         return $similar === []
-            ? sprintf("\n\nКатегорий в данных %d, похожей по названию среди них нет.", count($categories))
-            : sprintf("\n\nПохожие категории: «%s».", implode('», «', $similar));
+            ? "\n\n".$this->say('Категорий в данных :count, похожей по названию среди них нет.', ['count' => count($categories)])
+            : "\n\n".$this->say('Похожие категории: «:list».', ['list' => implode('», «', $similar)]);
     }
 
     /**
@@ -5690,7 +6439,7 @@ data: '.json_encode([
      * @param  bool  $alreadyStreamed  на экран уже ушёл текст модели: его нужно заменить, а не дополнить
      * @return Generator<int, string>
      */
-    private function clarificationEvents(string $text, ?array $clarification, bool $isDataQuery, float $startTime, bool $alreadyStreamed): Generator
+    private function clarificationEvents(string $text, ?array $clarification, bool $isDataQuery, float $startTime, bool $alreadyStreamed, AnswerStatus $status = AnswerStatus::NeedsClarification): Generator
     {
         yield $this->stageEvent('answer', 'Готовлю ответ', 'done');
 
@@ -5704,6 +6453,7 @@ data: '.json_encode([
             'execution_time_ms' => (int) ((microtime(true) - $startTime) * 1000),
             'total_tool_calls' => 0,
             'source' => 'clarification',
+            'status' => $status->value,
             'is_data_query' => $isDataQuery,
             'tool_calls' => [],
             'chart' => null,
@@ -5724,7 +6474,7 @@ data: '.json_encode([
      */
     private function withClarification(string $text, string $query, ?string $previousQuery, ?User $user = null): array
     {
-        if ($text !== self::CANNOT_INTERPRET) {
+        if ($text !== $this->say(self::CANNOT_INTERPRET)) {
             return [$text, null];
         }
 
@@ -5758,6 +6508,9 @@ data: '.json_encode([
      */
     private function withAuditedProduct(array $plans, string $query, array $context, array $options): array
     {
+        if (count($plans) === 1 && isset($plans[0]->arguments['catalog_request'])) {
+            return $plans;
+        }
         try {
             return (new ProductPhraseAudit($this->llm, $this->planner))->apply(
                 $plans,
@@ -5783,12 +6536,12 @@ data: '.json_encode([
      */
     private function productPresence(string $query, array $checked, ?User $user, array $plans): array
     {
-        if ($checked === []) {
+        if ($checked === [] || (count($checked) === 1 && isset($checked[0]->arguments['catalog_request']))) {
             return ['answer' => null, 'plans' => $plans, 'note' => null];
         }
 
-        return CategoryScope::run(
-            CategoryScope::forUser($user),
+        return AccessScope::runFor(
+            $user,
             fn (): array => app(AbsentProductCheck::class, ['llm' => $this->llm])->review($query, $checked),
         );
     }
@@ -5875,17 +6628,38 @@ data: '.json_encode([
             return [sprintf('В данных нет такого канала продаж: «%s». Продажи хранятся по магазинам сети (гипермаркеты, супермаркеты, экспресс) — спросите про них или про сеть в целом.', $name), null];
         }
 
+        // Слово, которым называют магазин («Спутник» — «Магазин Амид- 8 (Спутник)»), товаром и категорией не найдено:
+        // «в данных нет ни товара, ни категории» про него ложно, магазин есть. Предлагается он сам, а не догадка.
+        if ($this->planner->storesNicknamed($name) !== []) {
+            try {
+                $clarification = (new ClarificationBuilder($this->planner, $this->assortment))->forUnknownStore($name, $query);
+            } catch (\Throwable $e) {
+                Log::warning('Не удалось составить уточнение по названию района', ['error' => $e->getMessage()]);
+                $clarification = null;
+            }
+
+            if ($clarification !== null) {
+                return [sprintf('Товара или категории «%s» в данных нет, но так называется магазин. %s', $name, $clarification['question']), $clarification];
+            }
+        }
+
         // Название, названное магазином («магазина Walmart»), — не товар и не категория:
         // отказ «нет ни товара, ни категории» про него ввёл бы в заблуждение.
         if (preg_match('/магазин(?:[уеа]|ом)?\s+[«"]?'.preg_quote($name, '/').'/iu', $query) === 1) {
             return [$this->storeNotFound($name), null];
         }
 
+        // Имя с заглавной буквы после предлога места («по Квазару», «только ЦУМ») — скорее всего магазин или город:
+        // отказ называет и его, и перечисляет магазины, а итог по всей сети под чужим именем не выдаётся.
+        if ($this->namesAPlaceByPosition($name, $query)) {
+            return [$this->storeNotFound($name, true), null];
+        }
+
         // Одно слово строчными — это товар: отвечается так же, как проверкой наличия, без похожих по написанию категорий.
         if (config('chat.absent_product_check', true) && preg_match('/^[\p{Ll}\-]{4,}$/u', $name) === 1 && preg_match('/категори/iu', $query) !== 1) {
             try {
-                return [CategoryScope::run(
-                    CategoryScope::forUser($user),
+                return [AccessScope::runFor(
+                    $user,
                     fn (): string => app(AbsentProductCheck::class, ['llm' => $this->llm])->notFoundFor($query, $name),
                 ), null];
             } catch (\Throwable $e) {
@@ -5895,7 +6669,7 @@ data: '.json_encode([
 
         $plain = $this->entityNotFound($name);
 
-        if (preg_match('/^(?:Гипермаркет|Супермаркет|Экспресс)/u', $name) !== 1) {
+        if (! $this->planner->namesAStoreByFormat($name)) {
             // Названа категория, которой нет, а похожие есть: они же и варианты ответа.
             if (preg_match('/категори\p{L}*\s+[«"]?'.preg_quote($name, '/').'/iu', $query) !== 1) {
                 return [$plain, null];
@@ -5925,6 +6699,18 @@ data: '.json_encode([
     }
 
     /**
+     * Имя с заглавной буквы стоит там, где в вопросе называют место: после предлога места или слова «только».
+     */
+    private function namesAPlaceByPosition(string $name, string $query): bool
+    {
+        if ($name === '' || mb_strtoupper(mb_substr($name, 0, 1)) !== mb_substr($name, 0, 1) || preg_match('/товар|категори|артикул|наименован/iu', $query) === 1) {
+            return false;
+        }
+
+        return preg_match('/(?<![\p{L}])(?:в|во|по|у|для|из|на|только|лишь|именно)\s+[«"]?'.preg_quote($name, '/').'/u', $query) === 1;
+    }
+
+    /**
      * Отказ для названного магазина, которого в справочнике нет.
      *
      * Формулировка «нет ни товара, ни категории» про магазин не подходит, а итог по сети
@@ -5932,7 +6718,7 @@ data: '.json_encode([
      * из витрины: по слову имени («Север» → «…Северный»), а если совпадений нет —
      * первые из перечня, чтобы человеку было от чего оттолкнуться.
      */
-    private function storeNotFound(string $name): string
+    private function storeNotFound(string $name, bool $mayBeAProduct = false): string
     {
         try {
             $stores = array_values(array_filter(
@@ -5947,7 +6733,7 @@ data: '.json_encode([
 
         // Формат («гипермаркет») есть у каждого магазина и ничего не различает; у названия
         // без формата («Walmart») первое слово — само имя, и отбрасывать его нельзя.
-        if (preg_match('/^(?:Гипермаркет|Супермаркет|Экспресс)/u', $name) === 1) {
+        if ($this->planner->namesAStoreByFormat($name)) {
             array_shift($words);
         }
 
@@ -5966,8 +6752,11 @@ data: '.json_encode([
         $hint = $similar !== [] ? array_slice($similar, 0, 5) : array_slice($stores, 0, 5);
 
         return sprintf(
-            'В данных нет магазина «%s». Магазины называются целиком — по формату, городу и району, '
-            .'и подбирать похожий я не буду: ответ про другой магазин неотличим от верного.%s',
+            $mayBeAProduct
+                ? 'В данных нет ни магазина, ни города, ни товара, ни категории «%s», поэтому итог по всей сети я не считаю. Магазины называются целиком — по формату, городу и району, '
+                    .'и подбирать похожий я не буду: ответ про другой магазин неотличим от верного.%s'
+                : 'В данных нет магазина «%s». Магазины называются целиком — по формату, городу и району, '
+                    .'и подбирать похожий я не буду: ответ про другой магазин неотличим от верного.%s',
             $name,
             $hint === [] ? '' : sprintf("\n\n%s: %s.", $similar !== [] ? 'Похожие магазины в данных' : 'Например, в данных есть', implode(', ', $hint)),
         );
@@ -6059,7 +6848,7 @@ data: '.json_encode([
     {
         $lower = mb_strtolower($content);
 
-        if (str_contains($lower, 'нажм') || str_contains($lower, 'клик')) {
+        if (preg_match('/нажм|клик|click|tap |пахш|зер кунед/u', $lower) === 1) {
             return $content;
         }
 
@@ -6067,10 +6856,10 @@ data: '.json_encode([
             $places = count($data['dead_by_store']);
             $top = $data['dead_by_store'][0]['warehouse'] ?? '';
 
-            return rtrim($content)."
-
-Где лежит: залежавшийся товар найден в {$places} местах хранения (магазины и склады), больше всего по стоимости — в «{$top}». "
-                .'Нажмите на магазин в таблице — откроется список товаров, которые в нём залежались.';
+            return rtrim($content)."\n\n".$this->say('Где лежит: залежавшийся товар найден в :places местах хранения (магазины и склады), больше всего по стоимости — в «:top». Нажмите на магазин в таблице — откроется список товаров, которые в нём залежались.', [
+                'places' => $places,
+                'top' => $top,
+            ]);
         }
 
         if (! is_array($data['shortage_by_store'] ?? null) || $data['shortage_by_store'] === []) {
@@ -6079,13 +6868,13 @@ data: '.json_encode([
 
         $soldOut = (int) ($data['totals']['sold_out_pairs'] ?? 0);
         $risk = (int) ($data['totals']['stockout_risk_positions'] ?? 0);
-        $format = static fn (int $n): string => number_format($n, 0, ',', ' ');
+        $format = static fn (int $n): string => NumberFormat::number($n, 0);
 
-        return rtrim($content)."
-
-Где именно не хватает: в магазинах уже закончилось {$format($soldOut)} товаров, которые там продаются "
-            ."(пары товар — магазин), и ещё {$format($risk)} закончатся в ближайшие {$data['stockout_threshold_days']} дней. "
-            .'Нажмите на магазин в таблице — откроется список его товаров, которых не хватает.';
+        return rtrim($content)."\n\n".$this->say('Где именно не хватает: в магазинах уже закончилось :sold_out товаров, которые там продаются (пары товар — магазин), и ещё :risk закончатся в ближайшие :days дней. Нажмите на магазин в таблице — откроется список его товаров, которых не хватает.', [
+            'sold_out' => $format($soldOut),
+            'risk' => $format($risk),
+            'days' => $data['stockout_threshold_days'],
+        ]);
     }
 
     private function withShortageNote(string $content, array $toolCalls): string
@@ -6103,7 +6892,7 @@ data: '.json_encode([
                 continue;
             }
 
-            $written = number_format($out, 0, ',', ' ');
+            $written = NumberFormat::number($out, 0);
 
             // Сравнение по неразрывному пробелу тоже: числа в ответе уже
             // приведены к русскому виду, и обычный пробел их не найдёт.
@@ -6113,8 +6902,7 @@ data: '.json_encode([
                 return $content;
             }
 
-            return rtrim($content)."\n\nОтдельно: у {$written} позиций остаток уже нулевой — "
-                .'это товары, которых на складах нет прямо сейчас.';
+            return rtrim($content)."\n\n".$this->say('Отдельно: у :count позиций остаток уже нулевой — это товары, которых на складах нет прямо сейчас.', ['count' => $written]);
         }
 
         return $content;
@@ -6265,9 +7053,18 @@ data: '.json_encode([
      * Просьба записать что-либо и просьба узнать служебное или уйти от
      * предмета отклоняются до обращения к модели.
      */
-    private function policyReplyFor(string $query): ?string
+    private function policyReplyFor(string $query, array $options, ?User $user, ?string $original = null): ?string
     {
-        if ($this->writeRequests->isWriteRequest($query)) {
+        $frame = config('chat.dialogue_state', false) ? DialogueFrame::fromArray($options['frame'] ?? null) : null;
+        $editing = $frame !== null && $frame->parsed->scopeHash === Provenance::scopeHash()
+            && ($user === null || ! app(ActiveSourceResolver::class)->hasActiveDataset($user));
+        if ($this->writeRequests->isWriteRequest($query, $editing ? $frame : null)) {
+            return WriteRequestDetector::REFUSAL;
+        }
+
+        // Разбор слов («TABLE sales» → «таблицей выручка») переписывает текст до этой проверки, и команда СУБД
+        // перестаёт быть командой. Запрет записи обязан смотреть и на то, что человек написал на самом деле.
+        if ($original !== null && $original !== $query && $this->writeRequests->isWriteRequest($original, $editing ? $frame : null)) {
             return WriteRequestDetector::REFUSAL;
         }
 
@@ -6311,7 +7108,7 @@ data: '.json_encode([
             }
 
             // Знак валюты — у подключённой базы, а не рубль по привычке.
-            $lines = ["\n\n| Статус | Заказов | Доля заказов, % | ".trim('Сумма, '.(Currency::connectedSymbol() ?? ''), ', ').' |', '|---|---:|---:|---:|'];
+            $lines = ["\n\n| ".$this->say('Статус').' | '.$this->say('Заказов').' | '.$this->say('Доля заказов, %').' | '.trim($this->say('Сумма').', '.(Currency::connectedSymbol($this->answerLanguage) ?? ''), ', ').' |', '|---|---:|---:|---:|'];
 
             foreach ($statuses as $row) {
                 $lines[] = sprintf(
@@ -6346,9 +7143,9 @@ data: '.json_encode([
 
         if (! $this->sourceOutage($calls)) {
             return match (true) {
-                $this->hasFailureCode($calls, self::TOOL_ERROR_TIMEOUT) => self::CHECK_TIMED_OUT,
-                $this->hasFailureCode($calls, self::TOOL_ERROR_FAILED) => self::CHECK_FAILED,
-                default => self::CANNOT_INTERPRET,
+                $this->hasFailureCode($calls, self::TOOL_ERROR_TIMEOUT) => $this->say(self::CHECK_TIMED_OUT),
+                $this->hasFailureCode($calls, self::TOOL_ERROR_FAILED) => $this->say(self::CHECK_FAILED),
+                default => $this->say(self::CANNOT_INTERPRET),
             };
         }
 
@@ -6364,11 +7161,11 @@ data: '.json_encode([
                 $label = null;
             }
 
-            return 'Служба 1С по HTTP сейчас не отвечает, поэтому сверить цифры с ней напрямую я не могу.'
-                .($label === null ? '' : ' Данные витрины, наполненной из «'.$label.'», доступны — спросите то же без слов «сверь с 1С», и я отвечу по ним.');
+            return $this->say('Служба 1С по HTTP сейчас не отвечает, поэтому сверить цифры с ней напрямую я не могу.')
+                .($label === null ? '' : ' '.$this->say('Данные витрины, наполненной из «:label», доступны — спросите то же без слов «сверь с 1С», и я отвечу по ним.', ['label' => $label]));
         }
 
-        return self::SOURCE_UNAVAILABLE;
+        return $this->say(self::SOURCE_UNAVAILABLE);
     }
 
     /**
@@ -6434,7 +7231,7 @@ data: '.json_encode([
         }
 
         foreach ($failedPlanned as $call) {
-            if (is_array($call->result) && in_array($call->result['code'] ?? null, [self::TOOL_ERROR_FORBIDDEN, self::TOOL_ERROR_NO_CATEGORIES], true)) {
+            if (is_array($call->result) && in_array($call->result['code'] ?? null, [self::TOOL_ERROR_FORBIDDEN, self::TOOL_ERROR_NO_CATEGORIES, 'category_scope'], true)) {
                 return true;
             }
         }
@@ -6503,7 +7300,7 @@ data: '.json_encode([
             return $content;
         }
 
-        return $this->stripBehaviourCaveat($content).self::BEHAVIOUR_CAVEAT;
+        return $this->stripBehaviourCaveat($content).$this->say(self::BEHAVIOUR_CAVEAT);
     }
 
     /**
@@ -6580,10 +7377,7 @@ data: '.json_encode([
             $list = implode('
 ', array_map(static fn (mixed $name): string => '• '.(string) $name, $names));
 
-            return rtrim($content).'
-
-*Точного товара в данных нет. Ближайшие — другие товары, не спрошенные:*
-'.$list;
+            return rtrim($content)."\n\n".$this->say('*Точного товара в данных нет. Ближайшие — другие товары, не спрошенные:*')."\n".$list;
         }
 
         return $content;
@@ -6604,7 +7398,7 @@ data: '.json_encode([
             $warning = is_array($call->result) ? ($call->result['data']['period_warning'] ?? null) : null;
 
             if (is_string($warning) && trim($warning) !== '') {
-                return rtrim($content)."\n\n*Внимание:* ".$warning;
+                return rtrim($content)."\n\n".$this->say('*Внимание:*').' '.$warning;
             }
         }
 
@@ -6640,7 +7434,7 @@ data: '.json_encode([
             // ответе приучает пропускать её глазами — и тогда она не сработает
             // там, где сдвиг составляет две недели, как на тестовом наборе.
             if (is_array($period) && ($period['shifted'] ?? false) === true
-                && (int) ($period['shift_days'] ?? 0) >= self::MATERIAL_PERIOD_SHIFT_DAYS) {
+                && ((int) ($period['shift_days'] ?? 0) >= self::MATERIAL_PERIOD_SHIFT_DAYS || ! empty($period['partial_days_excluded']))) {
                 $shifted = $period;
 
                 break;
@@ -6654,14 +7448,18 @@ data: '.json_encode([
         $from = $this->humanDate((string) $shifted['start']);
         $to = $this->humanDate((string) $shifted['end']);
 
-        $note = sprintf(
-            "\n\n*Период:* данные загружены по %s, поэтому «%s» здесь означает %s.",
-            $to,
-            $shifted['requested_label'] ?? 'запрошенный период',
+        $excluded = array_filter((array) ($shifted['partial_days_excluded'] ?? []), 'is_string');
+        $template = $excluded === []
+            ? '*Период:* данные загружены по :to, поэтому «:label» здесь означает :range.'
+            : '*Период:* :range. Даты с неполной загрузкой исключены из расчёта (:dates).';
+        $note = "\n\n".$this->say($template, [
+            'dates' => implode(', ', array_map(fn (string $date): string => $this->humanDate($date), $excluded)),
+            'to' => $to,
+            'label' => $shifted['requested_label'] ?? $this->say('запрошенный период'),
             // Один день называется днём, а не отрезком из двух одинаковых
             // дат: «за 13 августа — 13 августа» читается как опечатка.
-            $from === $to ? $from : $from.' — '.$to,
-        );
+            'range' => $from === $to ? $from : $from.' — '.$to,
+        ]);
 
         return $this->stripPeriodNote($content).$note;
     }
@@ -6679,15 +7477,15 @@ data: '.json_encode([
     {
         $rules = [
             'brand' => [
-                'Как определена марка',
-                'отдельного поля марки в данных нет — она читается из наименования: из кавычек, а без них из слов между видом товара и размером '
+                $this->say('Как определена марка'),
+                $this->say('отдельного поля марки в данных нет — она читается из наименования: из кавычек, а без них из слов между видом товара и размером '
                     .'(«Сок Добрый 1л» — «Добрый»). Это правило по порядку слов, а не справочник: одна марка, записанная латиницей и кириллицей, может стоять в рейтинге дважды, '
-                    .'а в марку иногда попадает слово из названия товара.',
+                    .'а в марку иногда попадает слово из названия товара.'),
             ],
             'flavour' => [
-                'Как определён вкус',
-                'отдельного поля вкуса в данных нет — он ищется в наименовании по словарю вкусов. Если в названии несколько вкусов («Яблоко-Малина»), '
-                    .'товар учитывается один раз, по первому найденному в словаре; названия без вкуса из словаря в рейтинг не входят.',
+                $this->say('Как определён вкус'),
+                $this->say('отдельного поля вкуса в данных нет — он ищется в наименовании по словарю вкусов. Если в названии несколько вкусов («Яблоко-Малина»), '
+                    .'товар учитывается один раз, по первому найденному в словаре; названия без вкуса из словаря в рейтинг не входят.'),
             ],
         ];
 
@@ -6787,7 +7585,7 @@ data: '.json_encode([
 
         foreach ($rows as $index => $row) {
             $values = array_map(
-                static fn (string $key): string => number_format((float) (((array) $row)[$key] ?? 0), str_starts_with($key, 'count_') ? 0 : 2, ',', ' '),
+                static fn (string $key): string => NumberFormat::number((float) (((array) $row)[$key] ?? 0), str_starts_with($key, 'count_') ? 0 : 2),
                 $measureKeys,
             );
             $lines[] = sprintf('%d. %s — %s', $index + 1, $names[$index], implode('; ', $values));
@@ -6795,7 +7593,7 @@ data: '.json_encode([
 
         $heading = implode(' / ', array_map(static fn (string $key): string => (string) $labels[$key], $measureKeys));
 
-        return rtrim($answer)."\n\n*Полный список ({$limit}) — {$heading}:*\n".implode("\n", $lines);
+        return rtrim($answer)."\n\n".$this->say('*Полный список (:limit) — :heading:*', ['limit' => $limit, 'heading' => $heading])."\n".implode("\n", $lines);
     }
 
     /**
@@ -6814,7 +7612,7 @@ data: '.json_encode([
         if (! QueryPlanner::asksWhatSellsLittle($q)
             || preg_match('/(?<![\p{L}])(?:выручк|оборот|марж|прибыл|штук|единиц|количеств|сумм)/u', $q) === 1
             || ($arguments['order_direction'] ?? 'desc') !== 'asc'
-            || mb_stripos($answer, 'слово «мало»') !== false) {
+            || mb_stripos($answer, 'слово «мало»') !== false || mb_stripos($answer, $this->say('слово «мало»')) !== false) {
             return $answer;
         }
 
@@ -6837,8 +7635,151 @@ data: '.json_encode([
             }
         }
 
-        return rtrim($answer)."\n\n*Слово «мало» в вопросе не определено: список выше упорядочен по показателю «{$labels[$orderKey]}». "
-            .'По другому показателю (например, по выручке или по количеству) порядок может быть иным — уточните, и я посчитаю.*';
+        return rtrim($answer)."\n\n".$this->say('*Слово «мало» в вопросе не определено: список выше упорядочен по показателю «:label». По другому показателю (например, по выручке или по количеству) порядок может быть иным — уточните, и я посчитаю.*', [
+            'label' => $labels[$orderKey],
+        ]);
+    }
+
+    /**
+     * Состав поставщиков под ответом: из кого сложена строка «Таджеро (14 поставщиков)» и что входит в слово «Таджеро».
+     *
+     * В 1С один поставщик заведён несколькими контрагентами («Таджеро Микс», «Таджеро Нестле», «Таджеро ЕЖК»). Рейтинг сводит их
+     * в одну строку, а вопрос «поставщик Таджеро» отвечает суммой по всем — и в обоих случаях читателю нужно видеть участников.
+     * Модель пересказывала из них двух-трёх, поэтому состав дописывает приложение по строкам результата, как и полный рейтинг.
+     * Дописывается, только если в ответе названы не все участники.
+     *
+     * @param  array<int, ToolCall>  $toolCalls
+     */
+    private function withSupplierBreakdown(string $answer, array $toolCalls): string
+    {
+        $blocks = [];
+
+        foreach ($toolCalls as $call) {
+            if ($call->name !== 'run_pivot_query' || ! is_array($call->result) || ($call->result['success'] ?? false) !== true) {
+                continue;
+            }
+
+            $data = (array) ($call->result['data'] ?? []);
+            $measure = (string) array_key_first((array) ($data['measures'] ?? []));
+
+            if ($measure === '') {
+                continue;
+            }
+
+            $meta = (array) ($data['measures'][$measure] ?? []);
+            $format = static function (mixed $value) use ($measure, $meta): string {
+                $isCount = str_ends_with($measure, '_count');
+
+                return NumberFormat::number((float) $value, $isCount ? 0 : 2).(match ((string) ($meta['unit'] ?? '')) {
+                    'RUB' => Currency::suffix($this->answerLanguage),
+                    'шт', 'ед.' => $isCount ? '' : ' '.$meta['unit'],
+                    default => '',
+                });
+            };
+
+            foreach ((array) ($data['supplier_groups'] ?? []) as $group) {
+                $members = array_values(array_filter((array) ($group['members'] ?? []), 'is_array'));
+                $names = array_map(static fn (array $member): string => (string) ($member['supplier'] ?? ''), $members);
+
+                if ($members === []) {
+                    continue;
+                }
+
+                $count = (int) ($group['members_count'] ?? count($members));
+                $parts = array_map(
+                    static fn (array $member, string $name): string => $name.' — '.$format($member[$measure] ?? 0),
+                    $members,
+                    $names,
+                );
+                $rest = $count - count($members);
+
+                $blocks[] = sprintf(
+                    '- %s: %s%s',
+                    (string) ($group['group'] ?? ''),
+                    implode('; ', $parts),
+                    $rest > 0 ? '; '.$this->say('и ещё :count', ['count' => $rest]) : '',
+                );
+            }
+
+            $families = $this->expandedSupplierFamilies($data);
+
+            foreach ($families as $requested => $names) {
+                $values = [];
+
+                foreach ((array) ($data['rows'] ?? []) as $row) {
+                    $name = (string) ($row['supplier'] ?? '');
+
+                    if (in_array($name, $names, true) && isset($row[$measure])) {
+                        $values[$name] = (float) $row[$measure];
+                    }
+                }
+
+                if (count($values) < 2) {
+                    continue;
+                }
+
+                arsort($values);
+                $missing = array_filter(array_keys($values), static fn (string $name): bool => mb_stripos($answer, $name) === false);
+
+                if ($missing === []) {
+                    continue;
+                }
+
+                $lines = [];
+                $position = 0;
+
+                foreach ($values as $name => $value) {
+                    $lines[] = sprintf('%d. %s — %s', ++$position, $name, $format($value));
+                }
+
+                $total = (($meta['additive'] ?? false) === true) ? ' — '.$this->say('всего :total', ['total' => $format(array_sum($values))]) : '';
+                $blocks[] = $this->say('*Состав «:name» (:count :word):total:*', [
+                    'name' => $requested,
+                    'count' => count($values),
+                    'word' => $this->supplierWord(count($values)),
+                    'total' => $total,
+                ])."\n".implode("\n", $lines);
+            }
+        }
+
+        if ($blocks === []) {
+            return $answer;
+        }
+
+        $groupLines = array_values(array_filter($blocks, static fn (string $block): bool => str_starts_with($block, '- ')));
+        $familyBlocks = array_values(array_filter($blocks, static fn (string $block): bool => ! str_starts_with($block, '- ')));
+        $text = rtrim($answer);
+
+        if ($groupLines !== []) {
+            $text .= "\n\n".$this->say('*Состав групп (в одну строку сведены контрагенты с общим первым словом названия):*')."\n".implode("\n", $groupLines);
+        }
+
+        foreach ($familyBlocks as $block) {
+            $text .= "\n\n".$block;
+        }
+
+        return $text;
+    }
+
+    /**
+     * Слова, раскрытые в отборе до нескольких поставщиков: «Таджеро» → названия, которые под него подошли.
+     *
+     * @param  array<string, mixed>  $data
+     * @return array<string, list<string>>
+     */
+    private function expandedSupplierFamilies(array $data): array
+    {
+        $families = [];
+
+        foreach ((array) ($data['filter_resolutions'] ?? []) as $resolution) {
+            if (($resolution['column'] ?? null) !== 'supplier') {
+                continue;
+            }
+
+            $families[(string) ($resolution['requested'] ?? '')][] = (string) ($resolution['resolved'] ?? '');
+        }
+
+        return array_filter($families, static fn (array $names, string $requested): bool => $requested !== '' && count($names) > 1, ARRAY_FILTER_USE_BOTH);
     }
 
     /**
@@ -6903,12 +7844,12 @@ data: '.json_encode([
                     '%d. %s — %s%s',
                     $index + 1,
                     $labels[$index],
-                    number_format((float) ($row[$measure] ?? 0), $isCount ? 0 : 2, ',', ' '),
+                    NumberFormat::number((float) ($row[$measure] ?? 0), $isCount ? 0 : 2),
                     $unit,
                 );
             }
 
-            return rtrim($answer)."\n\n*Полный рейтинг ({$limit}):*\n".implode("\n", $lines);
+            return rtrim($answer)."\n\n".$this->say('*Полный рейтинг (:limit):*', ['limit' => $limit])."\n".implode("\n", $lines);
         }
 
         return $answer;
@@ -6924,17 +7865,33 @@ data: '.json_encode([
      *
      * @param  array<int, ToolCall>  $toolCalls
      */
-    private function withCompleteSeries(string $answer, array $toolCalls): string
+    private function withCompleteSeries(string $answer, array $toolCalls, string $query = ''): string
     {
+        $asksByMonth = preg_match('/по\s+месяцам|помесячно|кажд\p{L}*\s+месяц/iu', $query) === 1;
         foreach ($toolCalls as $call) {
-            if ($call->name !== 'analyze_trend' || ! is_array($call->result) || ($call->result['success'] ?? false) !== true) {
+            if (($call->result['success'] ?? false) !== true) {
                 continue;
             }
 
             $data = (array) ($call->result['data'] ?? []);
-            $points = array_values(array_filter((array) ($data['points'] ?? []), static fn (mixed $point): bool => is_array($point) && is_string($point['period'] ?? null)));
+            $partial = $data['summary']['partial_periods'] ?? [];
+            $measureLabel = $data['measure_label'] ?? $this->say('Значение');
+            $monthlyBreakdown = $asksByMonth && ($data['grain'] ?? '') === 'month';
+            if ($call->name === 'analyze_trend') {
+                $points = $data['points'] ?? [];
+            } elseif ($call->name === 'run_pivot_query' && $asksByMonth && ($data['dimensions'] ?? []) === ['month']
+                && count($data['measures'] ?? []) === 1 && empty($data['truncated'])) {
+                $measure = array_key_first($data['measures']);
+                $measureLabel = $data['measures'][$measure]['label'] ?? $measure;
+                $partial = $data['partial_labels'] ?? [];
+                $monthlyBreakdown = true;
+                $points = array_map(static fn (array $row): array => ['period' => $row['month'] ?? null, 'value' => $row[$measure] ?? null], $data['rows'] ?? []);
+                usort($points, static fn (array $a, array $b): int => $a['period'] <=> $b['period']);
+            } else {
+                continue;
+            }
 
-            if (count($points) < 2) {
+            if (count($points) < 2 || collect($points)->contains(static fn (mixed $point): bool => ! is_string($point['period'] ?? null) || ! is_numeric($point['value'] ?? null))) {
                 continue;
             }
 
@@ -6954,28 +7911,36 @@ data: '.json_encode([
                 }
             }
 
-            if ($periodRows === 0 || $periodRows >= count($points)) {
+            if ($periodRows === 0 && $monthlyBreakdown) {
+                $plain = $this->answerLanguage === LanguageDetector::ENGLISH ? str_replace(',', '', $answer) : $answer;
+                $numbers = (string) preg_replace('/[\s\x{00A0}\x{202F}]+/u', '', str_replace('.', ',', $plain));
+                $monthlyBreakdown = collect($points)->contains(static fn (array $point): bool => ! str_contains($numbers, number_format((float) $point['value'], 2, ',', '')));
+            }
+            if (($periodRows === 0 && ! $monthlyBreakdown) || $periodRows >= count($points)) {
                 continue;
             }
 
-            $partial = array_map('strval', (array) ($data['summary']['partial_periods'] ?? []));
-            $lines = ['| Период | '.(string) ($data['measure_label'] ?? 'Значение').' |', '|---|---:|'];
+            $lines = ['| '.$this->say('Период').' | '.$measureLabel.' |', '|---|---:|'];
+            $labels = array_column($points, 'period');
 
             foreach ($points as $point) {
                 $period = (string) $point['period'];
                 $label = preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $period, $parts) === 1
-                    ? $parts[3].'.'.$parts[2].'.'.$parts[1]
+                    ? NumberFormat::date($period)
                     : $period;
+                if ($monthlyBreakdown) {
+                    $label = SeriesLabels::text($period, $labels);
+                }
 
                 $lines[] = sprintf(
                     '| %s%s | %s |',
                     $label,
-                    in_array($period, $partial, true) ? ' (неполный)' : '',
-                    number_format((float) ($point['value'] ?? 0), 2, ',', ' '),
+                    in_array($period, $partial, true) ? ' '.$this->say('(неполный)') : '',
+                    NumberFormat::number((float) ($point['value'] ?? 0), 2),
                 );
             }
 
-            return rtrim($answer)."\n\n*Полный ряд (".count($points)."):*\n".implode("\n", $lines);
+            return rtrim($answer)."\n\n".$this->say('*Полный ряд (:count):*', ['count' => count($points)])."\n".implode("\n", $lines);
         }
 
         return $answer;
@@ -7000,12 +7965,26 @@ data: '.json_encode([
     private function withExplicitWindowNote(string $content, array $toolCalls): string
     {
         $today = CarbonImmutable::now()->format('Y-m-d');
+        $windows = [];
+        foreach ($toolCalls as $call) {
+            $period = $call->result['data']['period'] ?? null;
+            if (isset($period['start'], $period['end'])) {
+                $windows[$period['start'].'/'.$period['end']] = $this->humanDate($period['start']).' — '.$this->humanDate($period['end']);
+            }
+        }
+        if (count($windows) > 1) {
+            return $this->stripPeriodNote($content)."\n\n".$this->say('*Периоды:*').' '.implode(', ', $windows).'.';
+        }
 
         foreach ($toolCalls as $call) {
             $period = is_array($call->result) ? ($call->result['data']['period'] ?? null) : null;
 
             if (! is_array($period) || ! is_string($period['start'] ?? null) || ! is_string($period['end'] ?? null)) {
                 continue;
+            }
+
+            if (($call->arguments['assumed_period'] ?? false) && count($windows) === 1) {
+                return $this->stripPeriodNote($content)."\n\n".$this->say('*Период по умолчанию* — :range.', ['range' => reset($windows)]);
             }
 
             // Оговаривается только окно, границы которого вычислило
@@ -7038,14 +8017,10 @@ data: '.json_encode([
             // загрузке по 28-е — то есть неверное утверждение о состоянии витрины.
             $loaded = $call->result['data']['data_last_available_date'] ?? null;
             $loadedText = is_string($loaded) && preg_match('/^\d{4}-\d{2}-\d{2}/', $loaded) === 1
-                ? ' — данные загружены по '.$this->humanDate(substr($loaded, 0, 10))
+                ? ' — '.$this->say('данные загружены по :date', ['date' => $this->humanDate(substr($loaded, 0, 10))])
                 : '';
 
-            return $this->stripPeriodNote($content).sprintf(
-                "\n\n*Период:* %s%s.",
-                $from === $to ? $from : $from.' — '.$to,
-                $loadedText,
-            );
+            return $this->stripPeriodNote($content)."\n\n".$this->say('*Период:*').' '.($from === $to ? $from : $from.' — '.$to).$loadedText.'.';
         }
 
         return $content;
@@ -7122,8 +8097,10 @@ data: '.json_encode([
                     return $match[0];
                 }
 
-                $fraction = (string) (preg_split('/[.,]/u', $literal)[1] ?? '');
-                $decimals = mb_strlen($fraction);
+                $decimals = preg_match('/[.,](\d+)$/u', $literal, $digits) ? strlen($digits[1]) : 0;
+                if (preg_match('/^\d{1,3}(?:,\d{3})+$/D', $literal)) {
+                    $decimals = 0;
+                }
 
                 // Год и небольшое целое разрядов не требуют: «2026 год»
                 // и «топ 5» с пробелом внутри читались бы хуже, а не лучше.
@@ -7131,7 +8108,7 @@ data: '.json_encode([
                     return $match[0];
                 }
 
-                $pretty = number_format($value, $decimals, ',', "\u{00A0}");
+                $pretty = NumberFormat::number($value, $decimals, $this->answerLanguage, "\u{00A0}");
 
                 return str_replace($literal, $pretty, $match[0]);
             },
@@ -7139,7 +8116,7 @@ data: '.json_encode([
         );
 
         // Код валюты — из выдачи инструмента, в русском тексте он лишний.
-        $formatted = Currency::symbolize($formatted);
+        $formatted = Currency::symbolize($formatted, $this->answerLanguage);
 
         return strtr($formatted, $dates);
     }
@@ -7231,13 +8208,12 @@ data: '.json_encode([
                 continue;
             }
 
-            return sprintf(
-                "\n\n*Периоды сравнения:* %s — %s против %s — %s.",
-                $this->humanDate((string) $current['start']),
-                $this->humanDate((string) $current['end']),
-                $this->humanDate((string) $previous['start']),
-                $this->humanDate((string) $previous['end']),
-            );
+            return "\n\n".$this->say('*Периоды сравнения:* :current_start — :current_end против :previous_start — :previous_end.', [
+                'current_start' => $this->humanDate((string) $current['start']),
+                'current_end' => $this->humanDate((string) $current['end']),
+                'previous_start' => $this->humanDate((string) $previous['start']),
+                'previous_end' => $this->humanDate((string) $previous['end']),
+            ]);
         }
 
         return null;
@@ -7255,7 +8231,11 @@ data: '.json_encode([
             return $date;
         }
 
-        return sprintf('%d %s %s', (int) $parsed->format('j'), $months[(int) $parsed->format('n')], $parsed->format('Y'));
+        return $this->say(':day :month :year', [
+            'day' => (int) $parsed->format('j'),
+            'month' => $this->say($months[(int) $parsed->format('n')]),
+            'year' => $parsed->format('Y'),
+        ]);
     }
 
     /** Снять приписку о периоде, написанную самой моделью или прошлым ответом. */
@@ -7263,7 +8243,7 @@ data: '.json_encode([
     {
         // Снимаются обе приписки — и о подменённом периоде, и об отрезках
         // сравнения: они занимают одно место и приходят из истории одинаково.
-        $pattern = '/[\r\n]+[*_]{0,2}Период[а-яё]*(?:\s+сравнения)?[*_]{0,2}\s*:[^\r\n]*\s*$/ui';
+        $pattern = '/[\r\n]+[*_]{0,2}(?:Период[а-яё]*(?:\s+сравнения)?|Periods?(?:\s+compared)?|Comparison\s+periods|Давр(?:аи\s+муқоиса|ҳо)?)[*_]{0,2}\s*:[^\r\n]*\s*$/ui';
 
         do {
             $content = (string) preg_replace($pattern, '', $content, 1, $count);
@@ -7288,7 +8268,7 @@ data: '.json_encode([
     {
         // \R внутри класса символов недопустим, поэтому конец строки здесь
         // задаётся явным перечислением: оговорка занимает ровно одну строку.
-        $pattern = '/[\r\n]+[*_]{0,2}Оговорк[аи][*_]{0,2}\s*:[^\r\n]*\s*$/ui';
+        $pattern = '/[\r\n]+[*_]{0,2}(?:Оговорк[аи]|Caveat|Эзоҳ)[*_]{0,2}\s*:[^\r\n]*\s*$/ui';
 
         do {
             $content = (string) preg_replace($pattern, '', $content, 1, $count);
@@ -7310,7 +8290,7 @@ data: '.json_encode([
         // Подпись теперь называет базу («MySQL / MariaDB · one_c_supermarkets»), поэтому после двоеточия
         // допустим любой текст в конце строки. Двоеточие обязательно: без него под правило подпадал бы
         // последний абзац вроде «Источник роста — алкоголь».
-        $pattern = '/\R+(?:[-*_]{3,}\R+)?[*_]{0,2}Источник(?:\s+данных)?[*_]{0,2}\s*:\s*[*_]{0,2}[^\r\n]*$/u';
+        $pattern = '/\R+(?:[-*_]{3,}\R+)?[*_]{0,2}(?:Источник(?:\s+данных)?|Data\s+source|Source|Манбаи\s+маълумот)[*_]{0,2}\s*:\s*[*_]{0,2}[^\r\n]*$/u';
 
         do {
             $content = (string) preg_replace($pattern, '', $content, 1, $count);
@@ -7375,9 +8355,11 @@ data: '.json_encode([
     {
         $trimmed = trim($this->stripSourceFooter($content));
 
-        foreach ([__('У меня нет данных по этому запросу.'), self::SOURCE_UNAVAILABLE, self::CHECK_FAILED, self::CHECK_TIMED_OUT] as $refusal) {
-            if ($trimmed === trim($refusal)) {
-                return true;
+        foreach ([LanguageDetector::RUSSIAN, LanguageDetector::ENGLISH, LanguageDetector::TAJIK] as $language) {
+            foreach (['У меня нет данных по этому запросу.', self::SOURCE_UNAVAILABLE, self::CHECK_FAILED, self::CHECK_TIMED_OUT] as $refusal) {
+                if ($trimmed === trim(__($refusal, [], $language))) {
+                    return true;
+                }
             }
         }
 
@@ -7522,14 +8504,14 @@ data: '.json_encode([
             'доброе утро', 'добрый вечер', 'хай', 'здорово', 'ку',
         ];
 
-        if (in_array($q, $greetings, true)) {
-            return self::GREETING;
+        if (in_array($q, [...$greetings, ...QuestionLexicon::group('smalltalk_greeting')], true)) {
+            return $this->smallTalkAnswer('smalltalk_greeting', $q, self::GREETING);
         }
 
-        $thanks = ['спасибо', 'спс', 'благодарю', 'thanks', 'спасибо большое', 'понятно спасибо'];
+        $thanks = ['спасибо', 'спс', 'благодарю', 'спасибо большое', 'понятно спасибо'];
 
-        if (in_array($q, $thanks, true)) {
-            return self::THANKS;
+        if (in_array($q, [...$thanks, ...QuestionLexicon::group('smalltalk_thanks')], true)) {
+            return $this->smallTalkAnswer('smalltalk_thanks', $q, self::THANKS);
         }
 
         $whoAreYou = [
@@ -7537,8 +8519,8 @@ data: '.json_encode([
             'ты бот', 'представься',
         ];
 
-        if (in_array($q, $whoAreYou, true)) {
-            return self::WHO_AM_I;
+        if (in_array($q, [...$whoAreYou, ...QuestionLexicon::group('smalltalk_who')], true)) {
+            return $this->smallTalkAnswer('smalltalk_who', $q, self::WHO_AM_I);
         }
 
         // Согласие, а не вопрос. Сравнение целой строкой, а не вхождением:
@@ -7549,7 +8531,25 @@ data: '.json_encode([
             'да', 'угу', 'ok',
         ];
 
-        return in_array($q, $acknowledgements, true) ? self::ACKNOWLEDGED : null;
+        return in_array($q, [...$acknowledgements, ...QuestionLexicon::group('smalltalk_ack')], true)
+            ? $this->smallTalkAnswer('smalltalk_ack', $q, self::ACKNOWLEDGED)
+            : null;
+    }
+
+    /**
+     * Ответ на приветствие, благодарность и подобное — на языке, в словаре которого записана фраза: у одного слова
+     * («hello», «салом») признаков языка нет, и определитель по нему сказал бы «русский».
+     */
+    private function smallTalkAnswer(string $kind, string $phrase, string $text): string
+    {
+        $language = QuestionLexicon::languageOfPhrase($kind, $phrase);
+
+        if ($language !== null && LanguageChoice::valid($this->languageRecord) === null) {
+            $this->answerLanguage = $language;
+            app()->setLocale($language);
+        }
+
+        return __($text);
     }
 
     private function buildResponse(
@@ -7559,8 +8559,20 @@ data: '.json_encode([
         string $query,
         float $startTime,
         array $metadata = [],
+        ?AnswerStatus $status = null,
     ): AgentResponse {
         $executionTime = (microtime(true) - $startTime) * 1000; // ms
+        $resolved = $status ?? AnswerStatusResolver::forSource($source);
+        $metadata['status'] = $resolved->value;
+        $metadata['language'] = $this->answerLanguage;
+
+        if ($this->languageRecord !== null) {
+            $metadata['language_choice'] = $this->languageRecord;
+        }
+
+        if ($this->frameForAnswer !== null && in_array($resolved, [AnswerStatus::Ok, AnswerStatus::OkZero], true)) {
+            $metadata['frame'] = $this->frameForAnswer->toArray();
+        }
 
         return new AgentResponse(
             content: $content,

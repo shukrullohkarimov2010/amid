@@ -80,6 +80,13 @@ final class FilterValueNotFoundNeighborsTest extends TestCase
         return match (true) {
             str_contains($query, 'min(date)') => [['first_date' => '2024-09-29', 'last_date' => '2026-09-28', 'rows' => 100]],
             str_contains($query, 'max(updated_at)') => [['updated_at' => '2026-10-01 07:50:03']],
+            str_contains($query, 'AS available_rows') => [['available_rows' => 100, 'period_rows' => 0]],
+            str_contains($query, 'AS period_label') => [
+                ['period_label' => 'current', 'source_row_count' => 10, 'revenue' => 1000.0, 'margin' => 200.0],
+                ['period_label' => 'comparison', 'source_row_count' => 8, 'revenue' => 800.0, 'margin' => 160.0],
+            ],
+            str_contains($query, 'AS is_summary') => [['is_summary' => 1, 'source_row_count' => 10, 'total_orders' => 10, 'revenue' => 1000.0, 'margin' => 200.0]],
+            str_contains($query, 'GROUP BY name, sku') => [['name' => 'Молоко', 'sku' => 'ML', 'quantity' => 10, 'revenue' => 1000.0]],
             str_contains($query, 'AS group_key') => [['group_key' => '2026-09-01', 'total' => 1234.5]],
             str_contains($query, 'sum(margin) AS total_margin') => [['total_revenue' => 1000.0, 'total_cost' => 800.0, 'total_margin' => 200.0]],
             str_contains($query, 'count(DISTINCT document_id)') => [['total_transactions' => 10, 'total_revenue' => 1000.0]],
@@ -160,6 +167,14 @@ final class FilterValueNotFoundNeighborsTest extends TestCase
     public function test_sales_a_colloquial_category_is_resolved_and_reported_for_every_metric(string $metric): void
     {
         $data = $this->salesData($metric, ['category' => 'молочка']);
+        $value = match ($metric) {
+            'summary' => $data['revenue'],
+            'comparison' => $data['current']['revenue'],
+            'top_products' => $data['products'][0]['revenue'],
+            'revenue' => $data['total'],
+            default => $data['total_revenue'],
+        };
+        $this->assertSame($metric === 'revenue' ? 1234.5 : 1000.0, $value);
 
         $this->assertArrayNotHasKey('filter_value_not_found', $data);
         $this->assertSame([['column' => 'category', 'requested' => 'молочка', 'resolved' => 'Молочные продукты']], $data['filter_resolutions']);
@@ -323,6 +338,8 @@ final class FilterValueNotFoundNeighborsTest extends TestCase
         $first = $tool->execute($arguments + ['filters' => [['column' => 'category', 'operator' => 'eq', 'value' => 'молочка']]])['data'];
         $second = $tool->execute($arguments)['data'];
 
+        $this->assertSame('no_rows_in_period', $first['diagnosis']);
+        $this->assertSame('no_rows_in_period', $second['diagnosis']);
         $this->assertArrayHasKey('filter_resolutions', $first);
         $this->assertArrayNotHasKey('filter_resolutions', $second);
     }

@@ -15,20 +15,21 @@
     aria-label="Состояние данных"
 >
     <div @class(['g-data-grid', 'is-admin' => $isAdmin]) data-data-cards aria-live="polite" aria-busy="true">
-        <article class="g-data-card is-loading" data-card="freshness" data-tone="neutral">
-            <p class="g-data-label"><span class="g-data-dot" aria-hidden="true"></span> Данные до</p>
-            <span class="g-skeleton g-skeleton-line w-32" aria-hidden="true"></span>
-            <span class="g-skeleton g-skeleton-line-sm w-24" aria-hidden="true"></span>
-            <p class="g-data-value" data-card-value></p>
-            <p class="g-data-hint" data-card-hint></p>
-        </article>
-
         <article class="g-data-card is-loading" data-card="source" data-tone="neutral">
             <p class="g-data-label"><x-page.icon name="database" class="h-4 w-4" /> {{ $isAdmin ? 'Источник' : 'Состояние' }}</p>
             <span class="g-skeleton g-skeleton-line w-40" aria-hidden="true"></span>
             <span class="g-skeleton g-skeleton-line-sm w-28" aria-hidden="true"></span>
             <p class="g-data-value" data-card-value></p>
             <p class="g-data-hint" data-card-hint></p>
+        </article>
+
+        <article class="g-data-card is-loading" data-card="freshness" data-tone="neutral">
+            <p class="g-data-label"><span class="g-data-dot" aria-hidden="true"></span> Данные до</p>
+            <span class="g-skeleton g-skeleton-line w-32" aria-hidden="true"></span>
+            <span class="g-skeleton g-skeleton-line-sm w-24" aria-hidden="true"></span>
+            <p class="g-data-value" data-card-value></p>
+            <p class="g-data-hint" data-card-hint></p>
+            <div class="dstate-bar" aria-hidden="true"><span></span></div>
         </article>
 
         @if ($isAdmin)

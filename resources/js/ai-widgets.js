@@ -27,11 +27,12 @@ Chart.register(
 );
 
 import { INSIGHT_WIDGETS, note } from "./ai-insight-widgets";
-import { openProductStores, openStoreDeadStock, openStoreShortages } from "./ai-drilldown";
+import { openCategoryProducts, openProductStores, openStoreDeadStock, openStoreShortages } from "./ai-drilldown";
 import { createPager, fetchTablePage, rangeLabel } from "./ai-table-pager";
 import { parsedValue, radarDataset } from "./ai-radar";
 import { PRO_WIDGETS } from "./ai-pro-widgets";
 import { TOPIC_WIDGETS } from "./ai-topic-widgets";
+import { RESULT_WIDGETS } from "./ai-result-widgets";
 import {
     axisNumber, color, el, frame, isDark, sequentialColor, sequentialInk, setCurrency, show, showAligned, theme,
 } from "./ai-viz-core";
@@ -88,8 +89,6 @@ const CHART_TYPES = [
     { kind: 'polarArea', label: 'Полярная', noScales: true, needs: 'parts' },
 ];
 
-/** Больше шести долей в круге неразличимы — это уже не доли, а мозаика. */
-const MAX_SLICES_IN_CIRCLE = 6;
 
 /**
  * Формы, в которых имеет смысл рисовать именно этот срез.
@@ -112,7 +111,8 @@ function chartTypesFor(spec) {
     // значений и никакой оси времени — доля дня в периоде не показатель.
     const parts = series === 1
         && points >= 2
-        && points <= MAX_SLICES_IN_CIRCLE
+        // Больше долей, чем разрешил сервер (spec.max_slices), в круге неразличимы. Ответ без предела круга не предлагает.
+        && points <= Number(spec.max_slices ?? 0)
         && ! negative
         && ! time;
 
@@ -398,12 +398,25 @@ function chartDatasets(spec, kind) {
 }
 
 /** Рисует Chart.js в существующем холсте и держит экземпляр в WeakMap. */
+function categoryDetail(spec, category, anchor) {
+    if (spec.drill?.kind !== 'category-products' || !category || spec.labels?.[spec.rest?.index] === category) return;
+    openCategoryProducts({ category: String(category), period: spec.period, anchor,
+        source: spec.drill.source, selection: spec.drill.selection });
+}
+
 function drawChart(box, canvas, spec, kind, options = {}) {
     const chartType = { area: 'line', stepped: 'line', hbar: 'bar', stacked: 'bar', mixed: 'bar' }[kind] ?? kind;
     const chart = new Chart(canvas.getContext('2d'), {
         type: chartType,
         data: { labels: spec.labels, datasets: chartDatasets(spec, kind) },
-        options: baseOptions({ ...spec, kind, horizontal: kind === 'hbar', stacked: kind === 'stacked' }, options),
+        options: {
+            ...baseOptions({ ...spec, kind, horizontal: kind === 'hbar', stacked: kind === 'stacked' }, options),
+            ...(spec.drill?.kind === 'category-products' ? {
+                onClick: (_, points) => {
+                    if (points.length) categoryDetail(spec, spec.labels[points[0].index], box);
+                },
+            } : {}),
+        },
     });
 
     instances.set(box, chart);
@@ -461,11 +474,11 @@ const HBAR_MAX_ROWS = 300;
 const HBAR_ROW_MIN_PX = 22;
 
 /** Первые n строк ряда: подписи и значения каждого набора данных. */
-function firstRows(spec, n) {
+function chartRows(spec, start, n) {
     return {
         ...spec,
-        labels: (spec.labels ?? []).slice(0, n),
-        datasets: (spec.datasets ?? []).map((dataset) => ({ ...dataset, data: (dataset.data ?? []).slice(0, n) })),
+        labels: (spec.labels ?? []).slice(start, start + n),
+        datasets: (spec.datasets ?? []).map((dataset) => ({ ...dataset, data: (dataset.data ?? []).slice(start, start + n) })),
     };
 }
 
@@ -541,6 +554,13 @@ function chartWidget(declaredKind, { radial = false, noScales = false } = {}) {
         box.append(foot);
 
         let expanded = false;
+        let offset = 0;
+        let remote = null;
+        let revision = 0;
+        let activeOptions = { radial, noScales };
+        const pageSize = spec.chart_pages?.size ?? 30;
+        const navigation = el('div');
+        box.insertBefore(navigation, canvasBox);
 
         /** Сколько строк рисуется в горизонтальных столбцах сейчас. */
         const hbarRows = () => Math.min(total, expanded ? HBAR_MAX_ROWS : HBAR_COLLAPSED_ROWS);
@@ -548,8 +568,44 @@ function chartWidget(declaredKind, { radial = false, noScales = false } = {}) {
         const render = (drawKind, options) => {
             destroyChart(box);
             const horizontal = drawKind === 'hbar';
-            const shown = horizontal ? hbarRows() : total;
-            const view = shown < total ? firstRows(spec, shown) : spec;
+            activeOptions = options;
+            const generation = ++revision;
+            const count = remote?.total ?? spec.chart_pages?.total ?? total;
+            const pageable = count > pageSize && !options.noScales && !options.radial;
+            if (!pageable) {
+                offset = 0;
+                remote = null;
+            }
+            const shown = pageable ? Math.min(count - offset, pageSize) : horizontal ? hbarRows() : total;
+            const view = remote ? {
+                ...spec,
+                labels: remote.rows.map(row => row[spec.label_field]),
+                datasets: spec.datasets.map(dataset => ({ ...dataset, data: remote.rows.map(row => row[dataset.label]) })),
+            } : shown < total ? chartRows(spec, offset, shown) : spec;
+            navigation.replaceChildren();
+            if (pageable) {
+                const pager = createPager({
+                    pages: Math.ceil(count / pageSize),
+                    load: async page => {
+                        if (spec.chart_pages) {
+                            pager.busy(true);
+                            try {
+                                const result = await fetchTablePage(spec.chart_pages.token, page);
+                                if (revision !== generation) return;
+                                remote = result;
+                            } catch (error) {
+                                pager.busy(false);
+                                pager.fail(error.message);
+                                return;
+                            }
+                        }
+                        offset = (page - 1) * pageSize;
+                        render(currentKind, activeOptions);
+                    },
+                });
+                pager.show(Math.floor(offset / pageSize) + 1);
+                navigation.append(el('div', 'ai-widget-note', rangeLabel(offset + 1, offset + view.labels.length, count)), pager.element);
+            }
 
             // Горизонтальные столбцы растут вместе с данными: на фиксированных
             // 300px пятнадцать позиций по три ряда слипались в штриховку,
@@ -563,7 +619,7 @@ function chartWidget(declaredKind, { radial = false, noScales = false } = {}) {
             drawChart(box, canvas, view, drawKind, options);
             currentKind = drawKind;
 
-            const limited = horizontal && total > HBAR_COLLAPSED_ROWS;
+            const limited = !pageable && horizontal && total > HBAR_COLLAPSED_ROWS;
             foot.classList.toggle('hidden', ! limited);
             foot.style.display = limited ? '' : 'none';
 
@@ -597,7 +653,8 @@ const ratio = (value, max) => (!max || max <= 0 ? 0 : Math.max(0, Math.min(100, 
 
 function kpi(spec) {
     const box = frame(spec, 'ai-widget-kpi');
-    const text = show(spec.value);
+    const value = show(spec.value);
+    const text = spec.unit === '%' && value !== '—' && !value.endsWith('%') ? `${value} %` : value;
     // Длинная сумма («266 435 639,07 ₽») не помещается в узкую карточку крупным кеглем и не должна рваться по цифрам.
     box.append(el('div', `ai-kpi-value${text.length > 9 ? ' is-long' : ''}`, text));
     if (spec.caption) box.append(el('div', 'ai-kpi-caption', spec.caption));
@@ -608,8 +665,21 @@ function topList(spec) {
     const box = frame(spec, 'ai-widget-toplist');
     const max = Math.max(...(spec.items ?? []).map((i) => Number(i.value) || 0), 0);
     const format = showAligned((spec.items ?? []).map((i) => i.value));
+    const entries = [];
     (spec.items ?? []).forEach((item, i) => {
         const row = el('div', 'ai-top-row');
+        if (spec.drill?.kind === 'category-products') {
+            row.tabIndex = 0;
+            row.setAttribute('role', 'button');
+            row.style.cursor = 'pointer';
+            row.addEventListener('click', () => categoryDetail(spec, item.label, box));
+            row.addEventListener('keydown', event => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    row.click();
+                }
+            });
+        }
         const head = el('div', 'ai-top-head');
         head.append(el('span', 'ai-top-name', item.label), el('span', 'ai-top-value', format(item.value)));
         const track = el('div', 'ai-top-track');
@@ -618,8 +688,23 @@ function topList(spec) {
         bar.style.background = color(0).line;
         track.append(bar);
         row.append(head, track);
-        box.append(row);
+        entries.push(row);
     });
+    const size = 50;
+    if (entries.length > size) {
+        const pager = createPager({
+            pages: Math.ceil(entries.length / size),
+            load: page => {
+                entries.forEach((row, index) => {
+                    row.style.display = Math.floor(index / size) === page - 1 ? '' : 'none';
+                });
+                pager.show(page);
+            },
+        });
+        entries.slice(size).forEach(row => { row.style.display = 'none'; });
+        box.append(pager.element);
+    }
+    box.append(...entries);
     return box;
 }
 
@@ -682,6 +767,12 @@ const heatInk = sequentialInk;
 
 /** Что делает клик по строке таблицы: подписи и окно для каждого вида (spec.drill.kind). */
 const DRILL_TEXT = {
+    'category-products': {
+        label: (name) => `${name} — показать товары категории`,
+        title: 'Открыть список товаров категории',
+        hint: 'Выберите категорию, чтобы увидеть товары и их количество.',
+        open: openCategoryProducts,
+    },
     'product-stores': {
         label: (name) => `${name}: показать продажи по магазинам`,
         title: 'Показать, в каких магазинах продавался товар',
@@ -715,7 +806,10 @@ function table(spec, { heat = false } = {}) {
     // Строка с товаром открывает окно «по магазинам», строка магазина в таблице нехватки — окно «чего не хватает»:
     // сервер называет вид окна и поле с названием (spec.drill), а период берётся с панели, чтобы окно и таблица
     // считались за одни и те же даты.
-    const drillKind = ['product-stores', 'store-shortages', 'store-dead-stock'].includes(spec.drill?.kind) && spec.period?.start && spec.period?.end ? spec.drill.kind : null;
+    if (spec.directory && !spec.drill && columns.includes('category')) {
+        spec = { ...spec, drill: { kind: 'category-products', field: 'category', source: 'nomenclature' } };
+    }
+    const drillKind = spec.drill?.kind === 'category-products' ? 'category-products' : ['product-stores', 'store-shortages', 'store-dead-stock'].includes(spec.drill?.kind) && spec.period?.start && spec.period?.end ? spec.drill.kind : null;
     const drillField = drillKind !== null ? spec.drill.field : null;
 
     // Страницы таблицы: сервер дал ключ запроса, число позиций и размер страницы. Ряды первой страницы уже в spec.
@@ -762,7 +856,9 @@ function table(spec, { heat = false } = {}) {
                 tr.setAttribute('aria-label', DRILL_TEXT[drillKind].label(product));
                 tr.title = DRILL_TEXT[drillKind].title;
 
-                const open = () => DRILL_TEXT[drillKind].open({ [drillKind === 'product-stores' ? 'product' : 'store']: product, period: spec.period, currency: spec.currency, anchor: box });
+                const open = () => drillKind === 'category-products'
+                    ? categoryDetail(spec, product, box)
+                    : DRILL_TEXT[drillKind].open({ [drillKind === 'product-stores' ? 'product' : 'store']: product, period: spec.period, currency: spec.currency, anchor: box });
                 const mark = (on) => {
                     tr.style.outline = on ? '2px solid var(--ai-accent)' : '';
                     tr.style.outlineOffset = '-2px';
@@ -781,7 +877,7 @@ function table(spec, { heat = false } = {}) {
                 tr.addEventListener('blur', () => mark(false));
             }
             columns.forEach((c) => {
-                const td = el('td', isNumeric[c] ? 'is-num' : null, formats[c](row[c]));
+                const td = el('td', isNumeric[c] ? 'is-num' : null, spec.directory ? String(row[c] ?? '') : formats[c](row[c]));
                 if (heat && Number.isFinite(Number(row[c]))) {
                     td.style.background = heatColor(Number(row[c]), min, max);
                     td.style.color = heatInk(Number(row[c]), min, max);
@@ -808,10 +904,55 @@ function table(spec, { heat = false } = {}) {
 
     const hint = el('div', 'ai-table-hint', DRILL_TEXT[drillKind ?? 'product-stores'].hint);
     hint.style.cssText = 'margin-top:.375rem;color:var(--ai-muted);font-size:.75rem;';
-    box.append(hint);
+    if (drillKind === 'category-products') {
+        box.insertBefore(hint, scroll);
+    } else {
+        box.append(hint);
+    }
 
     const firstTo = paging ? Math.min(paging.total, (spec.rows ?? []).length) : 0;
-    fill(spec.rows ?? [], spec.footer, paging ? rangeLabel(1, firstTo, paging.total) : null);
+    if (!paging && (spec.directory || (spec.rows?.length ?? 0) > 50)) {
+        const input = el('input', 'ai-directory-search');
+        input.type = 'search';
+        input.placeholder = spec.directory ? 'Поиск по всему списку' : 'Поиск в таблице';
+        input.setAttribute('aria-label', input.placeholder);
+        input.style.cssText = 'width:100%;padding:.5rem .75rem;border:1px solid var(--ai-line);border-radius:.5rem;background:var(--ai-surface);color:var(--ai-ink);font:inherit;';
+        const status = el('div', 'ai-directory-count');
+        status.setAttribute('role', 'status');
+        status.style.cssText = 'color:var(--ai-muted);font-size:.8rem;margin:.375rem 0;';
+        const navigation = el('div');
+        box.insertBefore(input, scroll);
+        box.insertBefore(status, scroll);
+        box.insertBefore(navigation, scroll);
+        const normalize = value => String(value).toLowerCase().replaceAll('ё', 'е');
+        const fields = spec.directory ? columns.slice(0, 1) : columns;
+        const entries = (spec.rows ?? []).map(row => ({ row, name: normalize(fields.map(c => row[c]).join(' ')) }));
+        const size = 50;
+        const search = () => {
+            const words = normalize(input.value).trim().split(/\s+/);
+            const rows = entries.filter(entry => words.every(word => entry.name.includes(word))).map(entry => entry.row);
+            const pages = Math.ceil(rows.length / size);
+            let pager;
+            const load = page => {
+                const start = (page - 1) * size;
+                fill(rows.slice(start, start + size), input.value.trim() ? null : spec.footer, null);
+                scroll.scrollTop = 0;
+                status.textContent = rows.length ? rangeLabel(start + 1, Math.min(rows.length, start + size), rows.length) : 'В списке нет совпадений';
+                box.dataset.page = String(page);
+                pager?.show(page);
+            };
+            navigation.replaceChildren();
+            if (pages > 1) {
+                pager = createPager({ pages, load });
+                navigation.append(pager.element);
+            }
+            load(1);
+        };
+        input.addEventListener('input', search);
+        search();
+    } else {
+        fill(spec.rows ?? [], spec.footer, paging ? rangeLabel(1, firstTo, paging.total) : null);
+    }
     hint.hidden = drillRows === 0;
 
     if (paging) {
@@ -830,6 +971,7 @@ function table(spec, { heat = false } = {}) {
                     if (mine !== ticket) return;
 
                     fill(result.rows ?? [], result.footer ?? {}, rangeLabel(result.from, result.to, result.total));
+                    scroll.scrollTop = 0;
                     hint.hidden = drillRows === 0;
                     box.dataset.page = String(result.page);
                     pager.show(result.page);
@@ -846,7 +988,7 @@ function table(spec, { heat = false } = {}) {
         });
 
         box.dataset.page = '1';
-        box.append(pager.element);
+        box.insertBefore(pager.element, scroll);
     }
 
     return box;
@@ -864,6 +1006,8 @@ export const WIDGETS = {
     ...PRO_WIDGETS,
     // Виджеты, привязанные к теме запроса: ai-topic-widgets.js.
     ...TOPIC_WIDGETS,
+    // Результат движка причин: мост вкладов, карточки находки и рекомендации (ai-result-widgets.js).
+    ...RESULT_WIDGETS,
 
     // Графики
     line: chartWidget('line'),
@@ -886,6 +1030,7 @@ export const WIDGETS = {
     'top-list': topList,
     'share-bar': shareBar,
     range,
+    table: (spec) => spec.directory || spec.pagination?.token || spec.drill?.kind || spec.rows?.length > 50 ? table(spec) : TOPIC_WIDGETS.table(spec),
     'heat-table': (spec) => table(spec, { heat: true }),
 };
 
@@ -963,7 +1108,7 @@ export function createWidgetPanel(specs, { changePeriod = false } = {}) {
 
         rendered++;
 
-        if (DEEP_ANALYSIS.has(spec.type)) {
+        if (DEEP_ANALYSIS.has(spec.type) && !spec.pagination && !spec.drill) {
             deeper.push(node);
         } else {
             panel.append(node);

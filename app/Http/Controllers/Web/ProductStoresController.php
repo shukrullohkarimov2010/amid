@@ -8,7 +8,8 @@ use App\Exceptions\DataSourceUnavailableException;
 use App\Http\Controllers\Controller;
 use App\Services\Analytics\DataFreshnessProbe;
 use App\Services\Analytics\ProductStoreBreakdown;
-use App\Services\Authorization\CategoryScope;
+use App\Services\Authorization\AccessScope;
+use App\Services\Charts\DrilldownAccess;
 use App\Services\Uploads\ActiveSourceResolver;
 use App\Support\Currency;
 use Illuminate\Http\JsonResponse;
@@ -19,6 +20,10 @@ use Illuminate\Http\Request;
  *
  * Клиент присылает точное наименование товара и период панели; цифры считает витрина запросом, а не языковая
  * модель, поэтому окно не расходится ни с базой, ни с таблицей, из которой открыто. Только чтение.
+ *
+ * Права: окно открыто ролям без `module.analytics` по решению пользователя (D-012, Q9 = Б) и этой проверки не делает;
+ * зато область пользователя по категориям и магазинам (`AccessScope`, контракт C2) ставится на расчёт явно: чужой
+ * товар и чужие магазины окно не показывает.
  */
 final class ProductStoresController extends Controller
 {
@@ -44,6 +49,7 @@ final class ProductStoresController extends Controller
 
         // Загруженный файл — другой источник: продаж по магазинам в нём нет, и подставлять витрину нельзя.
         $user = $request->user();
+        $scope = DrilldownAccess::scope($user);
 
         if ($user !== null && $activeSource->hasActiveDataset($user)) {
             return response()->json([
@@ -52,10 +58,10 @@ final class ProductStoresController extends Controller
         }
 
         try {
-            // Менеджер видит продажи магазинов только по закреплённым за ним категориям: товар чужой
-            // категории окно показывает пустым, как несуществующий.
-            $result = CategoryScope::run(
-                CategoryScope::forUser($user),
+            // Менеджер видит продажи только по закреплённым за ним категориям и только по магазинам своей области:
+            // товар чужой категории окно показывает пустым, как несуществующий, а чужие магазины в перечень не попадают.
+            $result = AccessScope::run(
+                $scope,
                 fn (): array => $breakdown->for($validated['product'], $validated['start'], $validated['end']),
             );
         } catch (DataSourceUnavailableException) {
@@ -77,6 +83,7 @@ final class ProductStoresController extends Controller
 
         return response()->json([
             ...$result,
+            'scope' => DrilldownAccess::describe($scope),
             'currency' => Currency::connectedSymbol(),
             'data_first' => $first,
             'data_last' => $last,

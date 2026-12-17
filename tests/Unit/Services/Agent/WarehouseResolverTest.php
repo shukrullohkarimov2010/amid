@@ -69,4 +69,12 @@ class WarehouseResolverTest extends TestCase
     {
         $this->assertSame([], $this->resolver->namedIn($question));
     }
+
+    public function test_a_store_number_is_not_a_prefix_of_another_store_number(): void
+    {
+        foreach ([['Магазин 12', 'Магазин 1'], ['Магазин 1', 'Магазин 12']] as $names) {
+            $resolver = new WarehouseResolver(new FakeAssortment(warehouses: $names));
+            $this->assertSame(['Магазин 12'], $resolver->namedIn('Маржа в «Магазин 12»'));
+        }
+    }
 }

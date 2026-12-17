@@ -18,6 +18,19 @@ final class CategoryScopeViolationException extends RuntimeException
         return new self('Запрос к витрине не содержит ограничения по закреплённым категориям и не выполнен.');
     }
 
+    public static function unscopedStores(): self
+    {
+        return new self('Запрос к витрине не содержит ограничения по доступным пользователю магазинам и не выполнен.');
+    }
+
+    public static function tableHasNoStore(string $table): self
+    {
+        return new self(sprintf(
+            'Таблица «%s» не делится по магазинам и не является справочником сети, поэтому при ограничении по магазинам она недоступна.',
+            $table,
+        ));
+    }
+
     public static function tableHasNoCategory(string $table): self
     {
         return new self(sprintf(

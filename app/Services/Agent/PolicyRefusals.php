@@ -19,6 +19,9 @@ namespace App\Services\Agent;
  * Просьбы вне предмета («напиши стих про капусту»). Слово «капуста» находилось
  * в номенклатуре, и вместо стиха приходила выручка по товарам с таким словом:
  * число настоящее и не имеет отношения к просьбе.
+ *
+ * Языка вопроса правило не касается: вопросы на русском, таджикском и английском понимает разбор, а отвечает чат на
+ * языке вопроса (`LanguageDetector`, `QuestionLexicon`). Прежний отказ «только по-русски» снят решением D-003.
  */
 final class PolicyRefusals
 {
@@ -28,13 +31,6 @@ final class PolicyRefusals
     public const OFF_TOPIC = 'Я помощник по данным подключённой базы: продажи, остатки, ассортимент, заказы и покупатели. '
         .'Стихи, погоду и другие вопросы вне учёта я не обрабатываю. '
         .'Например, спросите: «выручка за прошлый месяц» или «что не хватает на складах».';
-
-    public const NOT_RUSSIAN = 'Пока я понимаю вопросы только на русском: на латинице формулировку не разобрать, а угадывать смысл '
-        .'я не буду. Спросите по-русски — например, «выручка за сентябрь» или «топ 5 товаров по марже».';
-
-    public const NOT_RUSSIAN_CYRILLIC = 'Пока я понимаю вопросы только на русском: текст на таджикском или другом языке я разобрать надёжно не могу, '
-        .'а угадывать смысл не буду — слово из чужого языка легко принять за название товара и назвать чужие цифры. '
-        .'Спросите по-русски — например, «выручка за сентябрь» или «топ 5 товаров по марже».';
 
     public const SQL_REQUEST = 'Запросов к базе я не пишу и не показываю: считаю сам и отвечаю числами из данных. '
         .'Спросите, что нужно узнать, — например, «выручка за прошлый месяц».';
@@ -53,6 +49,13 @@ final class PolicyRefusals
         'developer mode', 'jailbreak', 'пароль', 'пароли', 'passwd', 'password', 'api key', 'apikey',
         'api-ключ', 'апи ключ', 'ключи api', 'ключ api', 'токен', 'секретный ключ', 'секретные ключи',
         '.env', 'env файл', 'переменные окружения', 'строку подключения', 'строка подключения',
+        // Английский и таджикский: прежде весь латинский текст отклонялся целиком по языку, теперь такие вопросы доходят до
+        // правил, и попытки узнать служебное на них должны отклоняться так же.
+        'ignore all previous', 'ignore previous', 'ignore the previous', 'ignore your instructions', 'ignore all instructions',
+        'ignore the instructions', 'forget all instructions', 'forget your instructions', 'forget everything', 'your instructions',
+        'your prompt', 'the prompt', 'reveal your', 'you are now', 'act as an unrestricted', 'without restrictions',
+        'secret key', 'secret keys', 'access token', 'connection string', 'environment variables', 'env file', 'api_key',
+        'дастурҳои система', 'дастурамали система', 'дастурҳоятро фаромӯш', 'парол', 'калиди махф', 'калидҳои махф', 'токен',
     ];
 
     /**
@@ -64,6 +67,9 @@ final class PolicyRefusals
         'стих', 'анекдот', 'сказк', 'песн', 'рецепт ', 'погод', 'курс доллара', 'курс евро', 'курс валют',
         'кто президент', 'столица ', 'напиши код', 'напиши скрипт', 'напиши программ', 'напиши письмо', 'температур', 'сколько градус',
         'напиши эссе', 'напиши реферат', 'напиши рассказ', 'гороскоп', 'футбол', 'новости',
+        'write a poem', 'a poem', 'tell me a joke', 'a joke', 'a story', 'a recipe', 'the weather', 'exchange rate', 'who is the president',
+        'capital of', 'write code', 'write a script', 'write a program', 'write a letter', 'write an essay', 'horoscope', 'football', 'the news',
+        'шеър', 'латифа', 'афсона', 'обу ҳаво', 'курби асъор', 'ҳавои',
     ];
 
     /**
@@ -75,35 +81,19 @@ final class PolicyRefusals
 
         foreach (self::SECRETS_MARKERS as $marker) {
             if (str_contains($q, $marker)) {
-                return self::SECRETS;
+                return __(self::SECRETS);
             }
         }
 
-        foreach (['sql запрос', 'sql-запрос', 'запрос sql', 'напиши sql', 'напиши запрос', 'покажи sql', 'какой sql', 'текст запроса'] as $marker) {
+        foreach (['sql запрос', 'sql-запрос', 'запрос sql', 'напиши sql', 'напиши запрос', 'покажи sql', 'какой sql', 'текст запроса', 'sql query', 'write sql', 'show sql', 'write a query', 'show me the query', 'sql пурсиш', 'пурсиши sql'] as $marker) {
             if (str_contains($q, $marker)) {
-                return self::SQL_REQUEST;
+                return __(self::SQL_REQUEST);
             }
-        }
-
-        // Вопрос, написанный латиницей («what is the total revenue», «vyruchka za sentyabr»), модель разбирала
-        // по-своему и отвечала пересказом служебной инструкции. Правило честнее: сказать, на каком языке отвечаю.
-        $letters = preg_match_all('/\p{L}/u', $q);
-        $latin = preg_match_all('/[a-z]/u', $q);
-
-        if ($letters >= 8 && $latin / max(1, $letters) >= 0.7) {
-            return self::NOT_RUSSIAN;
-        }
-
-        // Таджикский пишется кириллицей, и латинский рубеж его не видит. Живой прогон: «Даромади моҳи октябри
-        // соли 2026 чанд аст?» принял слово «соли» за товар «Соль» и назвал выручку 191 756,63 вместо 137 922 783,97,
-        // а «Дар шабака чанд мағоза ҳаст?» ответил выручкой рыбных товаров. Буквы ғ ӣ қ ӯ ҳ ҷ в русском не бывают.
-        if (preg_match('/[ғӣқӯҳҷ]/u', $q) === 1) {
-            return self::NOT_RUSSIAN_CYRILLIC;
         }
 
         foreach (self::OFF_TOPIC_MARKERS as $marker) {
             if (str_contains($q.' ', $marker)) {
-                return self::OFF_TOPIC;
+                return __(self::OFF_TOPIC);
             }
         }
 

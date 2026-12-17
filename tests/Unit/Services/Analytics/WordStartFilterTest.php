@@ -49,6 +49,24 @@ class WordStartFilterTest extends TestCase
         $this->assertSame(1, preg_match($pattern, mb_strtolower('Молока «Фермерская Марка» 0,5 л')));
     }
 
+    public function test_joined_product_line_matches_catalogue_words_without_losing_the_pack_size(): void
+    {
+        $matches = static function (string $name): bool {
+            foreach (['колгейт', 'максфреш', '100мл'] as $word) {
+                if (preg_match('/'.WordStart::pattern($word).'/u', mb_strtolower($name)) !== 1) {
+                    return false;
+                }
+            }
+
+            return true;
+        };
+        $this->assertTrue($matches('Колгейт 100мл Макс Фреш взрывная мята'));
+        $this->assertTrue($matches('Колгейт МаксФреш 100 мл'));
+        $this->assertFalse($matches('Колгейт 100мл Макс Блеск'));
+        $this->assertFalse($matches('Колгейт 2х100мл Макс Фреш взрывная мята'));
+        $this->assertFalse($matches('Колгейт 50мл МаксФреш'));
+    }
+
     /**
      * Счёт и отбор обязаны спрашивать об одном и том же.
      *

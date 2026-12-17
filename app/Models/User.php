@@ -82,4 +82,14 @@ class User extends Authenticatable
     {
         return $this->hasMany(UserCategory::class);
     }
+
+    /**
+     * Уровни иерархии магазинов, доступные пользователю (D-005). Пусто — ограничения по магазинам нет.
+     *
+     * @return HasMany<UserStoreScope, $this>
+     */
+    public function storeScopes(): HasMany
+    {
+        return $this->hasMany(UserStoreScope::class);
+    }
 }

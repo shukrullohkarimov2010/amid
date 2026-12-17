@@ -6,6 +6,7 @@ namespace App\Services\Agent;
 
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\PeriodResolver;
+use App\Services\Analytics\SemanticLayer;
 
 /**
  * Ответ на вопрос, которого учётные данные не покрывают.
@@ -209,8 +210,8 @@ final class DataGapAdvisor
                 .'без сезонности, промо и цен выглядит убедительно и почти всегда неверна.',
             'needed' => '',
             'unlocks' => '',
-            'answer' => 'Прогнозов я не строю, и это не нехватка данных, а решение: '
-                ."продолжение ряда в будущее выглядит расчётом, но им не является.\n\n"
+            'answer' => 'Прогнозов я не строю. Фактический итог будущего периода пока неизвестен. '
+                ."Можно рассчитать условный сценарий, например при сохранении средней дневной выручки, и отдельно указать это допущение.\n\n"
                 ."Что могу показать вместо этого — по фактическим данным:\n"
                 ."• динамику показателя по месяцам с направлением тренда и разбросом;\n"
                 .'• тот же месяц прошлого года и позапрошлого — если сезонность повторяется, '
@@ -309,6 +310,21 @@ final class DataGapAdvisor
             'unlocks' => 'сравнение точек по выручке на квадратный метр и окупаемости, оценку '
                 .'потенциала района',
         ],
+
+        // Город как разрез. В справочнике магазинов поле «город» пустое у всех магазинов (DATA-022): название района
+        // в скобках не город, и сравнение «городов» по нему было бы сравнением по догадке.
+        [
+            'markers' => [
+                'по городам', 'по каждому городу', 'сравни города', 'сравнить города', 'сравните города',
+                'какой город', 'какие города', 'какой из городов', 'города по ', 'городов по ', 'в каком городе',
+            ],
+            'missing' => 'Города как разреза в данных нет: в справочнике магазинов поле «город» не заполнено ни у одного '
+                .'магазина, а район или номер филиала в скобках названия городом не является. Сравнивать города значило '
+                .'бы угадывать их по названиям.',
+            'needed' => 'город (и формат) у каждого магазина в справочнике магазинов',
+            'unlocks' => 'выручку, средний чек и маржу по городам и сравнение городов между собой. Пока можно '
+                .'сравнить сами магазины — по выручке, среднему чеку и марже',
+        ],
     ];
 
     /**
@@ -377,6 +393,10 @@ final class DataGapAdvisor
         }
 
         foreach (self::GAPS as $gap) {
+            if (in_array('прогноз', $gap['markers'], true)
+                && preg_match('/(?:\bесли\b|при условии|при неизменн|при сохранении).*(?:на\s+\d+(?:[.,]\d+)?\s*(?:%|процент)|темп\p{L}*|средн\p{L}* дневн)/u', $normalized) === 1) {
+                continue;
+            }
             // Слова, при которых пробел не объявляется: та же нехватка
             // в одной таблице есть, а в другой её нет. Время суток —
             // ровно этот случай: у продажи только дата, у заказа есть час.
@@ -416,7 +436,116 @@ final class DataGapAdvisor
             }
         }
 
+        // Показателя или разреза, которого в данных нет вообще («чистая прибыль», «расходы», «по продавцам»), семантический
+        // слой называет сам; близкое вместо него молча не подставляется — ответ говорит об этом и предлагает близкое.
+        // Записи выше богаче (что завести, что откроется) и потому идут первыми.
+        $absent = self::absentIn($question);
+
+        if ($absent !== null) {
+            return [
+                'missing' => '',
+                'needed' => '',
+                'unlocks' => '',
+                'answer' => $this->absentMeasureAnswer($absent),
+            ];
+        }
+
         return null;
+    }
+
+    /**
+     * Показатель с модификатором («чистая выручка», «выручка нетто»), который семантический слой не перечисляет.
+     * Правила — в словаре (`modified_measures`); слово-модификатор отбором по названию товара не становится.
+     *
+     * @return array{id: string, label: string, kind: string, status: string, answer_policy: string, nearest: list<string>, matched: string, language: string, also: list<string>}|null
+     */
+    private static function modifiedMeasureIn(string $question): ?array
+    {
+        $modified = QuestionLexicon::modifiedMeasureIn($question);
+
+        if ($modified === null) {
+            return null;
+        }
+
+        return [
+            'id' => 'modified_measure',
+            'label' => $modified['label'],
+            'kind' => 'measure',
+            'status' => 'absent',
+            'answer_policy' => $modified['fact'],
+            'nearest' => [$modified['nearest']],
+            'matched' => $modified['label'],
+            'language' => $modified['language'],
+            'also' => [],
+        ];
+    }
+
+    /**
+     * Отсутствующий в данных показатель или разрез, названный в вопросе (по семантическому слою), с поправкой на заказы.
+     *
+     * Клиенты у заказов есть (`orders.customer_name`): «топ клиентов по сумме заказов» — вопрос к таблице заказов, а не
+     * к чекам продаж, где покупателя нет. Слой называет покупателей отсутствующим разрезом вообще, поэтому вопрос,
+     * в котором речь о заказах, пробелом не объявляется.
+     *
+     * @return array{id: string, label: string, kind: string, status: string, answer_policy: string, nearest: list<string>, matched: string, language: string, also: list<string>}|null
+     */
+    public static function absentIn(string $question): ?array
+    {
+        // Название карты не означает сумму предоставленной скидки. Проверяем остальные слова независимо.
+        if (preg_match('/(?:дисконтн|скидочн)\p{L}*\s+карт/iu', $question) && preg_match('/продаж|реализац|оборот|выруч/iu', $question)) {
+            $question = (string) preg_replace('/(?:дисконтн|скидочн)\p{L}*\s+карт\p{L}*/iu', 'карте', $question);
+        }
+
+        $absent = SemanticLayer::absentMeasureIn($question) ?? self::modifiedMeasureIn($question);
+
+        if ($absent !== null && $absent['id'] === 'buyer' && preg_match('/заказ|заказчик/u', mb_strtolower($question)) === 1) {
+            return null;
+        }
+
+        return $absent;
+    }
+
+    /**
+     * Ответ о показателе или разрезе, которого в данных нет: что не определено и почему, что есть рядом.
+     *
+     * Фактическая часть берётся из описания слоя до первого указания модели («Не называй…»): указания написаны для
+     * модели и пользователю не адресованы. Название близкого показателя — из схемы витрины.
+     *
+     * @param  array{id: string, label: string, kind: string, status: string, answer_policy: string, nearest: list<string>, matched: string, language: string, also: list<string>}  $absent
+     */
+    private function absentMeasureAnswer(array $absent): string
+    {
+        $fact = trim((string) preg_replace('/\s+Не\s+.*$/us', '', $absent['answer_policy']));
+        $fact = $fact !== '' ? $fact : sprintf('«%s» в данных нет.', $absent['label']);
+        $nearest = array_values(array_unique(array_map(fn (string $id): string => $this->labelInSchema($id), $absent['nearest'])));
+
+        $text = $fact;
+
+        if ($nearest !== []) {
+            $text .= "\n\nБлижайшее, что есть: ".implode(', ', $nearest).'. Подставлять одно вместо другого молча я не буду: '
+                .'скажите, что из этого посчитать, — и я назову источник и период.';
+        }
+
+        return $text;
+    }
+
+    /**
+     * Название показателя или разреза по его имени: из первой таблицы схемы, где он описан; иначе — само имя.
+     */
+    private function labelInSchema(string $id): string
+    {
+        $schema = new AnalyticsSchema;
+
+        foreach ($schema->tables() as $table) {
+            $definition = $schema->table($table);
+            $label = $definition['measures'][$id]['label'] ?? $definition['columns'][$id]['label'] ?? null;
+
+            if (is_string($label) && $label !== '') {
+                return mb_strtolower($label);
+            }
+        }
+
+        return $id;
     }
 
     /**

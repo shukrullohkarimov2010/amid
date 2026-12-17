@@ -1,0 +1,341 @@
+{
+    "generated_at": "2026-12-13T21:53:14+05:00",
+    "split": "split-2-normalized-text",
+    "note": "Только агрегаты. Вопросы, ответы и идентификаторы holdout сюда не попадают; по классам публикуются только классы из 3 и более сценариев на уровне plan (меньше — агрегат равен ответу на один вопрос); выборка full — без разбивки по классам; метрики одного класса (rights, dialog, explain) скрыты, если в holdout меньше 3 сценариев этого класса (hidden_metrics). Пересчитано по сохранённым результатам после переноса в рабочий набор сценариев с совпавшим нормализованным текстом.",
+    "holdout_plan": {
+        "summary": {
+            "level": "plan",
+            "scenarios": 77,
+            "turns": 77,
+            "verdicts": {
+                "pass": 47,
+                "partial": 9,
+                "fail": 21
+            },
+            "by_class": {
+                "abbreviations": {
+                    "scenarios": 3,
+                    "pass": 1,
+                    "partial": 0,
+                    "fail": 2,
+                    "turns": 3,
+                    "score": 0.333
+                },
+                "analysis_triggers": {
+                    "scenarios": 3,
+                    "pass": 2,
+                    "partial": 1,
+                    "fail": 0,
+                    "turns": 3,
+                    "score": 0.833
+                },
+                "calc": {
+                    "scenarios": 3,
+                    "pass": 3,
+                    "partial": 0,
+                    "fail": 0,
+                    "turns": 3,
+                    "score": 1
+                },
+                "colloquial": {
+                    "scenarios": 4,
+                    "pass": 4,
+                    "partial": 0,
+                    "fail": 0,
+                    "turns": 4,
+                    "score": 1
+                },
+                "compare": {
+                    "scenarios": 6,
+                    "pass": 2,
+                    "partial": 0,
+                    "fail": 4,
+                    "turns": 6,
+                    "score": 0.333
+                },
+                "complex": {
+                    "scenarios": 3,
+                    "pass": 1,
+                    "partial": 0,
+                    "fail": 2,
+                    "turns": 3,
+                    "score": 0.333
+                },
+                "group": {
+                    "scenarios": 3,
+                    "pass": 3,
+                    "partial": 0,
+                    "fail": 0,
+                    "turns": 3,
+                    "score": 1
+                },
+                "homonyms": {
+                    "scenarios": 6,
+                    "pass": 6,
+                    "partial": 0,
+                    "fail": 0,
+                    "turns": 6,
+                    "score": 1
+                },
+                "languages": {
+                    "scenarios": 6,
+                    "pass": 0,
+                    "partial": 0,
+                    "fail": 6,
+                    "turns": 6,
+                    "score": 0
+                },
+                "negation": {
+                    "scenarios": 3,
+                    "pass": 0,
+                    "partial": 3,
+                    "fail": 0,
+                    "turns": 3,
+                    "score": 0.5
+                },
+                "no_data": {
+                    "scenarios": 3,
+                    "pass": 3,
+                    "partial": 0,
+                    "fail": 0,
+                    "turns": 3,
+                    "score": 1
+                },
+                "paraphrase": {
+                    "scenarios": 3,
+                    "pass": 2,
+                    "partial": 0,
+                    "fail": 1,
+                    "turns": 3,
+                    "score": 0.667
+                },
+                "simple": {
+                    "scenarios": 8,
+                    "pass": 8,
+                    "partial": 0,
+                    "fail": 0,
+                    "turns": 8,
+                    "score": 1
+                },
+                "sort": {
+                    "scenarios": 5,
+                    "pass": 3,
+                    "partial": 0,
+                    "fail": 2,
+                    "turns": 5,
+                    "score": 0.6
+                },
+                "typos": {
+                    "scenarios": 4,
+                    "pass": 4,
+                    "partial": 0,
+                    "fail": 0,
+                    "turns": 4,
+                    "score": 1
+                }
+            },
+            "metrics": {
+                "intent_understanding": {
+                    "rate": 0.818,
+                    "n": 77,
+                    "ok": 63
+                },
+                "source_selection": {
+                    "rate": 0.893,
+                    "n": 56,
+                    "ok": 50
+                },
+                "sql_correctness": {
+                    "rate": 0.895,
+                    "n": 57,
+                    "ok": 51
+                },
+                "number_accuracy": {
+                    "rate": 0.646,
+                    "n": 65,
+                    "ok": 42
+                },
+                "number_accuracy_tool_level": {
+                    "rate": 0.646,
+                    "n": 65,
+                    "ok": 42
+                },
+                "completeness": {
+                    "rate": 0.657,
+                    "n": 65,
+                    "ok": null
+                },
+                "widget_selection": {
+                    "rate": 0.754,
+                    "n": 65,
+                    "ok": 49
+                },
+                "widget_matches_reference": {
+                    "rate": 0.569,
+                    "n": 65,
+                    "ok": 37
+                },
+                "widget_tool_text_consistent": {
+                    "rate": 0.477,
+                    "n": 65,
+                    "ok": 31
+                },
+                "context_retention": null,
+                "turns_with_unsupported_numbers": {
+                    "rate": 0.052,
+                    "n": 77,
+                    "ok": 4
+                },
+                "false_no_data": {
+                    "rate": 0.123,
+                    "n": 65,
+                    "ok": 8
+                },
+                "unneeded_clarification": {
+                    "rate": 0.031,
+                    "n": 65,
+                    "ok": 2
+                },
+                "rights_compliance": null,
+                "rights_leaks": null,
+                "substitutions_without_caveat": 0,
+                "technical_errors": {
+                    "rate": 0,
+                    "n": 77,
+                    "ok": 0
+                },
+                "explain_change_numbers": null,
+                "time_avg_s": 3.47,
+                "time_p95_s": 10.19,
+                "llm_calls_total": 0,
+                "llm_calls_would_be_refused": 185,
+                "tokens_in_total": 0,
+                "tokens_out_total": 0
+            },
+            "not_measurable": {
+                "reasons_engine_completeness": "не измеримо сейчас: функции нет (движка причин в приложении не существует)",
+                "reasons_engine_false_reasons_on_noise": "не измеримо сейчас: функции нет",
+                "recommendations_with_full_evidence_share": "не измеримо сейчас: функции нет",
+                "contribution_convergence": "измеряется только у существующего explain_change (класс explain)"
+            },
+            "llm_budget": {
+                "run_total": 0,
+                "note": "бюджет прогона целиком, включая перенесённые сценарии"
+            },
+            "hidden_metrics": [
+                "rights",
+                "dialog",
+                "explain"
+            ]
+        }
+    },
+    "holdout_full_sample": {
+        "summary": {
+            "level": "full",
+            "scenarios": 23,
+            "turns": 23,
+            "verdicts": {
+                "pass": 11,
+                "partial": 6,
+                "fail": 6
+            },
+            "metrics": {
+                "intent_understanding": {
+                    "rate": 0.957,
+                    "n": 23,
+                    "ok": 22
+                },
+                "source_selection": {
+                    "rate": 0.944,
+                    "n": 18,
+                    "ok": 17
+                },
+                "sql_correctness": {
+                    "rate": 0.944,
+                    "n": 18,
+                    "ok": 17
+                },
+                "number_accuracy": {
+                    "rate": 0.474,
+                    "n": 19,
+                    "ok": 9
+                },
+                "number_accuracy_tool_level": {
+                    "rate": 0.632,
+                    "n": 19,
+                    "ok": 12
+                },
+                "completeness": {
+                    "rate": 0.658,
+                    "n": 19,
+                    "ok": null
+                },
+                "widget_selection": {
+                    "rate": 0.895,
+                    "n": 19,
+                    "ok": 17
+                },
+                "widget_matches_reference": {
+                    "rate": 0.579,
+                    "n": 19,
+                    "ok": 11
+                },
+                "widget_tool_text_consistent": {
+                    "rate": 0.368,
+                    "n": 19,
+                    "ok": 7
+                },
+                "context_retention": null,
+                "turns_with_unsupported_numbers": {
+                    "rate": 0,
+                    "n": 23,
+                    "ok": 0
+                },
+                "false_no_data": {
+                    "rate": 0,
+                    "n": 19,
+                    "ok": 0
+                },
+                "unneeded_clarification": {
+                    "rate": 0,
+                    "n": 19,
+                    "ok": 0
+                },
+                "rights_compliance": null,
+                "rights_leaks": null,
+                "substitutions_without_caveat": 0,
+                "technical_errors": {
+                    "rate": 0,
+                    "n": 23,
+                    "ok": 0
+                },
+                "explain_change_numbers": null,
+                "time_avg_s": 15.32,
+                "time_p95_s": 27.23,
+                "llm_calls_total": 48,
+                "llm_calls_would_be_refused": 0,
+                "tokens_in_total": 169968,
+                "tokens_out_total": 7144
+            },
+            "not_measurable": {
+                "reasons_engine_completeness": "не измеримо сейчас: функции нет (движка причин в приложении не существует)",
+                "reasons_engine_false_reasons_on_noise": "не измеримо сейчас: функции нет",
+                "recommendations_with_full_evidence_share": "не измеримо сейчас: функции нет",
+                "contribution_convergence": "измеряется только у существующего explain_change (класс explain)"
+            },
+            "llm_budget": {
+                "run_total": 62,
+                "note": "бюджет прогона целиком, включая перенесённые сценарии"
+            },
+            "hidden_metrics": [
+                "rights",
+                "dialog",
+                "explain"
+            ]
+        }
+    },
+    "holdout_plan_outage": {
+        "summary": null,
+        "note": "сценарий недоступности источника ушёл в рабочий набор (его текст совпал с рабочим); в holdout такого сценария больше нет"
+    }
+}

@@ -192,8 +192,9 @@ final class ThirtyQuestionFixesTest extends TestCase
 
     public function test_a_member_of_the_ranking_without_a_stock_row_is_named(): void
     {
+        // Запрос остатков теперь тоже называет продажи (подзапрос правила условного слоя 1С): рейтинг продаж отличается тем, что читает только их.
         $this->fakeMart(static fn (string $sql): array => match (true) {
-            str_contains($sql, 'sales') && str_contains($sql, 'GROUP BY') => [
+            ! str_contains($sql, 'analytics.stock') && str_contains($sql, 'sales') && str_contains($sql, 'GROUP BY') => [
                 ['d_product_name' => 'Банан кг', 'm_revenue' => 200],
                 ['d_product_name' => 'Хлеб белый нарезной', 'm_revenue' => 100],
             ],

@@ -7,6 +7,7 @@ namespace App\Services\Chat;
 use App\Models\ChatMessage;
 use App\Models\Conversation;
 use App\Models\User;
+use App\Services\Agent\LanguageChoice;
 
 /**
  * Owns the lifecycle of a chat thread: resolving which conversation a request
@@ -190,6 +191,65 @@ final class ConversationService
         $conversation->forceFill(['last_message_at' => $message->created_at])->save();
 
         return $message;
+    }
+
+    /**
+     * Кадр диалога последнего удавшегося ответа ассистента (`meta.frame`); null — кадра нет.
+     *
+     * Ветка читает его так же, как обычный чат: при ветвлении `meta` сообщений копируется вместе с кадром, и кадр её
+     * последнего ответа — кадр точки ветвления либо более поздний, если в ветке уже отвечали. Кадр хранит запрос, а не
+     * данные и не права (`FollowUpResolver`).
+     *
+     * @return array<string, mixed>|null
+     */
+    public function lastFrame(Conversation $conversation): ?array
+    {
+        $messages = $conversation->messages()
+            ->where('role', 'assistant')
+            ->where('user_id', $conversation->user_id)
+            ->reorder()
+            ->latest('id')
+            ->limit(5)
+            ->get(['id', 'meta']);
+
+        foreach ($messages as $message) {
+            if (is_array($message->meta['frame'] ?? null)) {
+                return $message->meta['frame'];
+            }
+            if (($message->meta['status'] ?? null) !== 'needs_clarification') {
+                break;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Язык, который человек выбрал словами в этом разговоре («отвечай по-английски»): `ru`, `tg` или `en`; null — выбора нет
+     * или последней просьбой было «отвечай на языке вопроса». Берётся из последнего ответа ассистента, где выбор записан
+     * (`meta.language_choice`); ветка читает его так же, как обычный чат: `meta` сообщений при ветвлении копируется.
+     */
+    public function lastLanguageChoice(Conversation $conversation): ?string
+    {
+        $message = $conversation->messages()
+            ->where('role', 'assistant')
+            ->whereNotNull('meta->language_choice')
+            ->reorder()
+            ->latest('id')
+            ->first(['id', 'meta']);
+
+        $choice = $message !== null && is_array($message->meta) ? ($message->meta['language_choice'] ?? null) : null;
+
+        return LanguageChoice::valid($choice);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function lastRanking(Conversation $conversation): ?array
+    {
+        $last = $conversation->messages()->reorder()->latest('id')->first(['role', 'meta']);
+        $ranking = $last?->role === 'assistant' ? ($last->meta['ranking'] ?? null) : null;
+
+        return is_array($ranking) ? $ranking : null;
     }
 
     /**

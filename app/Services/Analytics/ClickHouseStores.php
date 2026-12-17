@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 namespace App\Services\Analytics;
 
-use App\Contracts\KnowsTheStores;
+use App\Contracts\KnowsAllStores;
+use App\Exceptions\DataSourceUnavailableException;
+use App\Services\Authorization\StoreScope;
 use App\Services\Data\ClickHouseService;
 use App\Support\DistributionCenterName;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 /**
@@ -17,7 +20,7 @@ use Throwable;
  * достаточно, чтобы вопрос не ходил в витрину заново, а новый магазин не ждал
  * перезапуска приложения.
  */
-final class ClickHouseStores implements KnowsTheStores
+final class ClickHouseStores implements KnowsAllStores
 {
     private const CACHE_KEY = 'analytics:stores:directory';
 
@@ -25,12 +28,29 @@ final class ClickHouseStores implements KnowsTheStores
 
     public function __construct(private readonly ClickHouseService $clickHouse) {}
 
+    /**
+     * Магазины, видимые пользователю: названия чужих магазинов под ограничением по магазинам не показываются.
+     */
     public function stores(): array
+    {
+        $active = StoreScope::active();
+
+        return $active === null
+            ? $this->allStores()
+            : array_values(array_filter($this->allStores(), static fn (array $store): bool => in_array($store['name'], $active, true)));
+    }
+
+    public function allStores(): array
     {
         try {
             return Cache::remember(self::CACHE_KEY, self::CACHE_TTL_SECONDS, fn (): array => $this->load());
-        } catch (Throwable) {
-            // Нет справочника — нет и отбора по городу; вопрос отвечается как раньше.
+        } catch (Throwable $e) {
+            // Нет справочника — нет и отбора по городу; вопрос отвечается как раньше, но сбой остаётся в журнале.
+            Log::warning('Store directory unavailable', [
+                'reason' => $e instanceof DataSourceUnavailableException ? $e->reason() : 'unknown',
+                'error' => $e->getMessage(),
+            ]);
+
             return [];
         }
     }

@@ -10,6 +10,7 @@ use App\Services\Analytics\DataFreshnessProbe;
 use App\Support\Currency;
 use App\Support\Measures;
 use App\Support\SeriesLabels;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -44,6 +45,12 @@ final class WidgetBuilder
 
     /** Больше восьми долей в одной полосе неразличимы. */
     private const MAX_SHARES = 8;
+
+    /**
+     * Сколько строк рисуется в одном графике-рейтинге: дальше хвост сворачивается в «Остальные».
+     * Клиент читает предел из `max_rows` виджета.
+     */
+    private const CHART_MAX_ROWS = 300;
 
     /** Карточки размером с число: ставятся в ряд вместе с показателями. */
     private const COMPACT_CARDS = ['kpi', 'kpi-sparkline', 'kpi-delta', 'trend-badge', 'gauge'];
@@ -139,18 +146,99 @@ final class WidgetBuilder
             Measures::withDeclared($toolCalls, fn (): array => $this->assemble($toolCalls, $this->limitFor($question), RequestedChartType::fromQuestion($question), $question)),
         );
 
+        if (count($toolCalls) === 1 && isset($toolCalls[0]) && $toolCalls[0]->name === 'run_pivot_query' && ($toolCalls[0]->result['success'] ?? false)) {
+            $call = $toolCalls[0];
+            $data = $call->result['data'] ?? [];
+            $row = count($data['rows'] ?? []) === 1 ? $data['rows'][0] : [];
+            $metric = array_key_first($data['measures'] ?? []);
+            $label = $data['measures'][$metric]['label'] ?? '';
+            $dimension = $data['dimensions'][0] ?? '';
+            $share = $row['share_of_whole_percent'] ?? (($call->arguments['limit'] ?? null) === 1 ? ($row['share_percent'] ?? null) : null);
+            $cards = [];
+            foreach ($data['summary_totals'] ?? [] as $key => $value) {
+                if (($widgets[0]['type'] ?? null) === 'table' || array_filter($widgets, static fn (array $widget): bool => ($widget['type'] ?? null) === 'kpi' && ($widget['title'] ?? null) === ($data['measures'][$key]['label'] ?? null)
+                    && ($widget['value'] ?? null) === $value)) {
+                    continue;
+                }
+                $cards[] = ['type' => 'kpi', 'title' => $data['measures'][$key]['label'], 'caption' => 'Итог за период',
+                    'value' => $value, 'unit' => $data['measures'][$key]['unit'] ?? ''];
+            }
+            $card = null;
+            if (isset($data['ratio'], $data['ratio_labels'])) {
+                $card = ['title' => 'Отношение показателей', 'caption' => implode(' / ', $data['ratio_labels']), 'value' => $data['ratio']];
+            } elseif (isset($row[$metric.'_per_day'])) {
+                $card = ['title' => $label.' в среднем за день с продажами', 'value' => $row[$metric.'_per_day'], 'unit' => $data['measures'][$metric]['unit'] ?? ''];
+            } elseif (is_numeric($share)) {
+                $card = ['title' => 'Доля в итоге', 'caption' => $row[$dimension] ?? $label, 'unit' => '%', 'value' => $share];
+            }
+            if ($card !== null) {
+                $cards[] = ['type' => 'kpi'] + $card;
+            }
+            if ($cards !== []) {
+                $widgets = array_slice([...$cards, ...array_filter($widgets, static fn (array $widget): bool => $widget['type'] !== 'empty')], 0, $this->limitFor($question));
+            }
+        }
+
+        if (count($toolCalls) === 1 && isset($toolCalls[0])) {
+            $call = $toolCalls[0];
+            $data = $call->result['data'] ?? [];
+            $table = $data['table'] ?? $call->arguments['table'] ?? 'sales';
+            if (($call->result['success'] ?? false) && in_array($table, ['sales', 'stock', 'nomenclature'], true)
+                && (($call->name === 'describe_data' && ($data['dimension'] ?? null) === 'category')
+                    || ($call->name === 'run_pivot_query' && ($data['dimensions'] ?? []) === ['category']))) {
+                $detail = ['kind' => 'category-products', 'field' => 'category', 'source' => $table];
+                if (! empty($call->arguments['filters'])) {
+                    $detail['selection'] = Crypt::encryptString(json_encode(
+                        ['category_source' => $table, 'filters' => $call->arguments['filters']], JSON_THROW_ON_ERROR));
+                }
+                foreach ($widgets as &$widget) {
+                    if (in_array('category', $widget['columns'] ?? [], true) || isset($widget['labels'], $widget['datasets'])
+                        || ($widget['type'] ?? null) === 'top-list') {
+                        $widget['drill'] = $detail;
+                    }
+                }
+                unset($widget);
+            }
+        }
+
+        if (count($toolCalls) === 1 && ($toolCalls[0]->name ?? '') === 'run_pivot_query') {
+            $pivot = $toolCalls[0];
+            foreach ($widgets as &$widget) {
+                if (! isset($widget['labels'], $widget['datasets'], $widget['label_field']) || isset($widget['rest'])
+                    || ! in_array($widget['type'], ['bar', 'hbar', 'grouped-bar', 'stacked-bar', 'line', 'area'], true)) {
+                    continue;
+                }
+                $columns = [$widget['label_field'], ...array_column($widget['datasets'], 'label')];
+                $paging = TablePager::describe([$pivot], $widget + ['call_id' => $pivot->id], $columns, count($widget['labels']), 30);
+                if ($paging !== null) {
+                    $widget['chart_pages'] = $paging;
+                }
+            }
+            unset($widget);
+        }
+        // Итог, который текст называет главным, обязан быть и на панели: при разрезе рисуются только строки.
+        $headline = HeadlineCards::missing($toolCalls, $widgets);
+
+        if ($headline !== []) {
+            $widgets = array_slice([...$headline, ...array_filter($widgets, static fn (array $widget): bool => ($widget['type'] ?? null) !== 'empty')], 0, max($this->limitFor($question), count($headline) + 1));
+        }
+
         $this->reportUntranslated($widgets);
 
         // Знак валюты едет вместе с каждым виджетом: клиент его не знает и
         // не предполагает. Раньше «₽» стоял в самом клиенте, и числа из базы
         // в сомони выходили с рублями.
         $currency = $this->currencyOf($toolCalls);
-        $period = $this->periodOf($toolCalls);
+        $period = $this->hasDistinctWindows($toolCalls) ? null : $this->periodOf($toolCalls);
 
         // Период едет с каждым виджетом, как и валюта: полоса над панелью берёт его из любого, а у виджета,
         // вынутого из панели (сохранённый ответ, общая ссылка), он остаётся при нём.
+        // Пределы для графиков едут с виджетом: меню форм и подпись «показаны первые N» читают их у сервера,
+        // своих чисел у клиента нет.
         return array_map(
-            static fn (array $widget): array => [...$widget, 'currency' => $currency] + ($period !== null ? ['period' => $period] : []),
+            static fn (array $widget): array => [...$widget, 'currency' => $currency]
+                + ($period !== null ? ['period' => $period] : [])
+                + (isset($widget['labels'], $widget['datasets']) ? ['max_slices' => RequestedChartType::MAX_SLICES, 'max_rows' => self::CHART_MAX_ROWS] : []),
             $widgets,
         );
     }
@@ -182,9 +270,17 @@ final class WidgetBuilder
             $last = is_string($data['data_last_available_date'] ?? null) ? substr($data['data_last_available_date'], 0, 10) : null;
 
             try {
-                $freshness = app(DataFreshnessProbe::class)->probe();
-                $first = is_string($freshness['sales_first_date'] ?? null) ? substr($freshness['sales_first_date'], 0, 10) : null;
-                $last ??= is_string($freshness['sales_last_date'] ?? null) ? substr($freshness['sales_last_date'], 0, 10) : null;
+                $probe = app(DataFreshnessProbe::class);
+                $table = $data['table'] ?? 'sales';
+                if ($table === 'sales') {
+                    $freshness = $probe->probe();
+                    $first = is_string($freshness['sales_first_date'] ?? null) ? substr($freshness['sales_first_date'], 0, 10) : null;
+                    $last ??= is_string($freshness['sales_last_date'] ?? null) ? substr($freshness['sales_last_date'], 0, 10) : null;
+                } elseif (is_string($table)) {
+                    $range = $probe->tableRange($table);
+                    $first = $range['first'];
+                    $last ??= $range['last'];
+                }
             } catch (\Throwable) {
                 // Границ витрины нет — полоса покажет период без ограничения выбора.
             }
@@ -257,9 +353,76 @@ final class WidgetBuilder
      */
     private function assemble(array $toolCalls, int $limit, ?string $requestedType = null, ?string $question = null): array
     {
+        if (count($toolCalls) === 1 && ($toolCalls[0]->name ?? null) === 'describe_data' && ($toolCalls[0]->result['success'] ?? false)) {
+            $data = $toolCalls[0]->result['data'] ?? [];
+            $dimension = $data['dimension'] ?? null;
+            if (in_array($dimension, ['category', 'warehouse'], true) && isset($data['count'], $data['values'])) {
+                $widgets = [['type' => 'kpi', 'title' => $data['label'], 'value' => $data['count'], 'caption' => $data['scope_label'] ?? 'Справочник']];
+                if ($data['values'] !== []) {
+                    $counts = $data['product_counts'] ?? [];
+                    $widgets[] = [
+                        'type' => 'table', 'directory' => true,
+                        'title' => $data['label'].($data['truncated'] ? ' (частичный список)' : ''),
+                        'columns' => $counts === [] ? [$dimension] : [$dimension, 'product_count'],
+                        'column_titles' => [$dimension => $dimension === 'category' ? 'Категория' : 'Склад или магазин', 'product_count' => 'Товаров'],
+                        'rows' => array_map(static fn (string $name): array => [$dimension => $name] + (isset($counts[$name]) ? ['product_count' => (int) $counts[$name]] : []), $data['values']),
+                    ];
+                }
+
+                return $widgets;
+            }
+        }
+
+        if (count($toolCalls) === 1 && isset($toolCalls[0]) && $toolCalls[0]->name === 'run_pivot_query' && ($toolCalls[0]->result['success'] ?? false)) {
+            $data = $toolCalls[0]->result['data'] ?? [];
+            $rows = $data['rows'] ?? [];
+            if (isset($data['stores_checked'], $data['category'])) {
+                if ($rows === []) {
+                    return [['type' => 'kpi', 'title' => 'Магазины без продаж категории', 'caption' => $data['category'], 'value' => 0]];
+                }
+
+                return [['type' => 'top-list', 'title' => 'Чеки в магазинах без продаж категории «'.$data['category'].'»',
+                    'items' => array_map(static fn (array $row): array => ['label' => $row['warehouse'], 'value' => $row['orders_count']], $rows)]];
+            }
+        }
+
+        if (count($toolCalls) === 1 && isset($toolCalls[0]) && $toolCalls[0]->name === 'basket_analysis' && ($toolCalls[0]->result['success'] ?? false)) {
+            $data = $toolCalls[0]->result['data'] ?? [];
+            $rows = $data['rows'] ?? [];
+            if (isset($rows[0]['receipt_count'])) {
+                if (($data['dimensions'] ?? []) === ['category']) {
+                    return [['type' => 'top-list', 'title' => 'Совместные чеки по категориям',
+                        'items' => array_map(static fn (array $row): array => ['label' => $row['category'], 'value' => $row['receipt_count']], $rows)]];
+                }
+
+                return [['type' => 'kpi', 'title' => 'Уникальные чеки', 'caption' => $data['label'], 'value' => $rows[0]['receipt_count']]];
+            }
+        }
+
+        if (count($toolCalls) === 1 && ($toolCalls[0]->result['data']['status'] ?? null) === 'ok_zero') {
+            $zeroCards = $this->singleNumberCards($toolCalls);
+            if ($zeroCards !== []) {
+                return array_slice($zeroCards, 0, $limit);
+            }
+        }
+
         // Сравнение периодов приходит отдельной формой результата — без
         // строк среза. Прежде панель обрывалась здесь, и ответ на вопрос
         // «стало лучше или хуже» оставался без единой карточки.
+        $tableRequested = preg_match('/\b(?:таблицей|таблицу|в\s+(?:виде\s+таблицы|таблице)|as\s+a\s+table)\b/iu', (string) $question)
+            && ! preg_match('/\b(?:без|не|кроме)\s+(?:в\s+)?таблиц/iu', (string) $question);
+        if ($tableRequested && count($toolCalls) === 1) {
+            $call = $toolCalls[array_key_first($toolCalls)];
+            $data = $call->result['data'] ?? [];
+            if ($call->name === 'run_pivot_query' && ($call->result['success'] ?? false)
+                && ! empty($data['rows']) && is_array($data['measures'] ?? null) && ! array_is_list($data['measures'])) {
+                return $this->windowTable([$data]);
+            }
+        }
+        $pair = $this->pairedWindows($toolCalls, (bool) $tableRequested);
+        if ($pair !== []) {
+            return array_slice($pair, 0, $limit);
+        }
         $lookup = $this->lookupTable($toolCalls);
 
         if ($lookup !== null) {
@@ -1030,7 +1193,7 @@ final class WidgetBuilder
             $cards = [];
 
             foreach ($data['measures'] as $measure => $description) {
-                $value = $row[$measure] ?? $data['totals'][$measure] ?? null;
+                $value = array_key_exists($measure, $row) ? $row[$measure] : ($data['totals'][$measure] ?? null);
 
                 if (count($cards) >= self::MAX_KPI || ! is_numeric($value)) {
                     continue;
@@ -1199,7 +1362,24 @@ final class WidgetBuilder
 
             // Тип, названный в вопросе («круговой», «линейный», «столбчатой»), применяется, если данные
             // его выдерживают. Круг рисует один показатель — первый; остальные остаются в таблице.
-            [$type, $datasets] = $this->withRequestedType($chart, $datasets, $type, $requestedType);
+            [$type, $datasets, $circleFold] = $this->withRequestedType($chart, $datasets, $type, $requestedType);
+
+            // Хвост рейтинга сворачивается в «Остальные», а не обрывается: круг по двадцати позициям —
+            // пять крупных и остаток, столбцы длиннее предела — первые строки и остаток.
+            $labels = $chart['labels'];
+            $rest = null;
+            $restNote = null;
+
+            if ($circleFold !== null) {
+                $labels = $circleFold['labels'];
+                $rest = $circleFold['rest'];
+            } elseif (in_array($type, ['bar', 'hbar', 'grouped-bar'], true) && count($labels) > self::CHART_MAX_ROWS) {
+                $folded = RankedRest::fold($chart, $datasets, self::CHART_MAX_ROWS - 1);
+                $labels = $folded['labels'];
+                $datasets = $folded['datasets'];
+                $rest = $folded['rest'];
+                $restNote = $folded['note'];
+            }
 
             // Факт и ожидание на одном полотне: факт столбцами, ожидание линией.
             if ($type === 'mixed-bar-line') {
@@ -1219,12 +1399,12 @@ final class WidgetBuilder
                 // форм: доля дня в периоде не показатель, и круговую для ряда
                 // дат предлагать нельзя.
                 'label_field' => $chart['label_field'],
-                'labels' => $chart['labels'],
+                'labels' => $labels,
                 // Названия уезжают на клиент для подсказки при наведении:
                 // на оси остаётся артикул, а в подсказке — что это за товар.
                 'label_titles' => $chart['label_titles'] ?? [],
                 'datasets' => $datasets,
-            ] + $this->partialMarks($chart);
+            ] + ($rest !== null ? ['rest' => $rest] : []) + ($restNote !== null ? ['rest_note' => $restNote] : []) + $this->partialMarks($chart);
         }
 
         return $widgets;
@@ -1235,24 +1415,41 @@ final class WidgetBuilder
      *
      * @param  array<string, mixed>  $chart
      * @param  list<array<string, mixed>>  $datasets
-     * @return array{0: string, 1: list<array<string, mixed>>}
+     *                                                Круг по числу долей больше предела не отвергается, если хвост можно честно свернуть в «Остальные»
+     *                                                (показатель складывается по разрезу); третий элемент результата — такая свёртка или null.
+     * @return array{0: string, 1: list<array<string, mixed>>, 2: array{labels: list<string>, datasets: list<array<string, mixed>>, rest: array{index: int, count: int, source: string}|null, note: string|null}|null}
      */
     private function withRequestedType(array $chart, array $datasets, string $type, ?string $requested): array
     {
         if ($requested === null || RequestedChartType::satisfies($requested, $type) || $type === 'mixed-bar-line') {
-            return [$type, $datasets];
+            return [$type, $datasets, null];
         }
 
         $isCircle = in_array($requested, ['pie', 'doughnut', 'polar-area'], true);
         $candidates = $isCircle ? array_slice($datasets, 0, 1) : $datasets;
         $time = ($chart['label_is_time'] ?? false) === true;
+        $labels = $chart['labels'];
+        $folded = null;
 
-        if (RequestedChartType::unfitReason($requested, $chart['labels'], $candidates, $time) !== null
-            || ($chart['sample_of'] ?? null) !== null) {
-            return [$type, $datasets];
+        // Хвост круга известен либо по итогу инструмента, либо потому, что инструмент назвал размер выборки и он показан целиком.
+        if ($isCircle && ! $time && count($labels) > RequestedChartType::MAX_SLICES
+            && (is_numeric($chart['totals'][$candidates[0]['label'] ?? ''] ?? null) || ($chart['selection_complete'] ?? false) === true)) {
+            $attempt = RankedRest::fold($chart, $candidates, RequestedChartType::MAX_SLICES - 1);
+
+            if ($attempt['rest'] !== null) {
+                $folded = $attempt;
+                $labels = $attempt['labels'];
+                $candidates = $attempt['datasets'];
+            }
         }
 
-        return [$requested, $candidates];
+        // Круг по выборке из большего перечня честен, только когда остаток известен по итогу инструмента.
+        if (RequestedChartType::unfitReason($requested, $labels, $candidates, $time) !== null
+            || (($chart['sample_of'] ?? null) !== null && $folded === null)) {
+            return [$type, $datasets, null];
+        }
+
+        return [$requested, $candidates, $folded];
     }
 
     /**
@@ -1653,5 +1850,115 @@ final class WidgetBuilder
         }
 
         return [];
+    }
+
+    /** @param array<int, ToolCall> $calls */
+    private function hasDistinctWindows(array $calls): bool
+    {
+        $windows = [];
+        foreach ($calls as $call) {
+            $period = $call->result['data']['period'] ?? null;
+            if (isset($period['start'], $period['end']) && ($call->result['success'] ?? false)) {
+                $windows[$period['start'].'/'.$period['end']] = true;
+            }
+        }
+
+        return count($windows) > 1;
+    }
+
+    /**
+     * @param  array<int, ToolCall>  $calls
+     * @return list<array<string,mixed>>
+     */
+    private function pairedWindows(array $calls, bool $tableRequested): array
+    {
+        if (count($calls) !== 2 || ! $this->hasDistinctWindows($calls)) {
+            return [];
+        }
+
+        $windows = [];
+        $signature = null;
+        foreach ($calls as $call) {
+            $data = $call->result['data'];
+            if ($call->name !== 'run_pivot_query' || empty($data['rows']) || empty($data['measures'])
+                || ! isset($data['table']) || ! empty($data['period_warning']) || ! empty($data['filter_value_not_found'])
+                || ! in_array($data['status'] ?? 'ok', ['ok', 'ok_zero'], true)) {
+                return [];
+            }
+            $args = $call->arguments;
+            unset($args['period'], $args['period_start'], $args['period_end'], $args['assumed_period']);
+            $shape = [$args, $data['table'], $data['measures'], $data['dimensions'] ?? [], $data['currency'] ?? null];
+            if ($signature !== null && $signature !== $shape) {
+                return [];
+            }
+            $signature = $shape;
+            $windows[] = $data;
+        }
+        usort($windows, static fn (array $a, array $b): int => $a['period']['start'] <=> $b['period']['start']);
+        [$before, $after] = $windows;
+        if ($before['period']['end'] >= $after['period']['start']) {
+            return [];
+        }
+        $dimensions = $before['dimensions'] ?? [];
+        $measures = array_keys($before['measures']);
+        if (array_is_list($before['measures'])) {
+            return [];
+        }
+        if (! $tableRequested && $dimensions === [] && count($before['rows']) === 1 && count($after['rows']) === 1
+            && ! array_diff($measures, ['revenue', 'margin', 'orders_count', 'average_check', 'cost'])) {
+            $keys = array_flip($measures);
+            $previous = array_intersect_key($before['rows'][0], $keys);
+            $current = array_intersect_key($after['rows'][0], $keys);
+            if ($before['table'] === 'sales' && count(array_filter($previous, 'is_numeric')) === count($keys)
+                && count(array_filter($current, 'is_numeric')) === count($keys)) {
+                return $this->insights->fromComparison(['current' => $current, 'comparison' => $previous,
+                    'current_period' => $after['period'], 'comparison_period' => $before['period']]);
+            }
+        }
+
+        return $this->windowTable($windows);
+    }
+
+    /**
+     * @param  non-empty-list<array<string,mixed>>  $windows
+     * @return list<array<string,mixed>>
+     */
+    private function windowTable(array $windows): array
+    {
+        $before = $windows[0];
+        $dimensions = $before['dimensions'] ?? [];
+        $measures = array_keys($before['measures']);
+        $paired = count($windows) > 1;
+        $titles = $paired ? ['period' => 'Период'] : [];
+        $units = [];
+        foreach ($dimensions as $dimension) {
+            $titles[$dimension] = Measures::title($dimension);
+        }
+        foreach ($before['measures'] as $key => $description) {
+            $titles[$key] = $description['label'] ?? Measures::title($key);
+            if (Measures::isMoney($key)) {
+                $units[$key] = 'money';
+            }
+        }
+        $rows = [];
+        $perWindow = $paired ? intdiv(self::LOOKUP_ROWS, 2) : self::CHART_MAX_ROWS;
+        $limited = false;
+        foreach ($windows as $data) {
+            $period = $data['period'] ?? [];
+            $limited = $limited || ! empty($data['truncated']) || count($data['rows']) > $perWindow;
+            foreach (array_slice($data['rows'], 0, $perWindow) as $row) {
+                $values = $paired ? ['period' => $period['start'].' — '.$period['end']] : [];
+                foreach ([...$dimensions, ...$measures] as $field) {
+                    $values[$field] = $row[$field] ?? '—';
+                }
+                $rows[] = $values;
+            }
+        }
+
+        $title = $paired ? ($limited ? 'Первые строки за каждый период' : 'Сравнение периодов')
+            : ($limited ? 'Показана часть строк выборки' : 'Результаты запроса');
+
+        return [['type' => 'table', 'title' => $title,
+            'columns' => array_keys($titles), 'column_titles' => $titles, 'units' => $units, 'rows' => $rows, 'footer' => null]];
     }
 }
