@@ -6,6 +6,7 @@ namespace App\Mail;
 
 use App\Models\AlertEvent;
 use App\Services\Alerts\AlertEvaluator;
+use App\Services\Alerts\ScheduleSlots;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Dashboards\ResultTable;
 use App\Services\Dashboards\WidgetSpec;
@@ -51,12 +52,15 @@ final class AlertTriggeredMail extends Mailable
                 $label = Measures::TITLES[$rule->measure] ?? $rule->measure;
             }
 
+            // Время — по поясу компании, как на страницах и в расписании, а не по UTC приложения.
+            $checkedAt = $this->event->triggered_at->copy()->timezone(ScheduleSlots::timezone());
+
             $details = [
                 'Показатель' => $label,
                 'Значение' => $this->event->value === null ? '—' : ResultTable::formatValue($rule->measure, $this->event->value),
                 'Условие' => AlertEvaluator::conditionText($rule),
                 'Период' => WidgetSpec::periodLabel($arguments),
-                'Проверено' => NumberFormat::date($this->event->triggered_at->format('Y-m-d')).' '.$this->event->triggered_at->format('H:i'),
+                'Проверено' => NumberFormat::date($checkedAt->format('Y-m-d')).' '.$checkedAt->format('H:i'),
             ];
         }
 

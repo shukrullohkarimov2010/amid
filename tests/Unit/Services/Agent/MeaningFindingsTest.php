@@ -87,6 +87,15 @@ class MeaningFindingsTest extends TestCase
         $this->assertStringEndsWith('показатель для расчёта.', (string) $guard->clarification('маржа по магазинам и по месяцам', [$call]));
     }
 
+    public function test_the_guard_names_the_sales_measures_the_question_mentions(): void
+    {
+        $guard = new QueryMeaningGuard;
+
+        $this->assertEqualsCanonicalizing(['revenue', 'margin'], $guard->namedSalesMetrics('выручка и маржа по магазинам, только топ 3'));
+        $this->assertSame([], $guard->namedSalesMetrics('топ 5 товаров по количеству'));
+        $this->assertSame([], $guard->namedSalesMetrics('покажи магазин «Выручка плюс»'), 'слова внутри кавычек — название, а не показатель');
+    }
+
     public function test_the_size_of_a_ranking_and_the_sort_direction_carry_the_value_from_the_question(): void
     {
         $guard = new QueryMeaningGuard;

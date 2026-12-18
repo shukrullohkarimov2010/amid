@@ -115,6 +115,23 @@ final class ScheduledReportsTest extends TestCase
         $this->assertSame('Отчёт: Утренняя выручка', $mail->envelope()->subject);
     }
 
+    /**
+     * Найдено при проверке на песочнице: письмо печатало время по UTC приложения («09:03»), а страницы — по поясу компании
+     * («14:03»). Пять часов разницы в письме «Сформирован…» вводят в заблуждение.
+     */
+    public function test_the_mail_shows_the_time_in_the_company_time_zone_not_in_utc(): void
+    {
+        config(['one-c.sqlserver.timezone' => 'Asia/Dushanbe']);
+        $owner = $this->userWithRole('marketer');
+        $run = $this->app->make(ReportRunner::class)->run($this->report($owner));
+        $run->forceFill(['ran_at' => Carbon::parse('2026-12-18 09:03:00', 'UTC')])->save();
+
+        $html = (new ScheduledReportMail($run->fresh()->load('report')))->render();
+
+        $this->assertStringContainsString('Сформирован 18.12.2026 14:03', $html);
+        $this->assertStringNotContainsString('Сформирован 18.12.2026 09:03', $html);
+    }
+
     public function test_a_large_result_is_capped_in_the_snapshot_and_the_mail_says_so(): void
     {
         $rows = [];

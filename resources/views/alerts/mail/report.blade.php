@@ -10,7 +10,7 @@
         <p style="margin:0 0 4px;font-size:12px;letter-spacing:.04em;text-transform:uppercase;color:#5b6b5e;">Отчёт по расписанию</p>
         <h1 style="margin:0 0 4px;font-size:20px;line-height:1.3;">{{ $report?->name }}</h1>
         <p style="margin:0 0 16px;font-size:14px;color:#5b6b5e;">
-            Период: {{ $result['period'] ?? '—' }}. Сформирован {{ $run->ran_at->format('d.m.Y H:i') }}.
+            Период: {{ $result['period'] ?? '—' }}. Сформирован {{ $run->ran_at->copy()->timezone(\App\Services\Alerts\ScheduleSlots::timezone())->format('d.m.Y H:i') }}.
         </p>
 
         @if (($result['stale'] ?? false) === true)

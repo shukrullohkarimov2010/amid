@@ -403,6 +403,18 @@ final class AlertsEvaluationTest extends TestCase
 
     // ---------------------------------------------------------------- письмо и каналы
 
+    public function test_the_alert_mail_shows_the_check_time_in_the_company_time_zone(): void
+    {
+        config(['one-c.sqlserver.timezone' => 'Asia/Dushanbe']);
+        $rule = $this->rule($this->userWithRole('marketer'));
+        $event = AlertEvent::factory()->create(['rule_id' => $rule->id, 'state' => 'triggered', 'value' => 500, 'triggered_at' => Carbon::parse('2026-12-18 09:03:00', 'UTC')]);
+
+        $html = (new AlertTriggeredMail($event->load('rule')))->render();
+
+        $this->assertStringContainsString('14:03', $html);
+        $this->assertStringNotContainsString('09:03', $html);
+    }
+
     public function test_a_mail_failure_is_recorded_and_the_in_app_event_stays(): void
     {
         Mail::shouldReceive('to')->once()->andThrow(new \RuntimeException('Connection refused: smtp.example.test:587'));

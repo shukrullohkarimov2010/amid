@@ -91,6 +91,32 @@ class MeaningRepairTest extends TestCase
         $this->assertSame(['число позиций — 10', 'сортировка по возрастанию'], $repaired['changes']);
     }
 
+    /**
+     * Найдено живой проверкой с моделью: на «выручка и маржа по категориям и по магазинам, только топ 3» правила построили
+     * вторым вызовом рейтинг по количеству, починка добавила разбивки, и «топ 3» вышел не по тому показателю.
+     */
+    public function test_a_repair_is_refused_when_the_ranking_runs_on_a_measure_the_question_did_not_name(): void
+    {
+        $finding = $this->finding(MeaningMismatch::Breakdown, ['dimensions' => ['category']], 'разбивку по категориям');
+        $arguments = ['measures' => ['quantity', 'revenue'], 'dimensions' => ['warehouse'], 'order_by' => 'quantity', 'order_direction' => 'desc', 'limit' => 3];
+
+        $this->assertNull((new MeaningRepair)->repair($arguments, [$finding], questionMetrics: ['revenue', 'margin']));
+        $this->assertNull((new MeaningRepair)->repair(['measures' => ['quantity', 'revenue'], 'dimensions' => ['warehouse'], 'limit' => 3], [$finding], questionMetrics: ['revenue']), 'без order_by рейтинг идёт по первому показателю');
+    }
+
+    public function test_a_repair_is_kept_when_the_ranking_measure_is_named_or_nothing_is_ranked(): void
+    {
+        $finding = $this->finding(MeaningMismatch::Breakdown, ['dimensions' => ['category']], 'разбивку по категориям');
+
+        $named = (new MeaningRepair)->repair(['measures' => ['revenue', 'margin'], 'dimensions' => ['warehouse'], 'order_by' => 'revenue', 'limit' => 3], [$finding], questionMetrics: ['revenue', 'margin']);
+        $unranked = (new MeaningRepair)->repair(['measures' => ['quantity'], 'dimensions' => ['warehouse']], [$finding], questionMetrics: ['revenue']);
+        $none = (new MeaningRepair)->repair(['measures' => ['quantity'], 'dimensions' => ['warehouse'], 'order_by' => 'quantity', 'limit' => 5], [$finding], questionMetrics: []);
+
+        $this->assertNotNull($named);
+        $this->assertNotNull($unranked, 'без лимита рейтинга нет');
+        $this->assertNotNull($none, 'вопрос не называет показателей продаж — проверять нечего');
+    }
+
     public function test_the_window_of_the_question_replaces_a_named_period(): void
     {
         $arguments = ['measures' => ['revenue'], 'period' => 'last_30_days'];

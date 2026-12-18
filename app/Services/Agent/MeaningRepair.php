@@ -37,9 +37,10 @@ final class MeaningRepair
      * @param  list<MeaningFinding>  $findings  расхождения одного расчёта
      * @param  bool  $periodIsChosen  период выбран пользователем на панели: дат вопроса он не меняет
      * @param  (callable(string, string): ?string)|null  $resolveName  название отбора как в данных (колонка, слово вопроса); null — такого нет или оно неоднозначно
+     * @param  list<string>  $questionMetrics  показатели продаж, названные в вопросе: рейтинг перестроенного вызова обязан идти по одному из них
      * @return array{arguments: array<string, mixed>, changes: list<string>}|null null — исправить нельзя
      */
-    public function repair(array $arguments, array $findings, bool $periodIsChosen = false, ?callable $resolveName = null): ?array
+    public function repair(array $arguments, array $findings, bool $periodIsChosen = false, ?callable $resolveName = null, array $questionMetrics = []): ?array
     {
         if ($findings === [] || array_diff(array_keys($arguments), self::PLAIN_KEYS) !== []) {
             return null;
@@ -80,6 +81,15 @@ final class MeaningRepair
         }
 
         if (! $this->isValid($args) || $args === $arguments) {
+            return null;
+        }
+
+        // Рейтинг по другому показателю, чем назвал вопрос («выручка и маржа… топ 3», а вызов отсортирован по количеству),
+        // «топ» вышел бы не по тому, о чём спрашивали: исправление отклоняется, остаётся прежнее уточнение.
+        $ranking = $args['order_by'] ?? (((array) ($args['measures'] ?? []))[0] ?? null);
+
+        if ($questionMetrics !== [] && isset($args['limit']) && ($args['table'] ?? AnalyticsSchema::TABLE_SALES) === AnalyticsSchema::TABLE_SALES
+            && $ranking !== null && ! in_array($ranking, $questionMetrics, true)) {
             return null;
         }
 

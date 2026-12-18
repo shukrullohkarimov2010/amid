@@ -6784,7 +6784,7 @@ class AgentService
                 return $untouched;
             }
 
-            $repaired = $repairer->repair($call->arguments, $item['findings'], $this->periodOverride !== null, $this->storeNameResolver($user));
+            $repaired = $repairer->repair($call->arguments, $item['findings'], $this->periodOverride !== null, $this->storeNameResolver($user), $guard->namedSalesMetrics($query));
 
             if ($repaired === null) {
                 return $untouched;

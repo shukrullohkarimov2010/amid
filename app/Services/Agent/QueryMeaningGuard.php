@@ -115,6 +115,24 @@ final class QueryMeaningGuard
     }
 
     /**
+     * Показатели продаж, которые вопрос называет по имени (выручка, себестоимость, маржа и т. д.).
+     *
+     * Нужны починке: рейтинг, идущий по другому показателю (так правила ранжируют по умолчанию — по количеству),
+     * не отвечает на вопрос, который назвал выручку и маржу, и перестроенный вызов с таким рейтингом принимать нельзя.
+     *
+     * @return list<string>
+     */
+    public function namedSalesMetrics(string $question): array
+    {
+        $clean = (string) preg_replace('/[«“"][^»”"]+[»”"]/u', ' ', mb_strtolower(QuestionLexicon::expand($question)['text']));
+
+        return array_values(array_filter(
+            array_keys(self::SALES_METRICS),
+            static fn (string $metric): bool => preg_match(self::SALES_METRICS[$metric], $clean) === 1,
+        ));
+    }
+
+    /**
      * Все расхождения одного расчёта; порядок проверок прежний, поэтому первое — то, о чём спрашивало прежнее уточнение.
      *
      * @param  array<string, string>  $spelling  название в нижнем регистре => как оно написано в вопросе
