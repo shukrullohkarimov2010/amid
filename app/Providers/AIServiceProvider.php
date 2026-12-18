@@ -64,6 +64,7 @@ use App\Services\Tools\OrderAnalyticsTool;
 use App\Services\Tools\PivotQueryTool;
 use App\Services\Tools\PriceChangeTool;
 use App\Services\Tools\ProductProfileTool;
+use App\Services\Tools\ReceiptLookupTool;
 use App\Services\Tools\RecommendationReviewTool;
 use App\Services\Tools\SalesAnalyticsTool;
 use App\Services\Tools\SalesTool;
@@ -268,6 +269,8 @@ final class AIServiceProvider extends ServiceProvider
                 RecommendationReviewTool::class,
                 BasketAnalysisTool::class,
                 AverageCheckTool::class,
+                // Показать чек: дата, магазин, сумма и товары одного чека (а не число чеков).
+                ReceiptLookupTool::class,
                 // Справочник магазинов из обменной базы: площадь, город, формат,
                 // дата открытия и продажи в расчёте на метр.
                 StoreDirectoryTool::class,

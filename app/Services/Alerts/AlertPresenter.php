@@ -61,7 +61,7 @@ final class AlertPresenter
      */
     public static function ruleCondition(AlertRule $rule): string
     {
-        return self::measureLabel($rule).' за '.WidgetSpec::periodLabel((array) ($rule->spec['arguments'] ?? [])).' — '.AlertEvaluator::conditionText($rule);
+        return self::measureLabel($rule).' за '.WidgetSpec::afterFor(WidgetSpec::periodLabel((array) ($rule->spec['arguments'] ?? []))).' — '.AlertEvaluator::conditionText($rule);
     }
 
     /**

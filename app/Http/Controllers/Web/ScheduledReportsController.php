@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Web;
 
+use App\Exceptions\UnknownFilterNameException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\ScheduledReportStoreRequest;
 use App\Models\ScheduledReport;
@@ -56,7 +57,7 @@ final class ScheduledReportsController extends Controller
         try {
             $spec = $this->specs->build($data + ['title' => $data['name']], $user);
         } catch (\InvalidArgumentException $e) {
-            throw ValidationException::withMessages(['measures' => $e->getMessage()]);
+            throw ValidationException::withMessages([$e instanceof UnknownFilterNameException ? $e->field : 'measures' => $e->getMessage()]);
         }
 
         $report = ScheduledReport::query()->create([

@@ -21,6 +21,7 @@ use App\Services\Agent\LanguageDetector;
 use App\Services\Agent\VerifiedLine;
 use App\Services\Authorization\AccessibleScopes;
 use App\Services\Chat\ConversationService;
+use App\Services\Chat\DashboardCommands;
 use App\Services\Chat\WidgetCommands;
 use App\Services\Llm\LlmRouter;
 use App\Services\Security\DataLeakPreventionLayer;
@@ -48,6 +49,7 @@ final class AgentChatController extends Controller
         private readonly ConversationService $conversations,
         private readonly LlmRouter $llm,
         private readonly VerifiedLine $verifiedLine,
+        private readonly DashboardCommands $dashboardCommands,
         private readonly WidgetCommands $widgetCommands = new WidgetCommands,
     ) {}
 
@@ -282,7 +284,9 @@ final class AgentChatController extends Controller
             // исполняет код до агента: слово «удали» не должно дойти до защиты
             // от запросов на запись и получить отказ, а модель не должна
             // «убирать» виджет одними словами, оставляя его на экране.
-            $command = $this->widgetCommands->handle($conversation, $query);
+            // «Собери дашборд…» — тоже действие, а не вопрос к данным: создаёт дашборд код, под правами спросившего.
+            $command = $user !== null ? $this->dashboardCommands->handle($user, $query) : null;
+            $command ??= $this->widgetCommands->handle($conversation, $query);
 
             if ($command !== null) {
                 $lock->release();
@@ -605,7 +609,7 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
      * перерисовывается им, а после перезагрузки страницы то же состояние
      * берётся из сохранённого сообщения.
      *
-     * @param  array{reply: string, widgets: list<array<string, mixed>>, hidden: list<array<string, mixed>>, changed: bool}  $command
+     * @param  array{reply: string, widgets: list<array<string, mixed>>, hidden: list<array<string, mixed>>, changed: bool, source?: string}  $command
      */
     private function widgetCommandResponse(
         Conversation $conversation,
@@ -623,7 +627,7 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
         $metadata = [
             'execution_time_ms' => 0,
             'total_tool_calls' => 0,
-            'source' => 'widgets',
+            'source' => $command['source'] ?? 'widgets',
             'status' => AnswerStatus::Ok->value,
             'is_data_query' => false,
             'tool_calls' => [],

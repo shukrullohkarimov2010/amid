@@ -41,7 +41,7 @@
                         </tr>
                     @endforeach
                 </tbody>
-                @if (! empty($result['footer']))
+                @if (! empty($result['footer']) && count($result['rows'] ?? []) > 1)
                     <tfoot>
                         <tr>
                             @foreach ($result['footer'] as $index => $cell)

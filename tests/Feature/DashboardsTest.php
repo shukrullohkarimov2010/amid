@@ -216,8 +216,94 @@ final class DashboardsTest extends TestCase
             ->assertSee('Поделиться')
             ->assertSee('Удалить')
             ->assertSee('История')
+            ->assertSee('Редактирование')
+            ->assertSee('data-dashboard-widget', false)
+            ->assertSee('name="store"', false)
+            ->assertSee('name="category"', false)
+            ->assertDontSee('Добавить виджет', false);
+
+        // Кнопки правки появляются только в режиме «Редактирование».
+        $this->actingAs($owner)->get(route('dashboards.show', ['dashboard' => $dashboard, 'mode' => 'edit']))
+            ->assertOk()
             ->assertSee('Добавить виджет')
-            ->assertSee('data-dashboard-widget', false);
+            ->assertSee('Поднять выше')
+            ->assertSee('Убрать из дашборда');
+    }
+
+    public function test_a_view_only_recipient_does_not_get_the_edit_mode_even_by_the_address(): void
+    {
+        $owner = $this->userWithRole('admin');
+        $viewer = $this->userWithRole('marketer');
+        $dashboard = $this->dashboardOf($owner);
+        DashboardShare::factory()->create(['dashboard_id' => $dashboard->getKey(), 'user_id' => $viewer->getKey(), 'can_edit' => false]);
+
+        $this->actingAs($viewer)->get(route('dashboards.show', ['dashboard' => $dashboard, 'mode' => 'edit']))
+            ->assertOk()
+            ->assertDontSee('Добавить виджет')
+            ->assertDontSee('Убрать из дашборда')
+            ->assertDontSee('Редактирование');
+    }
+
+    // ---------------------------------------------------------------- фильтры страницы
+
+    public function test_page_filters_reach_the_tool_for_every_widget_and_are_not_stored(): void
+    {
+        $owner = $this->userWithRole('admin');
+        $dashboard = $this->dashboardOf($owner, 2);
+        $before = $this->versioner()->currentWidgets($dashboard);
+
+        $card = $this->actingAs($owner)->getJson(route('dashboards.widgets.show', ['dashboard' => $dashboard, 'index' => 0, 'period' => 'last_month', 'store' => 'Магазин А', 'category' => 'Молочка']))
+            ->assertOk()->json();
+
+        $arguments = $this->tool->calls[array_key_last($this->tool->calls)]['arguments'];
+        $this->assertSame('last_month', $arguments['period']);
+        $columns = array_column($arguments['filters'], 'value', 'column');
+        $this->assertSame('Магазин А', $columns['warehouse']);
+        $this->assertArrayNotHasKey('category', $columns, 'виджет сравнивает категории: фильтр «одна категория» ему не накладывается');
+        $this->assertSame(['период', 'магазин'], $card['page_filters']['applied']);
+        $this->assertSame(['категория: виджет сравнивает категории'], $card['page_filters']['skipped']);
+
+        $this->assertSame($before, $this->versioner()->currentWidgets($dashboard), 'сохранённые виджеты не изменились');
+        $this->assertSame(3, $dashboard->versions()->count(), 'фильтр не создаёт версию');
+    }
+
+    public function test_a_bad_page_filter_is_a_422_for_the_widget_and_a_message_on_the_page_not_a_crash(): void
+    {
+        $owner = $this->userWithRole('admin');
+        $dashboard = $this->dashboardOf($owner, 1);
+
+        $this->actingAs($owner)->getJson(route('dashboards.widgets.show', ['dashboard' => $dashboard, 'index' => 0, 'period' => 'next_decade']))
+            ->assertStatus(422)->assertJsonPath('message', 'Такого периода нет в списке: выберите период из списка или задайте свой.');
+
+        $this->actingAs($owner)->get(route('dashboards.show', ['dashboard' => $dashboard, 'period' => 'next_decade']))
+            ->assertOk()->assertSee('Фильтр страницы не применён');
+    }
+
+    public function test_filters_are_calculated_under_the_rights_of_the_viewer(): void
+    {
+        $owner = $this->userWithRole('admin');
+        $dashboard = $this->dashboardOf($owner, 1);
+        $viewer = $this->userWithRole('category-manager', 'Молочка');
+        DashboardShare::factory()->create(['dashboard_id' => $dashboard->getKey(), 'user_id' => $viewer->getKey(), 'can_edit' => false]);
+
+        $this->actingAs($viewer)->getJson(route('dashboards.widgets.show', ['dashboard' => $dashboard, 'index' => 0, 'category' => 'Хлеб']))->assertOk();
+
+        $call = $this->tool->calls[array_key_last($this->tool->calls)];
+        $this->assertSame($viewer->getKey(), $call['user_id']);
+        $this->assertSame(['Молочка'], $call['categories'], 'фильтр страницы не расширил область смотрящего');
+    }
+
+    public function test_the_page_keeps_the_typed_filters_and_passes_them_to_widgets_and_downloads(): void
+    {
+        $owner = $this->userWithRole('admin');
+        $dashboard = $this->dashboardOf($owner, 1);
+
+        $page = $this->actingAs($owner)->get(route('dashboards.show', ['dashboard' => $dashboard, 'period' => 'last_week', 'store' => 'Магазин Б']))->assertOk();
+
+        $page->assertSee('value="Магазин Б"', false)
+            ->assertSee(e(route('dashboards.widgets.show', ['dashboard' => $dashboard, 'index' => 0, 'period' => 'last_week', 'store' => 'Магазин Б', 'version' => 2])), false)
+            ->assertSee(e(route('dashboards.export', ['dashboard' => $dashboard, 'period' => 'last_week', 'store' => 'Магазин Б', 'version' => 2])), false)
+            ->assertSee('Сбросить');
     }
 
     public function test_rename_keeps_the_versions(): void
@@ -504,6 +590,30 @@ final class DashboardsTest extends TestCase
         $this->assertStringContainsString('product_ranking', $response->json('message'));
         $this->assertStringContainsString('не умеет повторять', $response->json('message'));
         $this->assertSame(0, Dashboard::query()->count());
+    }
+
+    /**
+     * План из кадра диалога несёт пометки вида ответа («период по умолчанию», «перечень строкой»): они не меняют числа,
+     * и из-за них нельзя отказывать в сохранении. Параметр, который меняет выборку, по-прежнему отклоняется.
+     */
+    public function test_the_presentation_flags_of_a_chat_plan_do_not_block_saving_but_real_parameters_do(): void
+    {
+        $user = $this->userWithRole('marketer');
+        $arguments = ['measures' => ['revenue', 'margin'], 'dimensions' => ['product_name'], 'order_by' => 'revenue', 'limit' => 20, 'period' => 'last_90_days',
+            'assumed_period' => true, 'list_page' => true, 'list_measures' => true, 'ratio_in_order' => true, 'summary_measures' => ['revenue']];
+
+        $this->actingAs($user)->postJson(route('dashboards.widgets.save'), ['new_title' => 'Из чата', 'widget' => ['title' => 'Бренды', 'arguments' => $arguments]])
+            ->assertCreated()->assertJsonPath('widgets_count', 1);
+
+        $stored = Dashboard::query()->firstOrFail()->currentVersion()->first()->widgets[0]['arguments'];
+        $this->assertArrayNotHasKey('assumed_period', $stored);
+        $this->assertArrayNotHasKey('list_page', $stored);
+        $this->assertSame('last_90_days', $stored['period']);
+
+        $refused = $this->actingAs($user)->postJson(route('dashboards.widgets.save'), ['new_title' => 'Другой', 'widget' => ['arguments' => $arguments + ['within_top' => ['dimension' => 'product_name', 'limit' => 5]]]])
+            ->assertStatus(422);
+        $this->assertStringContainsString('within_top', $refused->json('message'));
+        $this->assertSame(1, Dashboard::query()->count());
     }
 
     public function test_the_chat_cannot_save_an_unknown_tool_or_a_bad_period(): void

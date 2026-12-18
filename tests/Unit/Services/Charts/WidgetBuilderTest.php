@@ -859,7 +859,7 @@ class WidgetBuilderTest extends TestCase
         $this->assertStringContainsString('Магазин: Магазин Север', $panel[0]['caption']);
     }
 
-    /** Число не выдумывается: нет числа в строке — нет и карточки. */
+    /** Число не выдумывается: нет числа в строке — нет и карточки с числом; у ответа остаётся только панель «данных нет». */
     public function test_a_single_row_without_a_numeric_value_makes_no_card(): void
     {
         $calls = $this->singleNumberCall();
@@ -869,7 +869,8 @@ class WidgetBuilderTest extends TestCase
 
         $panel = (new WidgetBuilder)->build([new ToolCall(id: '1', name: 'run_pivot_query', arguments: $calls[0]->arguments, result: $result)]);
 
-        $this->assertSame([], $panel);
+        $this->assertSame(['empty'], array_column($panel, 'type'), 'вместо числа — панель «данных нет», у каждого ответа по данным есть виджет');
+        $this->assertSame('Данных нет', $panel[0]['title']);
     }
 
     public function test_receipt_counts_include_zero_and_keep_source_order_without_summing_overlaps(): void

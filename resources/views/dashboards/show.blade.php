@@ -1,73 +1,149 @@
 <x-app-layout>
     {{--
-        Дашборд: виджеты, выбор версии, переименование, доступ, история, удаление.
+        Дашборд: числа одной строкой, графики сеткой, фильтры страницы, режимы «Просмотр» и «Редактирование».
         Данные: $dashboard, $version (открытая версия), $isCurrent, $level (owner|edit|view), $canEdit (можно менять состав:
-        есть право и открыта текущая версия), $isOwner, $widgets (спецификации виджетов версии), $shares (кому открыто, только владельцу),
-        $measureCatalog и $dimensions и $periods и $chartTypes (для формы нового виджета), $roles (для открытия роли).
+        есть право и открыта текущая версия), $editing (режим «Редактирование» включён), $isOwner, $widgets (спецификации версии),
+        $shares (кому открыто, только владельцу), $measureCatalog, $dimensions, $periods, $chartTypes (форма нового виджета),
+        $roles (для открытия роли), $pageFilters / $filterQuery / $filterTyped / $filterError (фильтры страницы из адреса),
+        $storeNames / $categoryNames (подсказки полей: только то, что открыто смотрящему).
 
         Виджеты рисуются так: страница получает СПЕЦИФИКАЦИИ, а каждую карточку запрашивает отдельно у сервера
         (route dashboards.widgets.show), и сервер считает её заново по правам того, кто смотрит. Медленный виджет
-        не задерживает остальные, а числа владельца до смотрящего не доходят.
+        не задерживает остальные, а числа владельца до смотрящего не доходят. Фильтры страницы идут в тот же запрос
+        параметрами адреса, ничего не сохраняют и не создают версию.
     --}}
     @php
         $versionNumber = $version?->number;
         $widgetCount = count($widgets);
         $accessText = ['owner' => 'Ваш дашборд', 'edit' => 'Открыт вам на правку', 'view' => 'Открыт вам на просмотр'][$level] ?? '';
+        $pageQuery = array_merge($filterQuery, array_filter(['version' => $isCurrent ? null : $versionNumber]));
+        $viewQuery = $pageQuery + ($editing ? ['mode' => 'edit'] : []);
+        $widgetQuery = array_merge($filterQuery, ['version' => $versionNumber]);
+        $isKpiWidget = static fn (array $widget): bool => ($widget['chart_type'] ?? '') !== 'table'
+            && (($widget['chart_type'] ?? '') === 'kpi' || empty($widget['arguments']['dimensions'] ?? []));
+        $baseSpan = static function (array $widget): int {
+            $first = $widget['arguments']['dimensions'][0] ?? '';
+            $type = $widget['chart_type'] ?? '';
+
+            return in_array($first, ['day', 'week', 'month'], true) ? 8 : (in_array($type, ['pie', 'doughnut'], true) ? 4 : 6);
+        };
+        $kpis = [];
+        $charts = [];
+
+        foreach ($widgets as $position => $item) {
+            if ($isKpiWidget($item)) {
+                $kpis[$position] = $item;
+            } else {
+                $charts[$position] = $item;
+            }
+        }
+
+        // Раскладка по 12 колонкам: карточки идут рядами, остаток ряда достаётся последней карточке, пустых мест справа нет.
+        $spans = [];
+        $row = [];
+        $sum = 0;
+
+        foreach ($charts as $position => $item) {
+            $want = $baseSpan($item);
+
+            if ($sum + $want > 12 && $row !== []) {
+                $spans[array_key_last($row)] = $row[array_key_last($row)] + 12 - $sum;
+                $row = [];
+                $sum = 0;
+            }
+
+            $row[$position] = $want;
+            $spans[$position] = $want;
+            $sum += $want;
+
+            if ($sum >= 12) {
+                $row = [];
+                $sum = 0;
+            }
+        }
+
+        if ($row !== []) {
+            $spans[array_key_last($row)] += 12 - $sum;
+        }
+
+        $activeFilters = $pageFilters['period'] !== null || $pageFilters['store'] !== null || $pageFilters['category'] !== null;
     @endphp
 
     <x-slot name="header">
-        <x-page.header eyebrow="Дашборд · {{ $accessText }}" :title="$dashboard->title" :description="$dashboard->description">
-            <a href="{{ route('dashboards.index') }}" class="btn-secondary btn-sm"><x-page.icon name="arrow-left" class="h-4 w-4" /> Все дашборды</a>
-            <a href="{{ route('dashboards.versions.index', $dashboard) }}" class="btn-secondary btn-sm"><x-page.icon name="clock" class="h-4 w-4" /> История</a>
-        </x-page.header>
+        <x-page.header eyebrow="Дашборд · {{ $accessText }}" :title="$dashboard->title" :description="$dashboard->description" />
     </x-slot>
 
-    <div class="g-page space-y-6">
+    <div class="g-page space-y-5" data-dv-page>
         @if ($errors->any())
             <x-page.alert type="error">{{ $errors->first() }}</x-page.alert>
         @endif
 
-        <div class="flex flex-wrap items-center justify-between gap-3">
-            <div class="flex flex-wrap items-center gap-3 text-sm text-graphite-600">
-                @unless ($isOwner)
-                    <span>Владелец: <strong class="text-graphite-900">{{ $dashboard->owner?->name ?? '—' }}</strong></span>
-                @endunless
+        @if (session('design_notes') !== null)
+            <x-page.alert type="info">
+                {{ session('design_source') === 'model' ? 'Состав предложила модель, каждый виджет проверен по данным и вашим правам.' : 'Взят стандартный набор виджетов, каждый проверен по данным и вашим правам.' }}
+                @if (count(session('design_notes')) > 0)
+                    <ul class="mt-2 list-disc pl-5 text-sm">
+                        @foreach (session('design_notes') as $note)
+                            <li>{{ $note }}</li>
+                        @endforeach
+                    </ul>
+                @endif
+            </x-page.alert>
+        @endif
 
-                <form method="GET" action="{{ route('dashboards.show', $dashboard) }}" x-data class="flex items-center gap-2">
-                    <label for="dashboard-version" class="font-semibold text-graphite-700">Версия</label>
-                    <select id="dashboard-version" name="version" class="input !w-auto !py-1.5" @change="$el.form.requestSubmit()">
+        @unless ($isCurrent)
+            <x-page.alert type="info">
+                Вы смотрите старую версию № {{ $versionNumber }}. Менять её нельзя: можно вернуться к
+                <a href="{{ route('dashboards.show', array_merge(['dashboard' => $dashboard], $filterQuery)) }}" class="underline">текущей</a>
+                или на <a href="{{ route('dashboards.versions.index', $dashboard) }}" class="underline">странице истории</a> восстановить эту версию как новую.
+            </x-page.alert>
+        @endunless
+
+        {{-- Шапка: версия, состояние данных и действия. Кнопки правки спрятаны в режиме «Редактирование». --}}
+        <div class="dv-toolbar">
+            <div class="dv-chips">
+                <a href="{{ route('dashboards.index') }}" class="dv-back" title="Все дашборды"><x-page.icon name="arrow-left" class="h-4 w-4" /> Все дашборды</a>
+
+                <form method="GET" action="{{ route('dashboards.show', $dashboard) }}" x-data class="dv-version">
+                    @foreach ($filterQuery as $key => $value)
+                        <input type="hidden" name="{{ $key }}" value="{{ $value }}">
+                    @endforeach
+                    <label for="dashboard-version" class="sr-only">Версия</label>
+                    <select id="dashboard-version" name="version" class="dv-select" @change="$el.form.requestSubmit()" title="Версия дашборда">
                         @foreach ($dashboard->versions()->get(['id', 'number', 'created_at']) as $item)
                             <option value="{{ $item->number }}" @selected($item->number === $versionNumber)>
-                                № {{ $item->number }} · {{ $item->created_at?->format('d.m.Y H:i') }}{{ $loop->first ? ' (текущая)' : '' }}
+                                Версия № {{ $item->number }} · {{ $item->created_at?->format('d.m.Y H:i') }}{{ $loop->first ? ' (текущая)' : '' }}
                             </option>
                         @endforeach
                     </select>
                     <noscript><button type="submit" class="btn-secondary btn-sm">Открыть</button></noscript>
                 </form>
+
+                @unless ($isOwner)
+                    <span class="dv-chip">Владелец: {{ $dashboard->owner?->name ?? '—' }}</span>
+                @endunless
+                <span class="dv-chip dv-chip-ok" data-dv-status hidden></span>
+                <span class="dv-chip dv-chip-warn" data-dv-fresh hidden></span>
             </div>
 
-            @if ($isOwner)
-                <div class="flex flex-wrap items-center gap-2">
-                    <details class="relative">
-                        <summary class="btn-secondary btn-sm cursor-pointer list-none"><x-page.icon name="pencil" class="h-4 w-4" /> Переименовать</summary>
-                        <form method="POST" action="{{ route('dashboards.update', $dashboard) }}" class="card absolute right-0 z-20 mt-2 w-80 space-y-3 p-4">
-                            @csrf
-                            @method('PATCH')
-                            <div>
-                                <label for="rename-title" class="label">Название</label>
-                                <input id="rename-title" name="title" type="text" required maxlength="160" value="{{ $dashboard->title }}" class="input">
-                            </div>
-                            <div>
-                                <label for="rename-description" class="label">Описание</label>
-                                <input id="rename-description" name="description" type="text" maxlength="2000" value="{{ $dashboard->description }}" class="input">
-                            </div>
-                            <button type="submit" class="btn-primary btn-sm">Сохранить</button>
-                        </form>
-                    </details>
+            <div class="dv-actions">
+                @if ($canEdit)
+                    <span class="dv-seg" role="group" aria-label="Режим страницы">
+                        <a href="{{ route('dashboards.show', array_merge(['dashboard' => $dashboard], $pageQuery)) }}" class="{{ $editing ? '' : 'is-on' }}" @if (! $editing) aria-current="true" @endif>Просмотр</a>
+                        <a href="{{ route('dashboards.show', array_merge(['dashboard' => $dashboard], $pageQuery, ['mode' => 'edit'])) }}" class="{{ $editing ? 'is-on' : '' }}" @if ($editing) aria-current="true" @endif>Редактирование</a>
+                    </span>
+                @endif
 
-                    <details class="relative">
-                        <summary class="btn-secondary btn-sm cursor-pointer list-none"><x-page.icon name="share" class="h-4 w-4" /> Поделиться</summary>
-                        <div class="card absolute right-0 z-20 mt-2 w-[22rem] max-w-[90vw] space-y-4 p-4">
+                <a href="{{ route('dashboards.show', array_merge(['dashboard' => $dashboard], $viewQuery)) }}" class="dv-btn" title="Пересчитать все виджеты"><x-page.icon name="refresh" class="h-4 w-4" /> Обновить</a>
+
+                @if ($widgetCount > 0)
+                    <a href="{{ route('dashboards.export', array_merge(['dashboard' => $dashboard], $widgetQuery)) }}" class="dv-btn" title="Книга Excel: лист на виджет. Числа посчитаны по вашим правам и с фильтрами страницы."><x-page.icon name="download" class="h-4 w-4" /> Скачать в Excel</a>
+                @endif
+
+                @if ($isOwner)
+                    <details class="dv-pop">
+                        <summary class="dv-btn"><x-page.icon name="share" class="h-4 w-4" /> Поделиться</summary>
+                        <div class="dv-pop-body dv-pop-wide">
                             <p class="text-xs leading-5 text-graphite-600">
                                 Человеку или роли открывается сам дашборд, а не данные: цифры у каждого считаются по его правам,
                                 и часть виджетов у него может показать отказ.
@@ -78,7 +154,7 @@
                                 <input type="hidden" name="type" value="user">
                                 <label for="share-email" class="label">Человеку (по точной почте)</label>
                                 <input id="share-email" name="email" type="email" required class="input" placeholder="name@company.ru">
-                                <label class="flex items-center gap-2 text-sm text-graphite-700"><input type="checkbox" name="can_edit" value="1" class="rounded border-graphite-300"> Разрешить менять виджеты</label>
+                                <label class="flex items-center gap-2 text-sm text-graphite-700"><input type="checkbox" name="can_edit" value="1" class="rounded border-graphite-300"> Разрешить менять состав виджетов</label>
                                 <button type="submit" class="btn-primary btn-sm">Открыть человеку</button>
                             </form>
 
@@ -91,7 +167,7 @@
                                         <option value="{{ $role }}">{{ $role }}</option>
                                     @endforeach
                                 </select>
-                                <label class="flex items-center gap-2 text-sm text-graphite-700"><input type="checkbox" name="can_edit" value="1" class="rounded border-graphite-300"> Разрешить менять виджеты</label>
+                                <label class="flex items-center gap-2 text-sm text-graphite-700"><input type="checkbox" name="can_edit" value="1" class="rounded border-graphite-300"> Разрешить менять состав виджетов</label>
                                 <button type="submit" class="btn-primary btn-sm">Открыть роли</button>
                             </form>
 
@@ -117,75 +193,184 @@
                             @endif
                         </div>
                     </details>
+                @endif
 
-                    <form method="POST" action="{{ route('dashboards.destroy', $dashboard) }}" onsubmit="return confirm('Удалить дашборд вместе со всей историей версий? Это нельзя отменить.');">
-                        @csrf
-                        @method('DELETE')
-                        <button type="submit" class="btn-secondary btn-sm !text-rose-700 hover:!bg-rose-50"><x-page.icon name="trash" class="h-4 w-4" /> Удалить</button>
-                    </form>
-                </div>
-            @endif
+                <details class="dv-pop">
+                    <summary class="dv-btn dv-btn-icon" aria-label="Ещё" title="Ещё">⋯</summary>
+                    <div class="dv-pop-body">
+                        <a href="{{ route('dashboards.versions.index', $dashboard) }}" class="dv-menu-item"><x-page.icon name="clock" class="h-4 w-4" /> История версий</a>
+                        @if ($isOwner)
+                            <form method="POST" action="{{ route('dashboards.update', $dashboard) }}" class="space-y-2 border-t border-line pt-3">
+                                @csrf
+                                @method('PATCH')
+                                <label for="rename-title" class="label">Название</label>
+                                <input id="rename-title" name="title" type="text" required maxlength="160" value="{{ $dashboard->title }}" class="input">
+                                <label for="rename-description" class="label">Описание</label>
+                                <input id="rename-description" name="description" type="text" maxlength="2000" value="{{ $dashboard->description }}" class="input">
+                                <button type="submit" class="btn-primary btn-sm"><x-page.icon name="pencil" class="h-4 w-4" /> Переименовать</button>
+                            </form>
+                            <form method="POST" action="{{ route('dashboards.destroy', $dashboard) }}" onsubmit="return confirm('Удалить дашборд вместе со всей историей версий? Это нельзя отменить.')" class="border-t border-line pt-3">
+                                @csrf
+                                @method('DELETE')
+                                <button type="submit" class="dv-menu-item !text-rose-700"><x-page.icon name="trash" class="h-4 w-4" /> Удалить дашборд</button>
+                            </form>
+                        @endif
+                    </div>
+                </details>
+
+                <a href="{{ route('chat') }}" class="dv-btn dv-btn-primary" title="Открыть чат: те же данные можно спросить словами"><x-page.icon name="plus" class="h-4 w-4" /> Спросить чат</a>
+            </div>
         </div>
 
-        @unless ($isCurrent)
-            <x-page.alert type="info">
-                Вы смотрите старую версию № {{ $versionNumber }}. Менять её нельзя: можно вернуться к
-                <a href="{{ route('dashboards.show', $dashboard) }}" class="underline">текущей</a>
-                или на <a href="{{ route('dashboards.versions.index', $dashboard) }}" class="underline">странице истории</a> восстановить эту версию как новую.
-            </x-page.alert>
-        @endunless
+        {{-- Фильтры страницы: действуют на все виджеты, где не мешают замыслу автора; ничего не сохраняют. --}}
+        <form method="GET" action="{{ route('dashboards.show', $dashboard) }}" class="dv-filters" id="dv-filters"
+              x-data="{ period: @js($filterTyped['period'] === '' ? '' : $filterTyped['period']) }">
+            @if (! $isCurrent)
+                <input type="hidden" name="version" value="{{ $versionNumber }}">
+            @endif
+            @if ($editing)
+                <input type="hidden" name="mode" value="edit">
+            @endif
 
-        @if ($widgetCount === 0)
-            <x-page.empty icon="layers" title="В дашборде пока нет виджетов" :text="$canEdit ? 'Добавьте виджет ниже или сохраните его из чата кнопкой «Сохранить в дашборд».' : 'Владелец ещё не добавил виджеты.'" />
-        @else
-            <div class="grid gap-5 lg:grid-cols-2" id="dashboard-grid">
-                @foreach ($widgets as $index => $widget)
-                    <article
-                        class="card flex flex-col"
-                        data-dashboard-widget
-                        data-url="{{ route('dashboards.widgets.show', ['dashboard' => $dashboard, 'index' => $index, 'version' => $versionNumber]) }}"
-                    >
-                        <div class="card-header">
-                            <div class="min-w-0">
-                                <h2 class="card-title truncate">{{ $widget['title'] ?? 'Виджет '.($index + 1) }}</h2>
-                                <p class="mt-0.5 text-xs text-graphite-600">{{ \App\Services\Dashboards\WidgetSpec::periodLabel((array) ($widget['arguments'] ?? [])) }}</p>
-                            </div>
-                            @if ($canEdit)
-                                <div class="flex items-center gap-1">
-                                    <form method="POST" action="{{ route('dashboards.widgets.move', [$dashboard, $index]) }}">
-                                        @csrf
-                                        <input type="hidden" name="direction" value="up">
-                                        <button type="submit" class="btn-ghost btn-icon btn-sm" title="Выше" aria-label="Поднять виджет «{{ $widget['title'] ?? '' }}» выше" @disabled($index === 0)>↑</button>
-                                    </form>
-                                    <form method="POST" action="{{ route('dashboards.widgets.move', [$dashboard, $index]) }}">
-                                        @csrf
-                                        <input type="hidden" name="direction" value="down">
-                                        <button type="submit" class="btn-ghost btn-icon btn-sm" title="Ниже" aria-label="Опустить виджет «{{ $widget['title'] ?? '' }}» ниже" @disabled($index === $widgetCount - 1)>↓</button>
-                                    </form>
-                                    <form method="POST" action="{{ route('dashboards.widgets.destroy', [$dashboard, $index]) }}" onsubmit="return confirm('Убрать виджет из дашборда? Будет создана новая версия, старая останется в истории.');">
-                                        @csrf
-                                        @method('DELETE')
-                                        <button type="submit" class="btn-ghost btn-icon btn-sm text-rose-700" title="Убрать" aria-label="Убрать виджет «{{ $widget['title'] ?? '' }}»"><x-page.icon name="trash" class="h-4 w-4" /></button>
-                                    </form>
-                                </div>
-                            @endif
-                        </div>
-                        <div class="card-body flex-1" data-widget-body aria-live="polite">
-                            <p class="text-sm text-graphite-600">Считаю по вашим правам…</p>
-                        </div>
-                    </article>
-                @endforeach
+            <div class="dv-field">
+                <label for="f-period">Период</label>
+                <select id="f-period" name="period" class="dv-select" x-model="period" @change="if (period !== 'custom') $el.form.requestSubmit()">
+                    <option value="">Как в виджетах</option>
+                    @foreach ($periods as $key => $label)
+                        <option value="{{ $key }}">{{ \Illuminate\Support\Str::ucfirst($label) }}</option>
+                    @endforeach
+                    <option value="custom">Свой период…</option>
+                </select>
             </div>
+            <div class="dv-field" x-show="period === 'custom'" x-cloak>
+                <label for="f-from">С</label>
+                <input id="f-from" type="date" name="from" value="{{ $filterTyped['from'] }}" class="dv-input" :disabled="period !== 'custom'">
+            </div>
+            <div class="dv-field" x-show="period === 'custom'" x-cloak>
+                <label for="f-to">По</label>
+                <input id="f-to" type="date" name="to" value="{{ $filterTyped['to'] }}" class="dv-input" :disabled="period !== 'custom'">
+            </div>
+            <div class="dv-field">
+                <label for="f-store">Магазин</label>
+                <input id="f-store" type="text" name="store" value="{{ $filterTyped['store'] }}" list="dv-stores" maxlength="160" placeholder="Все магазины" class="dv-input" autocomplete="off">
+                <datalist id="dv-stores">
+                    @foreach ($storeNames as $name)
+                        <option value="{{ $name }}"></option>
+                    @endforeach
+                </datalist>
+            </div>
+            <div class="dv-field">
+                <label for="f-category">Категория</label>
+                <input id="f-category" type="text" name="category" value="{{ $filterTyped['category'] }}" list="dv-categories" maxlength="160" placeholder="Все категории" class="dv-input" autocomplete="off">
+                <datalist id="dv-categories">
+                    @foreach ($categoryNames as $name)
+                        <option value="{{ $name }}"></option>
+                    @endforeach
+                </datalist>
+            </div>
+            <div class="dv-field dv-field-actions">
+                <button type="submit" class="btn-primary btn-sm">Применить</button>
+                @if ($activeFilters || $filterTyped['period'] !== '' || $filterTyped['store'] !== '' || $filterTyped['category'] !== '')
+                    <a href="{{ route('dashboards.show', array_merge(['dashboard' => $dashboard], array_filter(['version' => $isCurrent ? null : $versionNumber, 'mode' => $editing ? 'edit' : null]))) }}" class="btn-ghost btn-sm">Сбросить</a>
+                @endif
+            </div>
+            <p class="dv-filter-hint">
+                Фильтры действуют на виджеты, где они не мешают замыслу автора: виджет с зафиксированными датами, названным магазином или категорией остаётся на своих.
+                Права доступа фильтры не расширяют.
+            </p>
+        </form>
+
+        @if ($filterError !== null)
+            <x-page.alert type="error">Фильтр страницы не применён: {{ $filterError }}</x-page.alert>
         @endif
 
-        @if ($canEdit)
-            <x-page.section title="Добавить виджет" description="Запрос сохраняется в дашборде, а не картинка: при каждом открытии он считается заново. Будет создана новая версия.">
-                @if ($measureCatalog === [])
-                    <x-page.alert type="info">Ваша роль не открывает аналитику продаж, поэтому составить виджет вы не можете. Виджеты может добавить владелец или тот, у кого есть доступ к аналитике.</x-page.alert>
-                @else
-                    <form method="POST" action="{{ route('dashboards.widgets.store', $dashboard) }}" class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        @if ($widgetCount === 0)
+            <x-page.empty icon="layers" title="В дашборде пока нет виджетов" :text="$canEdit ? 'Включите режим «Редактирование» и добавьте виджет либо сохраните его из чата кнопкой «В дашборд».' : 'Владелец пока не добавил виджеты.'" />
+        @else
+            @if ($kpis !== [])
+                <section class="dv-kpis" aria-label="Основные показатели">
+                    @foreach ($kpis as $index => $widget)
+                        <article class="dv-kpi" data-dashboard-widget data-kind="kpi" data-url="{{ route('dashboards.widgets.show', ['dashboard' => $dashboard, 'index' => $index] + $widgetQuery) }}">
+                            <header class="dv-kpi-head">
+                                <span class="dv-kpi-title">{{ $widget['title'] ?? 'Виджет '.($index + 1) }}</span>
+                                <details class="dv-pop dv-pop-right">
+                                    <summary class="dv-more" aria-label="Действия с виджетом «{{ $widget['title'] ?? '' }}»">⋯</summary>
+                                    <div class="dv-pop-body">
+                                        <a class="dv-menu-item" href="{{ route('dashboards.widgets.export', ['dashboard' => $dashboard, 'index' => $index, 'format' => 'csv'] + $widgetQuery) }}">Скачать CSV</a>
+                                        <a class="dv-menu-item" href="{{ route('dashboards.widgets.export', ['dashboard' => $dashboard, 'index' => $index, 'format' => 'xlsx'] + $widgetQuery) }}">Скачать Excel</a>
+                                        @if ($editing)
+                                            <form method="POST" action="{{ route('dashboards.widgets.move', [$dashboard, $index]) }}">@csrf<input type="hidden" name="direction" value="up"><button type="submit" class="dv-menu-item" @disabled($index === 0)>Поднять выше</button></form>
+                                            <form method="POST" action="{{ route('dashboards.widgets.move', [$dashboard, $index]) }}">@csrf<input type="hidden" name="direction" value="down"><button type="submit" class="dv-menu-item" @disabled($index === $widgetCount - 1)>Опустить ниже</button></form>
+                                            <form method="POST" action="{{ route('dashboards.widgets.destroy', [$dashboard, $index]) }}" onsubmit="return confirm('Убрать виджет из дашборда? Будет создана новая версия, старая останется в истории.')">@csrf @method('DELETE')<button type="submit" class="dv-menu-item !text-rose-700">Убрать из дашборда</button></form>
+                                        @endif
+                                    </div>
+                                </details>
+                            </header>
+                            <div class="dv-kpi-body" data-widget-body aria-live="polite"><span class="dv-muted">Считаю по вашим правам…</span></div>
+                        </article>
+                    @endforeach
+                </section>
+            @endif
+
+            @if ($charts !== [])
+                <section class="dv-grid" id="dashboard-grid" aria-label="Графики и таблицы">
+                    @foreach ($charts as $index => $widget)
+                        <article class="dv-card dv-span-{{ $spans[$index] ?? 6 }}" data-dashboard-widget data-kind="chart" data-chart-type="{{ $widget['chart_type'] ?? 'auto' }}" data-url="{{ route('dashboards.widgets.show', ['dashboard' => $dashboard, 'index' => $index] + $widgetQuery) }}">
+                            <header class="dv-card-head">
+                                <div class="min-w-0">
+                                    <h2 class="dv-card-title">{{ $widget['title'] ?? 'Виджет '.($index + 1) }}</h2>
+                                    <p class="dv-card-sub" data-widget-sub>{{ \App\Services\Dashboards\WidgetSpec::periodLabel((array) ($widget['arguments'] ?? [])) }}</p>
+                                </div>
+                                <div class="dv-card-tools">
+                                    <span class="dv-mini" data-widget-toggle hidden role="group" aria-label="Вид виджета">
+                                        <button type="button" data-view="chart" class="is-on">График</button>
+                                        <button type="button" data-view="table">Таблица</button>
+                                    </span>
+                                    <details class="dv-pop dv-pop-right">
+                                        <summary class="dv-more" aria-label="Действия с виджетом «{{ $widget['title'] ?? '' }}»">⋯</summary>
+                                        <div class="dv-pop-body">
+                                            <a class="dv-menu-item" href="{{ route('dashboards.widgets.export', ['dashboard' => $dashboard, 'index' => $index, 'format' => 'csv'] + $widgetQuery) }}">Скачать CSV</a>
+                                            <a class="dv-menu-item" href="{{ route('dashboards.widgets.export', ['dashboard' => $dashboard, 'index' => $index, 'format' => 'xlsx'] + $widgetQuery) }}">Скачать Excel</a>
+                                            @if ($editing)
+                                                <form method="POST" action="{{ route('dashboards.widgets.move', [$dashboard, $index]) }}">@csrf<input type="hidden" name="direction" value="up"><button type="submit" class="dv-menu-item" @disabled($index === 0)>Поднять выше</button></form>
+                                                <form method="POST" action="{{ route('dashboards.widgets.move', [$dashboard, $index]) }}">@csrf<input type="hidden" name="direction" value="down"><button type="submit" class="dv-menu-item" @disabled($index === $widgetCount - 1)>Опустить ниже</button></form>
+                                                <form method="POST" action="{{ route('dashboards.widgets.destroy', [$dashboard, $index]) }}" onsubmit="return confirm('Убрать виджет из дашборда? Будет создана новая версия, старая останется в истории.')">@csrf @method('DELETE')<button type="submit" class="dv-menu-item !text-rose-700">Убрать из дашборда</button></form>
+                                            @endif
+                                        </div>
+                                    </details>
+                                </div>
+                            </header>
+                            <div class="dv-card-body" data-widget-body aria-live="polite"><span class="dv-muted">Считаю по вашим правам…</span></div>
+                            <footer class="dv-card-foot" data-widget-foot hidden></footer>
+                        </article>
+                    @endforeach
+                </section>
+            @endif
+
+            <details class="dv-notes" data-page-notes open hidden>
+                <summary><span>Что нужно знать об этих данных</span><span class="dv-muted">один раз на весь дашборд, а не под каждым виджетом</span></summary>
+                <ul data-page-notes-list></ul>
+            </details>
+        @endif
+
+        @if ($editing)
+            @if ($measureCatalog === [])
+                <x-page.alert type="info">Ваша роль не открывает аналитику продаж, поэтому составить виджет вы не можете. Виджеты может добавить владелец дашборда или пользователь с нужной ролью.</x-page.alert>
+            @else
+                <button type="button" class="dv-add" onclick="document.getElementById('dv-add-dialog').showModal()"><x-page.icon name="plus" class="h-4 w-4" /> Добавить виджет</button>
+
+                <dialog id="dv-add-dialog" class="dv-dialog" aria-labelledby="dv-add-title">
+                    <form method="POST" action="{{ route('dashboards.widgets.store', $dashboard) }}" class="grid gap-4 md:grid-cols-2">
                         @csrf
-                        <div class="md:col-span-2 xl:col-span-3">
+                        <div class="md:col-span-2 flex items-start justify-between gap-3">
+                            <div>
+                                <h2 id="dv-add-title" class="text-lg font-semibold">Добавить виджет</h2>
+                                <p class="text-sm text-graphite-600">Запрос сохраняется в дашборде, а не картинка: при каждом открытии он считается заново. Будет создана новая версия.</p>
+                            </div>
+                            <button type="button" class="dv-more" aria-label="Закрыть" onclick="document.getElementById('dv-add-dialog').close()">✕</button>
+                        </div>
+
+                        <div class="md:col-span-2">
                             <label for="widget-title" class="label">Заголовок (необязательно)</label>
                             <input id="widget-title" name="title" type="text" maxlength="160" class="input" placeholder="Например, Выручка по категориям">
                         </div>
@@ -225,16 +410,17 @@
                         </div>
 
                         <div>
+                            <label for="widget-limit" class="label">Строк в рейтинге</label>
+                            <input id="widget-limit" name="limit" type="number" min="1" max="200" value="10" class="input">
+                        </div>
+
+                        <div>
                             <label for="widget-store" class="label">Магазин (необязательно)</label>
-                            <input id="widget-store" name="store" type="text" maxlength="255" class="input" placeholder="Название магазина">
+                            <input id="widget-store" name="store" type="text" maxlength="255" class="input" placeholder="Название магазина" list="dv-stores">
                         </div>
                         <div>
                             <label for="widget-category" class="label">Категория (необязательно)</label>
-                            <input id="widget-category" name="category" type="text" maxlength="255" class="input" placeholder="Название категории">
-                        </div>
-                        <div>
-                            <label for="widget-limit" class="label">Строк в рейтинге</label>
-                            <input id="widget-limit" name="limit" type="number" min="1" max="200" value="10" class="input">
+                            <input id="widget-category" name="category" type="text" maxlength="255" class="input" placeholder="Название категории" list="dv-categories">
                         </div>
 
                         <div>
@@ -246,22 +432,25 @@
                             </select>
                         </div>
 
-                        <div class="flex items-end">
+                        <div class="flex items-end justify-end gap-2">
+                            <button type="button" class="btn-secondary" onclick="document.getElementById('dv-add-dialog').close()">Отмена</button>
                             <button type="submit" class="btn-primary"><x-page.icon name="plus" class="h-4 w-4" /> Добавить виджет</button>
                         </div>
                     </form>
-                @endif
-            </x-page.section>
+                </dialog>
+            @endif
         @endif
     </div>
 
     <script>
         /*
          * Карточки считаются на сервере по правам смотрящего; здесь они только рисуются.
-         * Диаграммы строит тот же код, что и в чате (window.createWidgetPanel): ждём загрузки модулей.
-         * Тексты вставляются через textContent, разметки из ответа сервера не исполняется.
+         * Числа — компактными плитками, остальное — карточками с переключателем «График / Таблица».
+         * Диаграммы строит тот же код, что и в чате (window.createWidget): ждём загрузки модулей.
+         * Тексты вставляются через textContent, разметка из ответа сервера не исполняется.
+         * Оговорки, общие для нескольких виджетов (сдвиг периода, отставание витрины), показываются один раз на страницу.
          */
-        const STATUS_TONE = { ok: 'badge-success', empty: 'badge-neutral', forbidden: 'badge-warning', invalid: 'badge-warning', unverified: 'badge-danger' };
+        const FILTERS = @js(['store' => $pageFilters['store'], 'category' => $pageFilters['category']]);
 
         const make = (tag, className, text) => {
             const node = document.createElement(tag);
@@ -274,10 +463,7 @@
             const wrap = make('div', 'table-scroll');
             const el = make('table', 'table');
             const head = make('tr');
-            table.columns.forEach((column) => {
-                const th = make('th', column.numeric ? 'text-right' : '', column.label);
-                head.append(th);
-            });
+            table.columns.forEach((column) => head.append(make('th', column.numeric ? 'text-right' : '', column.label)));
             const thead = make('thead');
             thead.append(head);
             el.append(thead);
@@ -311,64 +497,193 @@
             return wrap;
         };
 
-        const renderCard = (body, card) => {
+        const subtitleOf = (card) => {
+            const parts = [card.period || ''];
+            const applied = (card.page_filters && card.page_filters.applied) || [];
+            if (applied.includes('магазин') && FILTERS.store) parts.push(FILTERS.store);
+            if (applied.includes('категория') && FILTERS.category) parts.push(FILTERS.category);
+            const skipped = (card.page_filters && card.page_filters.skipped) || [];
+            return { text: parts.filter(Boolean).join(' · '), skipped };
+        };
+
+        const renderKpi = (article, card) => {
+            const body = article.querySelector('[data-widget-body]');
             body.replaceChildren();
+            article.dataset.state = card.status || '';
 
-            const head = make('div', 'mb-3 flex flex-wrap items-center gap-2');
-            head.append(make('span', STATUS_TONE[card.status] || 'badge-neutral', card.status_label || ''));
+            if (card.status !== 'ok' || !card.table || !card.table.rows.length) {
+                body.append(make('span', 'dv-kpi-note', card.status === 'ok' ? 'За период данных нет' : (card.message || card.status_label || '')));
+                body.append(make('span', 'dv-kpi-cap', subtitleOf(card).text));
+                return;
+            }
 
-            if (card.scope_limited) head.append(make('span', 'badge-info', 'В пределах вашего доступа'));
-            if (card.stale) head.append(make('span', 'badge-warning', 'Данные могут быть неполными'));
-            if (card.fixed_period) head.append(make('span', 'badge-neutral', 'Период зафиксирован'));
+            const row = card.table.rows[0];
+            body.append(make('span', 'dv-kpi-value', row[0]));
+            const sub = subtitleOf(card);
+            const caption = make('span', 'dv-kpi-cap', sub.text);
+            body.append(caption);
 
-            body.append(head);
+            // Несколько показателей в одной плитке: первый крупно, остальные строкой ниже.
+            for (let i = 1; i < row.length; i++) {
+                body.append(make('span', 'dv-kpi-extra', card.table.columns[i].label + ': ' + row[i]));
+            }
+
+            if (sub.skipped.length) body.append(make('span', 'dv-kpi-extra', 'Фильтр страницы не применён — ' + sub.skipped.join('; ')));
+        };
+
+        const renderChart = (article, card) => {
+            const body = article.querySelector('[data-widget-body]');
+            const toggle = article.querySelector('[data-widget-toggle]');
+            const foot = article.querySelector('[data-widget-foot]');
+            const sub = article.querySelector('[data-widget-sub]');
+            body.replaceChildren();
+            article.dataset.state = card.status || '';
+
+            const parts = subtitleOf(card);
+            sub.textContent = parts.text;
+            if (parts.skipped.length) sub.append(make('span', 'dv-skip', ' · фильтр страницы не применён: ' + parts.skipped.join('; ')));
 
             if (card.status !== 'ok') {
-                body.append(make('p', 'text-sm leading-6 text-graphite-700', card.message || ''));
-            } else {
-                let drawn = false;
+                body.append(make('p', 'dv-state', card.message || card.status_label || ''));
+                return;
+            }
 
-                if (card.widgets && card.widgets.length && typeof window.createWidgetPanel === 'function' && card.chart_type !== 'table') {
-                    const panel = window.createWidgetPanel(card.widgets);
-                    if (panel) {
-                        body.append(panel);
-                        drawn = true;
-                    }
-                }
+            const chartPane = make('div', 'dv-pane');
+            const tablePane = make('div', 'dv-pane');
+            let hasChart = false;
 
-                if (card.table) {
-                    if (drawn) {
-                        const more = make('details', 'mt-3');
-                        more.append(make('summary', 'cursor-pointer text-sm font-semibold text-graphite-700', 'Показать таблицу'));
-                        more.append(buildTable(card.table));
-                        body.append(more);
-                    } else {
-                        body.append(buildTable(card.table));
-                    }
+            if (card.widgets && card.widgets.length && typeof window.createWidget === 'function' && card.chart_type !== 'table') {
+                const node = window.createWidget(card.widgets[0]);
+                if (node) {
+                    chartPane.append(node);
+                    hasChart = true;
                 }
             }
 
-            (card.notes || []).forEach((note) => body.append(make('p', 'mt-3 text-xs leading-5 text-amber-800', note)));
+            if (card.table) tablePane.append(buildTable(card.table));
 
-            if (card.method) body.append(make('p', 'mt-3 text-xs leading-5 text-graphite-600', card.method));
+            if (hasChart && card.table) {
+                tablePane.hidden = true;
+                body.append(chartPane, tablePane);
+                toggle.hidden = false;
+                toggle.querySelectorAll('button').forEach((button) => button.addEventListener('click', () => {
+                    const showChart = button.dataset.view === 'chart';
+                    chartPane.hidden = !showChart;
+                    tablePane.hidden = showChart;
+                    toggle.querySelectorAll('button').forEach((other) => other.classList.toggle('is-on', other === button));
+                    window.dispatchEvent(new Event('resize'));
+                }));
+            } else {
+                body.append(hasChart ? chartPane : tablePane);
+            }
+
+            // Подвал: «Как получено» по клику и значок оговорки, если она касается именно этого виджета.
+            foot.replaceChildren();
+            const how = make('button', 'dv-how', 'ⓘ Как получено');
+            how.type = 'button';
+            const method = make('p', 'dv-method', card.method || '');
+            method.hidden = true;
+            how.addEventListener('click', () => { method.hidden = !method.hidden; });
+            foot.append(how);
+            foot.append(make('span', 'dv-foot-rows', card.table ? (card.table.total_rows + ' строк') : ''));
+            foot.append(method);
+            article.dataset.method = card.method ? '1' : '';
+            foot.hidden = false;
+        };
+
+        const renderCard = (article, card) => {
+            if (article.dataset.kind === 'kpi') renderKpi(article, card);
+            else renderChart(article, card);
+        };
+
+        // ---------- оговорки: общие — один раз на страницу, особые — в подвале карточки ----------
+        const collectNotes = (cards) => {
+            const counts = new Map();
+            cards.forEach(({ card }) => {
+                new Set(card.notes || []).forEach((note) => counts.set(note, (counts.get(note) || 0) + 1));
+            });
+
+            const shared = [];
+            counts.forEach((count, note) => { if (count > 1 || cards.length === 1) shared.push(note); });
+
+            const block = document.querySelector('[data-page-notes]');
+            const list = document.querySelector('[data-page-notes-list]');
+            if (block && list) {
+                list.replaceChildren();
+                shared.forEach((note) => list.append(make('li', '', note)));
+                block.hidden = shared.length === 0;
+            }
+
+            cards.forEach(({ article, card }) => {
+                const own = (card.notes || []).filter((note) => !shared.includes(note));
+                const foot = article.querySelector('[data-widget-foot]');
+                if (!own.length || !foot) return;
+
+                const flag = make('button', 'dv-warn', '⚠ ' + (own.length === 1 ? 'Есть оговорка' : own.length + ' оговорки'));
+                flag.type = 'button';
+                const text = make('div', 'dv-own-notes');
+                text.hidden = true;
+                own.forEach((note) => text.append(make('p', '', note)));
+                flag.addEventListener('click', () => { text.hidden = !text.hidden; });
+                foot.prepend(flag);
+                foot.append(text);
+            });
+        };
+
+        const showStatus = (cards) => {
+            const status = document.querySelector('[data-dv-status]');
+            const fresh = document.querySelector('[data-dv-fresh]');
+            const bad = cards.filter(({ card }) => card.status !== 'ok' && card.status !== 'empty').length;
+
+            if (status) {
+                status.textContent = bad === 0 ? 'Все виджеты посчитаны по вашим правам' : bad + ' из ' + cards.length + ' без данных — причина в карточке';
+                status.className = 'dv-chip ' + (bad === 0 ? 'dv-chip-ok' : 'dv-chip-warn');
+                status.hidden = cards.length === 0;
+            }
+
+            const stale = cards.find(({ card }) => card.stale && card.data_last_date);
+            if (fresh && stale) {
+                const date = String(stale.card.data_last_date);
+                const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(date);
+                const shown = iso ? iso[3] + '.' + iso[2] + '.' + iso[1] : date;
+                const lag = iso ? Math.max(0, Math.round((Date.now() - Date.parse(iso[0])) / 86400000)) : null;
+                fresh.textContent = 'Данные загружены по ' + shown + (lag !== null ? ' · отстают на ' + lag + ' дн.' : '');
+                fresh.hidden = false;
+            }
         };
 
         const loadWidgets = () => {
-            document.querySelectorAll('[data-dashboard-widget]').forEach((article) => {
-                const body = article.querySelector('[data-widget-body]');
+            const articles = [...document.querySelectorAll('[data-dashboard-widget]')];
+            const done = [];
 
-                fetch(article.dataset.url, { headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'same-origin' })
-                    .then((response) => {
-                        if (! response.ok) throw new Error('status ' + response.status);
-                        return response.json();
-                    })
-                    .then((card) => renderCard(body, card))
-                    .catch(() => {
-                        // Нет ответа сервера — это «проверить не удалось», а не пустой виджет и не ноль.
-                        renderCard(body, { status: 'unverified', status_label: 'Проверить не удалось', message: 'Не удалось получить расчёт виджета. Это не значит, что данных нет: обновите страницу позже.', notes: [] });
-                    });
+            Promise.all(articles.map((article) => fetch(article.dataset.url, { headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'same-origin' })
+                .then(async (response) => {
+                    if (!response.ok) {
+                        let message = '';
+                        try { message = (await response.json()).message || ''; } catch (e) { message = ''; }
+                        throw new Error(message || 'status ' + response.status);
+                    }
+                    return response.json();
+                })
+                .then((card) => { renderCard(article, card); done.push({ article, card }); })
+                .catch((error) => {
+                    // Нет ответа сервера — это «проверить не удалось», а не пустой виджет и не ноль.
+                    const card = { status: 'unverified', status_label: 'Проверить не удалось', message: error.message && error.message.indexOf('status ') !== 0 ? error.message : 'Не удалось получить расчёт виджета. Это не значит, что данных нет, — обновите страницу.', notes: [] };
+                    renderCard(article, card);
+                    done.push({ article, card });
+                }))).then(() => {
+                collectNotes(done);
+                showStatus(done);
             });
         };
+
+        // Меню «⋯» и «Поделиться» закрываются щелчком мимо и клавишей Esc.
+        document.addEventListener('click', (event) => {
+            document.querySelectorAll('details.dv-pop[open]').forEach((menu) => { if (!menu.contains(event.target)) menu.removeAttribute('open'); });
+        });
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape') document.querySelectorAll('details.dv-pop[open]').forEach((menu) => menu.removeAttribute('open'));
+        });
 
         // Отложенные модули (диаграммы) отработали к DOMContentLoaded.
         if (document.readyState === 'loading') {

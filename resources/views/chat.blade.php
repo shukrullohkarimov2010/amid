@@ -568,7 +568,10 @@
             function buildWidgets(meta) {
                 if (meta?.widgets?.length && window.createWidgetPanel) {
                     // На этой странице период панели можно менять: страница сама задаёт вопрос заново (см. ai:period-change).
-                    return window.createWidgetPanel(meta.widgets, { changePeriod: true });
+                    const panel = window.createWidgetPanel(meta.widgets, { changePeriod: true });
+                    addDashboardSaveToPanel(panel, meta?.frame);
+
+                    return panel;
                 }
 
                 if (meta?.chart && window.createAiChart) {
@@ -737,6 +740,20 @@
                         branch.addEventListener('click', () => branchFromMessage(row, branch));
                         actions.append(branch);
                         syncBranchButton(branch);
+
+                        // «В дашборд»: сохраняется не картинка и не числа, а сам запрос — дашборд пересчитает его при открытии.
+                        // Кнопка есть только у ответа со сводным запросом: у справки и уточнений сохранять нечего.
+                        const frame = meta?.frame;
+                        if (frame?.plan?.tool === 'run_pivot_query' && frame.plan.arguments && typeof frame.plan.arguments === 'object') {
+                            const save = document.createElement('button');
+                            save.type = 'button';
+                            save.className = 'chat-copy chat-save-dashboard';
+                            save.textContent = 'В дашборд';
+                            save.title = 'Сохранить этот запрос виджетом в дашборд';
+                            save.setAttribute('aria-label', 'Сохранить запрос в дашборд');
+                            save.addEventListener('click', () => openDashboardSaveDialog(frame, save));
+                            actions.append(save);
+                        }
                     }
 
                     body.append(actions);
@@ -1371,6 +1388,159 @@
              * страница переключается на него. Исходный диалог не меняется. Дальше вопросы уходят с
              * conversation_id ветки (activeChatId): локальной копии переписки клиент не хранит.
              */
+            // Кнопка «В дашборд» в шапке панели виджетов, рядом с «Во весь экран»: панель — то, на что смотрят, и сохранять
+            // хочется её. Тот же диалог, что под текстом ответа; кнопка есть только там, где у ответа есть сводный запрос.
+            function addDashboardSaveToPanel(panel, frame) {
+                const bar = panel?.querySelector?.('.ai-panel-bar');
+                if (!bar || frame?.plan?.tool !== 'run_pivot_query' || !frame.plan.arguments || typeof frame.plan.arguments !== 'object') return;
+
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'ai-panel-btn ai-panel-save';
+                button.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>В дашборд</span>';
+                button.title = 'Сохранить этот запрос виджетом в дашборд';
+                button.addEventListener('click', () => openDashboardSaveDialog(frame, button));
+                bar.append(button);
+            }
+
+            // Диалог «В дашборд»: выбрать свой дашборд или завести новый и назвать виджет. Запрос берётся из кадра ответа;
+            // сервер повторно проверяет его (WidgetSpec) и отказывает, если дашборд не сможет показать те же числа.
+            async function openDashboardSaveDialog(frame, opener) {
+                document.querySelector('.dash-save-overlay')?.remove();
+
+                const overlay = document.createElement('div');
+                overlay.className = 'dash-save-overlay';
+                overlay.setAttribute('role', 'dialog');
+                overlay.setAttribute('aria-modal', 'true');
+                overlay.setAttribute('aria-label', 'Сохранить в дашборд');
+
+                const box = document.createElement('form');
+                box.className = 'dash-save-box';
+                const close = () => { overlay.remove(); opener?.focus(); };
+
+                const heading = document.createElement('h3');
+                heading.className = 'dash-save-title';
+                heading.textContent = 'Сохранить в дашборд';
+
+                const field = (labelText, control) => {
+                    const wrap = document.createElement('label');
+                    wrap.className = 'dash-save-field';
+                    const caption = document.createElement('span');
+                    caption.textContent = labelText;
+                    wrap.append(caption, control);
+                    return wrap;
+                };
+
+                const target = document.createElement('select');
+                target.className = 'dash-save-input';
+                const newTitle = document.createElement('input');
+                newTitle.className = 'dash-save-input';
+                newTitle.maxLength = 160;
+                newTitle.placeholder = 'Например: Продажи по магазинам';
+                const widgetTitle = document.createElement('input');
+                widgetTitle.className = 'dash-save-input';
+                widgetTitle.maxLength = 160;
+                widgetTitle.value = String(frame.question || '').slice(0, 160);
+                const newField = field('Название нового дашборда', newTitle);
+                const status = document.createElement('p');
+                status.className = 'dash-save-status';
+                status.setAttribute('role', 'status');
+
+                const actionsRow = document.createElement('div');
+                actionsRow.className = 'dash-save-actions';
+                const cancel = document.createElement('button');
+                cancel.type = 'button';
+                cancel.className = 'dash-save-cancel';
+                cancel.textContent = 'Отмена';
+                cancel.addEventListener('click', close);
+                const submit = document.createElement('button');
+                submit.type = 'submit';
+                submit.className = 'dash-save-submit';
+                submit.textContent = 'Сохранить';
+                actionsRow.append(cancel, submit);
+
+                box.append(heading, field('Куда сохранить', target), newField, field('Название виджета', widgetTitle), status, actionsRow);
+                overlay.append(box);
+                overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+                overlay.addEventListener('keydown', (event) => { if (event.key === 'Escape') close(); });
+                document.body.append(overlay);
+
+                const syncTarget = () => { newField.hidden = target.value !== 'new'; };
+                target.addEventListener('change', syncTarget);
+
+                box.addEventListener('submit', async (event) => {
+                    event.preventDefault();
+                    if (target.value === 'new' && newTitle.value.trim() === '') {
+                        status.textContent = 'Назовите новый дашборд.';
+                        newTitle.focus();
+                        return;
+                    }
+
+                    submit.disabled = true;
+                    status.textContent = 'Сохраняю…';
+
+                    const body = { widget: { title: widgetTitle.value.trim(), tool: frame.plan.tool, arguments: frame.plan.arguments } };
+                    if (target.value === 'new') body.new_title = newTitle.value.trim();
+                    else body.dashboard_id = Number(target.value);
+
+                    try {
+                        const response = await apiFetch('/dashboards/widgets', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRF-TOKEN': csrfToken() },
+                            body: JSON.stringify(body),
+                        }, 20000);
+                        const payload = response.data || {};
+
+                        if (!response.ok) {
+                            status.textContent = payload.message || 'Не удалось сохранить. Обновите страницу и повторите.';
+                            submit.disabled = false;
+                            return;
+                        }
+
+                        status.textContent = '';
+                        const done = document.createElement('a');
+                        done.href = payload.dashboard.url;
+                        done.target = '_blank';
+                        done.rel = 'noopener';
+                        done.className = 'dash-save-link';
+                        done.textContent = `Сохранено в «${payload.dashboard.title}». Открыть дашборд`;
+                        status.replaceChildren(done);
+                        submit.hidden = true;
+                        cancel.textContent = 'Закрыть';
+                    } catch (error) {
+                        status.textContent = error?.message || 'Не удалось сохранить: нет связи с сервером.';
+                        submit.disabled = false;
+                    }
+                });
+
+                // «Новый дашборд» доступен сразу, список своих подгружается следом и встаёт перед ним.
+                const fresh = document.createElement('option');
+                fresh.value = 'new';
+                fresh.textContent = 'Новый дашборд…';
+                target.append(fresh);
+                syncTarget();
+                newTitle.focus();
+
+                try {
+                    const response = await apiFetch('/dashboards/options', { headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' } });
+                    const list = response.ok ? (response.data?.dashboards || []) : [];
+                    for (const item of list) {
+                        const option = document.createElement('option');
+                        option.value = String(item.id);
+                        option.textContent = item.title;
+                        target.insertBefore(option, fresh);
+                    }
+                    if (list.length > 0) {
+                        target.value = String(list[0].id);
+                        syncTarget();
+                        target.focus();
+                    }
+                } catch (error) {
+                    status.textContent = 'Список дашбордов не загрузился: можно завести новый.';
+                }
+
+            }
+
             async function branchFromMessage(row, button) {
                 if (isSending || isBranching || activeChatId === null) return;
 

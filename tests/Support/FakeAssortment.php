@@ -131,6 +131,42 @@ final class FakeAssortment implements KnowsTheAssortment
     }
 
     /**
+     * @param  list<string>  $categories
+     * @param  list<string>  $stems
+     */
+    public function countNamesInCategories(array $categories, array $stems): int
+    {
+        $this->assertAvailable();
+
+        return count(array_filter(
+            $this->names,
+            function (string $name) use ($categories, $stems): bool {
+                $category = null;
+
+                foreach ($this->categoryOfStem as $stem => $candidate) {
+                    if (preg_match('/(?<![\p{L}\d])'.preg_quote($stem, '/').'/iu', $name) === 1) {
+                        $category = $candidate;
+
+                        break;
+                    }
+                }
+
+                if ($category === null || ! in_array($category, $categories, true)) {
+                    return false;
+                }
+
+                foreach ($stems as $stem) {
+                    if (preg_match('/(?<![\p{L}\d])'.preg_quote($stem, '/').'/iu', $name) !== 1) {
+                        return false;
+                    }
+                }
+
+                return true;
+            },
+        ));
+    }
+
+    /**
      * Та же логика, что и в боевой реализации: наименование обязано
      * содержать все основы разом, каждую — с начала слова. Реализация,
      * отвечающая по одной основе, зеленила бы тест там, где витрина

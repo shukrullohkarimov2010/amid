@@ -547,6 +547,12 @@ class AgentService
     /** Пометка над ответом: запрос перестроен автоматически или вопрос разобран моделью; null — пометки нет */
     private ?string $meaningNote = null;
 
+    /** Слова названия товара, которых нет в данных и которые выпали из отбора: ответ называет их, а не молчит. */
+    private ?string $droppedWordsNote = null;
+
+    /** Та же пометка до ответа: становится видимой, только если ответ остался ответом по данным (markMeaningWork). */
+    private ?string $pendingDroppedWordsNote = null;
+
     /** Источник итогового ответа: `llm`, а у ответа по запасному пути «структурный запрос» — `structured_fallback` */
     private string $answerSource = 'llm';
 
@@ -1483,6 +1489,7 @@ class AgentService
         // Слово вопроса есть в названиях, а самого товара за ним нет: чужие цифры вместо «такого нет» не считаются.
         // Если товар есть только в части категорий, план сужается до них.
         ['answer' => $absent, 'plans' => $plans, 'note' => $this->presenceNote] = $this->productPresence($sanitizedQuery, $onDataset ? [] : $plans, $user, $plans);
+        $this->pendingDroppedWordsNote = $absent === null && ! $onDataset ? $this->droppedWordsNote($sanitizedQuery, $plans) : null;
 
         if ($absent !== null) {
             return $this->buildResponse(
@@ -2494,6 +2501,7 @@ class AgentService
         }
 
         ['answer' => $absent, 'plans' => $plans, 'note' => $this->presenceNote] = $this->productPresence($sanitizedQuery, $onDataset ? [] : $plans, $user, $plans);
+        $this->pendingDroppedWordsNote = $absent === null && ! $onDataset ? $this->droppedWordsNote($sanitizedQuery, $plans) : null;
 
         if ($absent !== null) {
             foreach ($this->clarificationEvents($absent, null, $isDataQuery, $startTime, false, AnswerStatus::NoData) as $event) {
@@ -6142,26 +6150,43 @@ class AgentService
                 $matching = count($data['rows']);
             }
 
-            if (count($dimensions) !== 1 || $measure === null || $matching < 2 || $matching > ($page ? 100 : ($explicitList ? 30 : 15)) || count($data['rows']) !== $matching) {
+            // Цена товара по магазинам — две строки разреза («товар — магазин»); перечень полный, как у разреза в одно измерение.
+            $priceByStore = $page && $measure === 'average_price' && count($dimensions) === 2;
+
+            if ((count($dimensions) !== 1 && ! $priceByStore) || $measure === null || $matching < 2 || $matching > ($page ? 100 : ($explicitList ? 30 : 15)) || count($data['rows']) !== $matching) {
                 continue;
             }
 
             $missing = false;
             $lines = [];
             $unit = (string) ($data['measures'][$measure]['unit'] ?? '');
+            $rows = array_values($data['rows']);
 
-            foreach ($data['rows'] as $row) {
-                $label = (string) ($row[$dimensions[0]] ?? '');
+            if ($priceByStore) {
+                usort($rows, static fn (array $a, array $b): int => [(string) ($a[$dimensions[0]] ?? ''), (string) ($a[$dimensions[1]] ?? '')] <=> [(string) ($b[$dimensions[0]] ?? ''), (string) ($b[$dimensions[1]] ?? '')]);
+            }
+
+            foreach ($rows as $row) {
+                $label = implode(' — ', array_map(static fn (string $dimension): string => (string) ($row[$dimension] ?? ''), $priceByStore ? $dimensions : [$dimensions[0]]));
                 $value = $row[$measure] ?? null;
 
-                if ($label === '' || ! is_numeric($value)) {
+                if (trim(str_replace('—', '', $label)) === '' || ! is_numeric($value)) {
                     continue 2;
                 }
 
                 $missing = $missing || mb_stripos($answer, $label) === false;
-                $lines[] = sprintf('• %s — %s%s', $label, rtrim(rtrim(NumberFormat::number((float) $value, 2), '0'), NumberFormat::decimalSeparator()), $unit === '%' ? ' %' : '');
+                $lines[] = sprintf('• %s — %s%s', $label, $priceByStore ? NumberFormat::money((float) $value) : rtrim(rtrim(NumberFormat::number((float) $value, 2), '0'), NumberFormat::decimalSeparator()), $unit === '%' ? ' %' : '');
             }
 
+            if ($priceByStore && $missing) {
+                // Общая «средняя цена» разных товаров ничего не значит: убирается, вместо неё — что именно показано.
+                $answer = trim((string) preg_replace('/Итог по показателю «Средняя цена продажи»: [^\n]*?\.(?=\s|$)\s*/u', '', $answer));
+                $members = (int) ($data['within_top']['members'] ?? 0);
+                $intro = $this->say('Цена за единицу — фактическая средняя цена продажи (выручка ÷ количество) в каждом магазине за период.');
+                $scope = $members > 0 ? ' '.$this->say('Показаны :count самых продаваемых позиций (по выручке за период); остальные — по просьбе.', ['count' => $members]) : '';
+
+                return trim($intro.$scope."\n\n".$answer)."\n\n**".$this->say('Цена по магазинам (:count)', ['count' => $matching])."**\n".implode("\n", $lines);
+            }
             if ($page && $missing) {
                 $total = (int) ($data['rows_in_selection'] ?? 0);
                 $heading = $total > $matching ? $this->say('Показано :count из :total', ['count' => $matching, 'total' => $total])
@@ -6683,6 +6708,8 @@ class AgentService
     private function forgetMeaningState(): void
     {
         $this->meaningNote = null;
+        $this->droppedWordsNote = null;
+        $this->pendingDroppedWordsNote = null;
         $this->answerSource = 'llm';
         $this->answerExtras = [];
         $this->repairResult = null;
@@ -6692,12 +6719,42 @@ class AgentService
     }
 
     /**
+     * Слово названия товара, которого нет в данных и которое выпало из отбора, называется в ответе.
+     *
+     * «Майнез кальве»: «кальве» нашло товары, «майнез» (опечатка «майонеза») молча выпало, и ответ шёл по всем товарам марки,
+     * включая соусы. Человек должен видеть, что запрос выполнен без этого слова, а не гадать, почему в ответе соусы.
+     *
+     * @param  list<QueryPlan>  $plans
+     */
+    private function droppedWordsNote(string $question, array $plans): ?string
+    {
+        try {
+            $words = $this->planner->unexplainedProductWords($question, $plans);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        if ($words === []) {
+            return null;
+        }
+
+        $named = implode(', ', array_map(static fn (string $word): string => '«'.$word.'»', $words));
+
+        return $this->say(
+            count($words) === 1
+                ? 'Слова :words нет в названиях товаров, поэтому расчёт сделан без него — по остальным словам запроса. Если это опечатка, уточните написание.'
+                : 'Слов :words нет в названиях товаров, поэтому расчёт сделан без них — по остальным словам запроса. Если это опечатки, уточните написание.',
+            ['words' => $named],
+        );
+    }
+
+    /**
      * Пометки над ответом: как поняты слова с опечатками и что запрос уточнён автоматически либо разобран моделью.
      */
     private function answerPreface(): string
     {
         return trim(implode("\n\n", array_filter(
-            [TypoCorrector::note($this->typoCorrections), (string) $this->meaningNote],
+            [TypoCorrector::note($this->typoCorrections), (string) $this->meaningNote, (string) $this->droppedWordsNote],
             static fn (string $note): bool => $note !== '',
         )));
     }
@@ -6712,6 +6769,19 @@ class AgentService
     private function markMeaningWork(array $history): void
     {
         $ids = array_map(static fn (ToolCall $call): string => $call->id, $history);
+
+        // Пометка о выпавшем слове — только у ответа, где есть строки данных: у отказа или «нет данных» она была бы шумом.
+        if ($this->pendingDroppedWordsNote !== null) {
+            foreach ($history as $call) {
+                $data = is_array($call->result) ? ($call->result['data'] ?? null) : null;
+
+                if (($call->result['success'] ?? false) === true && is_array($data) && (int) ($data['row_count'] ?? count((array) ($data['rows'] ?? []))) > 0) {
+                    $this->droppedWordsNote = $this->pendingDroppedWordsNote;
+
+                    break;
+                }
+            }
+        }
 
         if ($this->repairResult !== null && array_intersect($this->repairResult['ids'], $ids) !== []) {
             $this->meaningNote = MeaningRepair::note($this->repairResult['changes']);
@@ -7447,7 +7517,36 @@ class AgentService
         return implode("\n", $lines);
     }
 
+    /**
+     * Применить чистку к тексту вне блоков ```…```.
+     *
+     * Внутри блока пробелы — выравнивание (кассовая лента чека, таблица моноширинным шрифтом), и сжимать их нельзя.
+     *
+     * @param  callable(string): string  $clean
+     */
+    private function outsideCodeBlocks(string $content, callable $clean): string
+    {
+        if (! str_contains($content, '```')) {
+            return $clean($content);
+        }
+
+        $parts = preg_split('/(```[\s\S]*?```)/u', $content, -1, PREG_SPLIT_DELIM_CAPTURE) ?: [$content];
+
+        foreach ($parts as $index => $part) {
+            if ($index % 2 === 0) {
+                $parts[$index] = $clean($part);
+            }
+        }
+
+        return implode('', $parts);
+    }
+
     private function stripFieldNames(string $content): string
+    {
+        return $this->outsideCodeBlocks($content, fn (string $text): string => $this->stripFieldNamesIn($text));
+    }
+
+    private function stripFieldNamesIn(string $content): string
     {
         $cleaned = (string) preg_replace(
             '/\s*\(\s*[a-z][a-z0-9]*(?:_[a-z0-9]+)+\s*\)/u',
@@ -7484,7 +7583,7 @@ class AgentService
             }
         }
 
-        return trim((string) preg_replace('/[ \t]{2,}/u', ' ', $content));
+        return trim($this->outsideCodeBlocks($content, static fn (string $text): string => (string) preg_replace('/[ \t]{2,}/u', ' ', $text)));
     }
 
     /**
@@ -8532,6 +8631,15 @@ class AgentService
         // потому что внутри адреса есть и то, что похоже на дату (порт,
         // версия), и разобрать его по частям нельзя.
         $dates = [];
+
+        // Блоки ```…``` (кассовая лента чека) уже отформатированы инструментом: артикул и штрихкод внутри названия товара
+        // («…90г 4670082521319») — не величина, а разряды в выровненных столбцах рвут выравнивание.
+        $content = (string) preg_replace_callback('/```[\s\S]*?```/u', static function (array $block) use (&$dates): string {
+            $key = "\x00d".count($dates)."\x00";
+            $dates[$key] = $block[0];
+
+            return $key;
+        }, $content);
         $content = $this->withoutNamesWithNumbers($content, $dates);
         $masked = (string) preg_replace_callback(
             // Номер документа и артикул («R-S01-20261115-0001», «XXXX-99999») — идентификатор:
@@ -8566,6 +8674,12 @@ class AgentService
                 $value = $this->answerExtractor->normalizeNumber($literal);
 
                 if ($value === null) {
+                    return $match[0];
+                }
+
+                // «35,836» — одна запятая и ровно три цифры: килограммы с граммами или тысячи, из текста не понять. Переписав
+                // такую запись «для чтения» как «35 836», ответ увеличивал вес в тысячу раз; ничего не меняется.
+                if (preg_match('/^\d{1,3},\d{3}$/D', $literal) === 1) {
                     return $match[0];
                 }
 

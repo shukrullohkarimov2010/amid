@@ -63,10 +63,12 @@
                         <div>
                             <label for="report-store" class="label">Только магазин (необязательно)</label>
                             <input id="report-store" name="store" type="text" maxlength="255" value="{{ old('store') }}" class="input">
+                        <x-input-error :messages="$errors->get('store')" />
                         </div>
                         <div>
                             <label for="report-category" class="label">Только категория (необязательно)</label>
                             <input id="report-category" name="category" type="text" maxlength="255" value="{{ old('category') }}" class="input">
+                        <x-input-error :messages="$errors->get('category')" />
                         </div>
                     </div>
                 </fieldset>

@@ -120,6 +120,35 @@ final class ClickHouseAssortment implements KnowsTheAssortment
         });
     }
 
+    public function countNamesInCategories(array $categories, array $stems): int
+    {
+        $categories = array_values(array_filter(array_unique($categories), static fn (mixed $category): bool => is_string($category) && $category !== ''));
+        $stems = array_values(array_slice(array_unique($stems), 0, self::MAX_STEMS));
+
+        if ($categories === [] || $stems === []) {
+            return 0;
+        }
+
+        $key = 'analytics:assortment:in-categories:'.self::MATCH_RULE.':'.md5(implode('|', $categories).'#'.implode('|', $stems));
+
+        return $this->remember($key, function () use ($categories, $stems): int {
+            $conditions = array_map(
+                fn (string $stem): string => sprintf('match(lowerUTF8(name), %s)', SqlEscaper::literal($this->wordStartPattern($stem))),
+                $stems,
+            );
+
+            $sql = sprintf(
+                'SELECT count() AS n FROM %s WHERE is_active = 1 AND category IN (%s) AND %s%s',
+                $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
+                implode(', ', array_map(SqlEscaper::literal(...), $categories)),
+                implode(' AND ', $conditions),
+                CategoryScope::andCondition('category'),
+            );
+
+            return (int) ($this->clickHouse->readQuery($sql)[0]['n'] ?? 0);
+        });
+    }
+
     /**
      * @param  list<string>  $stems
      */

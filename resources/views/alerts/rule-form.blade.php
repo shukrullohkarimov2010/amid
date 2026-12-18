@@ -50,10 +50,12 @@
                     <div>
                         <label for="rule-store" class="label">Только магазин (необязательно)</label>
                         <input id="rule-store" name="store" type="text" maxlength="255" value="{{ old('store') }}" class="input" placeholder="Название магазина, как в данных">
+                        <x-input-error :messages="$errors->get('store')" />
                     </div>
                     <div>
                         <label for="rule-category" class="label">Только категория (необязательно)</label>
                         <input id="rule-category" name="category" type="text" maxlength="255" value="{{ old('category') }}" class="input" placeholder="Название категории, как в данных">
+                        <x-input-error :messages="$errors->get('category')" />
                     </div>
                 </fieldset>
 

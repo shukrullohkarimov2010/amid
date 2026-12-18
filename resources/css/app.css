@@ -2698,3 +2698,119 @@ html.dark .ai-chart-container,html[data-theme=dark] .ai-chart-container{--ai-sof
 
 /* Колокольчик оповещений в шапке: значок стоит поверх колокольчика, а не в строке с ним. */
 [data-alerts-bell] .side-badge { position: absolute; top: -0.125rem; right: -0.125rem; margin-left: 0; box-shadow: 0 0 0 2px #ffffff; }
+
+/* Итог под таблицей значений и пояснения под ней: те же отступы, что у ячеек. */
+.dt tfoot td, .dt tfoot th { padding: 0.8125rem 1.25rem; border-top: 1px solid #dfe7da; background: #f6f9f4; font-weight: 700; color: #202820; }
+.dt tbody td.dt-name { font-weight: 500; color: #202820; }
+.dt-notes { display: grid; gap: 0.5rem; padding: 1rem 1.25rem 1.25rem; border-top: 1px solid #e5eae3; }
+.dt-note { margin: 0; padding-left: 0.875rem; border-left: 3px solid #f0c36d; font-size: 0.8125rem; line-height: 1.375rem; color: #8a5300; }
+.dt-method { margin: 0; font-size: 0.8125rem; line-height: 1.375rem; color: #5a665a; }
+@media (max-width: 639px) { .dt tfoot td, .dt tfoot th { padding-left: 0.875rem; padding-right: 0.875rem; } .dt-notes { padding-left: 0.875rem; padding-right: 0.875rem; } }
+
+/* Кассовая лента в ответе чата: блок ```receipt — светлая бумага, моноширинный текст, ширина ленты, а не тёмный блок кода. */
+.chat-markdown pre.chat-receipt { max-width: 22rem; margin: 0.25rem 0 1rem; padding: 1.125rem 0.875rem 1.25rem; border: 1px solid #e6e0cc; border-radius: 0.375rem; background: #fffefa; box-shadow: 0 1px 2px rgba(60, 50, 20, 0.06), 0 14px 26px -18px rgba(60, 50, 20, 0.4); color: #26301f; font-size: 0.74rem; line-height: 1.5; white-space: pre; overflow-x: auto; }
+.chat-markdown pre.chat-receipt code { background: transparent; padding: 0; color: inherit; font-family: ui-monospace, 'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, 'Courier New', monospace; font-size: inherit; }
+
+/* «В дашборд» из чата: диалог выбора дашборда и названия виджета. */
+.chat-save-dashboard { color: #2f6f2a; opacity: 1; }
+.dash-save-overlay { position: fixed; inset: 0; z-index: 80; display: flex; align-items: center; justify-content: center; padding: 1rem; background: rgba(20, 28, 20, .45); }
+.dash-save-box { width: min(26rem, 100%); display: flex; flex-direction: column; gap: .75rem; padding: 1.25rem; border-radius: .875rem; background: #fff; box-shadow: 0 18px 48px rgba(20, 28, 20, .25); }
+.dash-save-title { margin: 0; font-size: 1.05rem; font-weight: 600; color: #202820; }
+.dash-save-field { display: flex; flex-direction: column; gap: .25rem; font-size: .8rem; color: #5c665c; }
+.dash-save-field[hidden] { display: none; }
+.dash-save-input { width: 100%; padding: .5rem .625rem; border: 1px solid #d6ddd4; border-radius: .5rem; background: #fff; font-size: .9rem; color: #202820; }
+.dash-save-input:focus-visible { outline: 2px solid rgba(76, 154, 59, .45); outline-offset: 1px; border-color: #4c9a3b; }
+.dash-save-status { margin: 0; min-height: 1.25rem; font-size: .82rem; color: #8a3b2e; }
+.dash-save-link { color: #2f6f2a; font-weight: 600; text-decoration: underline; }
+.dash-save-actions { display: flex; justify-content: flex-end; gap: .5rem; }
+.dash-save-cancel, .dash-save-submit { padding: .45rem .9rem; border-radius: .5rem; font-size: .85rem; cursor: pointer; border: 1px solid #d6ddd4; background: #fff; color: #384238; }
+.dash-save-submit { background: #2f6f2a; border-color: #2f6f2a; color: #fff; font-weight: 600; }
+.dash-save-submit:disabled { opacity: .6; cursor: default; }
+.chat-markdown a.chat-link { color: #2f6f2a; font-weight: 600; text-decoration: underline; }
+.ai-panel-bar { gap: .5rem; flex-wrap: wrap; }
+.ai-panel-btn.ai-panel-save { color: #2f6f2a; border-color: rgba(47, 111, 42, .35); font-weight: 600; }
+.ai-panel-btn.ai-panel-save:hover { background: #eef5ec; }
+
+/* ===== Страница дашборда: числа строкой, графики сеткой, фильтры страницы ===== */
+.dv-muted { color: #5c665c; font-size: .8125rem; font-weight: 400; }
+.dv-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem 1rem; }
+.dv-chips, .dv-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.dv-back { display: inline-flex; align-items: center; gap: .35rem; font-size: .8125rem; color: #5c665c; padding: .3rem .5rem; border-radius: .5rem; }
+.dv-back:hover { background: #eef5ec; color: #2f6f2a; }
+.dv-select, .dv-input { border: 1px solid #dfe5dc; border-radius: .625rem; background: #fff; padding: .4rem .65rem; font-size: .8125rem; color: #202820; min-height: 2.1rem; }
+.dv-select:focus-visible, .dv-input:focus-visible { outline: 2px solid rgba(76, 154, 59, .45); outline-offset: 1px; border-color: #4c9a3b; }
+.dv-chip { display: inline-flex; align-items: center; gap: .4rem; border: 1px solid #dfe5dc; background: #fff; border-radius: 999px; padding: .25rem .7rem; font-size: .78rem; color: #5c665c; }
+.dv-chip[hidden], .dv-card-foot[hidden], .dv-notes[hidden], .dv-mini[hidden] { display: none; }
+.dv-chip-ok { background: #eef5ec; border-color: #cfe3ca; color: #2f6f2a; }
+.dv-chip-warn { background: #fef3c7; border-color: #f3d98a; color: #7a3b06; }
+.dv-btn { display: inline-flex; align-items: center; gap: .4rem; border: 1px solid #dfe5dc; background: #fff; color: #202820; border-radius: .625rem; padding: .4rem .8rem; font-size: .8125rem; font-weight: 500; cursor: pointer; line-height: 1.2; }
+.dv-btn:hover { background: #f6f8f5; }
+.dv-btn-primary { background: #2f6f2a; border-color: #2f6f2a; color: #fff; font-weight: 600; }
+.dv-btn-primary:hover { background: #28601f; }
+.dv-btn-icon { padding: .4rem .65rem; font-weight: 800; letter-spacing: .08em; }
+.dv-seg { display: inline-flex; border: 1px solid #dfe5dc; border-radius: .625rem; overflow: hidden; background: #fff; }
+.dv-seg a { padding: .4rem .8rem; font-size: .8125rem; color: #5c665c; }
+.dv-seg a.is-on { background: #eef5ec; color: #2f6f2a; font-weight: 600; }
+.dv-pop { position: relative; }
+.dv-pop > summary { list-style: none; cursor: pointer; }
+.dv-pop > summary::-webkit-details-marker { display: none; }
+.dv-pop-body { position: absolute; right: 0; top: calc(100% + .35rem); z-index: 30; min-width: 13rem; background: #fff; border: 1px solid #dfe5dc; border-radius: .75rem; box-shadow: 0 14px 34px rgba(20, 28, 20, .16); padding: .5rem; display: flex; flex-direction: column; gap: .15rem; }
+.dv-pop-wide { width: 22rem; max-width: 90vw; padding: 1rem; gap: 1rem; }
+.dv-menu-item { display: flex; align-items: center; gap: .5rem; width: 100%; text-align: left; border-radius: .5rem; padding: .45rem .6rem; font-size: .8125rem; color: #202820; background: transparent; border: 0; cursor: pointer; }
+.dv-menu-item:hover:not(:disabled) { background: #eef5ec; }
+.dv-menu-item:disabled { color: #a5ada4; cursor: default; }
+.dv-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .75rem 1rem; background: #fff; border: 1px solid #dfe5dc; border-radius: .875rem; padding: .75rem 1rem; }
+.dv-field { display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
+.dv-field label { font-size: .72rem; color: #5c665c; }
+.dv-field .dv-input { width: 14rem; max-width: 100%; }
+.dv-field input[type=date] { width: 9.5rem; }
+.dv-field-actions { flex-direction: row; align-items: center; gap: .5rem; }
+.dv-filter-hint { flex-basis: 100%; margin: 0; font-size: .72rem; color: #5c665c; }
+.dv-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .875rem; }
+.dv-kpi { position: relative; background: #fff; border: 1px solid #dfe5dc; border-radius: .875rem; padding: .8rem 1rem .85rem 1.15rem; overflow: visible; }
+.dv-kpi::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; border-radius: .875rem 0 0 .875rem; background: #4c9a3b; }
+.dv-kpi[data-state]:not([data-state="ok"]):not([data-state=""])::before { background: #e8731c; }
+.dv-kpi-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.dv-kpi-title { font-size: .78rem; color: #5c665c; }
+.dv-kpi-body { display: flex; flex-direction: column; gap: .15rem; margin-top: .25rem; }
+.dv-kpi-value { font-size: 1.65rem; font-weight: 700; letter-spacing: -.01em; line-height: 1.2; color: #202820; font-variant-numeric: tabular-nums; }
+.dv-kpi-cap, .dv-kpi-extra, .dv-kpi-note { font-size: .75rem; color: #5c665c; }
+.dv-kpi-note { color: #7a3b06; font-size: .8rem; line-height: 1.4; }
+.dv-more { display: inline-grid; place-items: center; width: 1.75rem; height: 1.75rem; border: 1px solid #dfe5dc; border-radius: .5rem; background: #fff; color: #5c665c; font-weight: 800; letter-spacing: .06em; cursor: pointer; line-height: 1; }
+.dv-more:hover { background: #f6f8f5; }
+.dv-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: .875rem; }
+.dv-span-4 { grid-column: span 4; } .dv-span-6 { grid-column: span 6; } .dv-span-8 { grid-column: span 8; } .dv-span-12 { grid-column: span 12; }
+.dv-card { background: #fff; border: 1px solid #dfe5dc; border-radius: .875rem; padding: .85rem 1rem .7rem; display: flex; flex-direction: column; min-width: 0; }
+.dv-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem; margin-bottom: .5rem; }
+.dv-card-title { margin: 0; font-size: 1rem; font-weight: 650; color: #202820; line-height: 1.3; }
+.dv-card-sub { margin: .15rem 0 0; font-size: .75rem; color: #5c665c; }
+.dv-skip { color: #7a3b06; }
+.dv-card-tools { display: flex; align-items: center; gap: .4rem; flex: none; }
+.dv-mini { display: inline-flex; border: 1px solid #dfe5dc; border-radius: .5rem; overflow: hidden; }
+.dv-mini button { padding: .25rem .6rem; font-size: .75rem; color: #5c665c; background: #fff; border: 0; cursor: pointer; }
+.dv-mini button.is-on { background: #eef5ec; color: #2f6f2a; font-weight: 600; }
+.dv-card-body { flex: 1; min-width: 0; }
+.dv-card-body .ai-widget { border: 0; box-shadow: none; padding: 0; background: transparent; }
+.dv-card-body .ai-widget-title, .dv-card-body .ai-widget > h3:first-child { font-size: .8rem; font-weight: 500; color: #5c665c; }
+.dv-state { margin: 0; font-size: .875rem; line-height: 1.5; color: #384238; background: #f6f8f5; border-radius: .625rem; padding: .75rem .9rem; }
+.dv-card-foot { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .9rem; margin-top: .55rem; padding-top: .5rem; border-top: 1px dashed #dfe5dc; font-size: .75rem; color: #5c665c; }
+.dv-how, .dv-warn { background: transparent; border: 0; padding: 0; font-size: .75rem; cursor: pointer; }
+.dv-how { color: #5c665c; } .dv-how:hover { color: #2f6f2a; text-decoration: underline; }
+.dv-warn { color: #b45309; font-weight: 600; } .dv-warn:hover { text-decoration: underline; }
+.dv-foot-rows { margin-left: auto; }
+.dv-method, .dv-own-notes { flex-basis: 100%; margin: .15rem 0 0; line-height: 1.5; }
+.dv-own-notes p { margin: .2rem 0; color: #7a3b06; }
+.dv-notes { background: #fff; border: 1px solid #dfe5dc; border-radius: .875rem; padding: .7rem 1rem; }
+.dv-notes > summary { display: flex; justify-content: space-between; gap: 1rem; cursor: pointer; font-weight: 600; font-size: .9rem; list-style: none; }
+.dv-notes > summary::-webkit-details-marker { display: none; }
+.dv-notes ul { margin: .6rem 0 .1rem 1.1rem; padding: 0; color: #5c665c; font-size: .8125rem; line-height: 1.6; list-style: disc; }
+.dv-add { display: flex; align-items: center; justify-content: center; gap: .5rem; width: 100%; border: 2px dashed #cfd8cb; background: transparent; border-radius: .875rem; padding: 1.1rem; color: #5c665c; font-weight: 600; cursor: pointer; }
+.dv-add:hover { background: #eef5ec; color: #2f6f2a; border-color: #4c9a3b; }
+.dv-dialog { width: min(44rem, 94vw); border: 0; border-radius: 1rem; padding: 1.25rem; box-shadow: 0 24px 60px rgba(20, 28, 20, .3); }
+.dv-dialog::backdrop { background: rgba(20, 28, 20, .45); }
+@media (max-width: 960px) { .dv-span-4, .dv-span-6, .dv-span-8, .dv-span-12 { grid-column: span 12; } }
+@media (max-width: 640px) { .dv-actions { width: 100%; } .dv-field .dv-input { width: 100%; } .dv-field { flex: 1 1 100%; } }
+
+/* Внутри карточки дашборда: без собственных меню и переключения страниц виджета — у карточки есть своё «⋯», а число строк задано виджетом. */
+.dv-card-body .ai-widget-tools, .dv-card-body .ai-widget-toolbar, .dv-card-body .ai-table-pager { display: none !important; }
+.dv-card-body .ai-widget { margin: 0; }

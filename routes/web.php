@@ -15,6 +15,7 @@ use App\Http\Controllers\Web\ConversationController;
 use App\Http\Controllers\Web\ConversationExportController;
 use App\Http\Controllers\Web\DashboardController;
 use App\Http\Controllers\Web\DashboardsController;
+use App\Http\Controllers\Web\DashboardsExportController;
 use App\Http\Controllers\Web\DashboardsSharesController;
 use App\Http\Controllers\Web\DashboardsVersionsController;
 use App\Http\Controllers\Web\DashboardsWidgetsController;
@@ -265,6 +266,8 @@ Route::middleware(['auth', 'verified'])->prefix('dashboards')->name('dashboards.
     // Список дашбордов, куда можно добавить виджет, и само добавление спецификации виджета из чата.
     Route::get('/options', [DashboardsController::class, 'options'])->name('options');
     Route::post('/widgets', [DashboardsWidgetsController::class, 'save'])->name('widgets.save');
+    // Сборка дашборда по описанию: модель предлагает, код проверяет каждый виджет. Дорогая операция — предел по пользователю.
+    Route::post('/design', [DashboardsController::class, 'design'])->middleware('throttle:10,1,dashboard-design')->name('design');
 
     Route::get('/{dashboard}', [DashboardsController::class, 'show'])->whereNumber('dashboard')->name('show');
     Route::patch('/{dashboard}', [DashboardsController::class, 'update'])->whereNumber('dashboard')->name('update');
@@ -287,6 +290,16 @@ Route::middleware(['auth', 'verified'])->prefix('dashboards')->name('dashboards.
     Route::post('/{dashboard}/widgets/{index}/move', [DashboardsWidgetsController::class, 'move'])
         ->whereNumber(['dashboard', 'index'])
         ->name('widgets.move');
+
+    // Выгрузка: числа считаются заново по правам смотрящего. Каждая выгрузка — расчёт в витрину, поэтому предел по пользователю.
+    Route::get('/{dashboard}/export', [DashboardsExportController::class, 'dashboard'])
+        ->middleware('throttle:6,1,dashboard-export')
+        ->whereNumber('dashboard')
+        ->name('export');
+    Route::get('/{dashboard}/widgets/{index}/export', [DashboardsExportController::class, 'widget'])
+        ->middleware('throttle:30,1,dashboard-export-widget')
+        ->whereNumber(['dashboard', 'index'])
+        ->name('widgets.export');
 
     Route::post('/{dashboard}/shares', [DashboardsSharesController::class, 'store'])->whereNumber('dashboard')->name('shares.store');
     Route::delete('/{dashboard}/shares/{share}', [DashboardsSharesController::class, 'destroy'])

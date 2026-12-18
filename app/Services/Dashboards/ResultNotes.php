@@ -78,6 +78,20 @@ final class ResultNotes
             $stale = true;
         }
 
+        // Проверки качества данных реестра: «себестоимость не заведена в 11,5 % выручки, маржа завышена», «остаток виртуальный».
+        // Без них маржа и наценка читались бы как безоговорочные, хотя чат такие оговорки называет.
+        foreach ((array) ($data['data_checks'] ?? []) as $check) {
+            if (! is_array($check) || ($check['status'] ?? 'pass') === 'pass') {
+                continue;
+            }
+
+            $detail = is_string($check['detail'] ?? null) ? trim($check['detail']) : '';
+
+            if ($detail !== '' && ! in_array($detail, $notes, true)) {
+                $notes[] = $detail;
+            }
+        }
+
         return ['notes' => $notes, 'stale' => $stale, 'last_date' => $lastDate, 'scope_limited' => $scopeLimited];
     }
 

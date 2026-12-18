@@ -223,6 +223,12 @@ final class WidgetBuilder
             $widgets = array_slice([...$headline, ...array_filter($widgets, static fn (array $widget): bool => ($widget['type'] ?? null) !== 'empty')], 0, max($this->limitFor($question), count($headline) + 1));
         }
 
+        // У каждого ответа по данным есть хотя бы один виджет: панель не бывает пустой, даже когда строк нет или
+        // название не найдено. Прежде «данных нет» и «такого магазина нет» отвечались одним текстом без панели.
+        if ($widgets === []) {
+            $widgets = $this->fallbackWidgets($toolCalls);
+        }
+
         $this->reportUntranslated($widgets);
 
         // Знак валюты едет вместе с каждым виджетом: клиент его не знает и
@@ -241,6 +247,60 @@ final class WidgetBuilder
                 + (isset($widget['labels'], $widget['datasets']) ? ['max_slices' => RequestedChartType::MAX_SLICES, 'max_rows' => self::CHART_MAX_ROWS] : []),
             $widgets,
         );
+    }
+
+    /**
+     * Виджет для ответа, по которому ни один разбор панели ничего не построил.
+     *
+     * Строки есть — таблица этих строк; строк нет — карточка «данных нет» словами, без нулей. Отказы, уточнения и сбои
+     * источника сюда не попадают: вызов без успешного результата панели не получает.
+     *
+     * @param  array<int, ToolCall>  $toolCalls
+     * @return list<array<string, mixed>>
+     */
+    private function fallbackWidgets(array $toolCalls): array
+    {
+        $call = null;
+
+        foreach (array_reverse($toolCalls) as $candidate) {
+            if (($candidate->result['success'] ?? false) === true && is_array($candidate->result['data'] ?? null)
+                && in_array($candidate->name, ['run_pivot_query', 'show_receipt', 'analyze_average_check', 'basket_analysis', 'analyze_trend', 'explain_change'], true)) {
+                $call = $candidate;
+
+                break;
+            }
+        }
+
+        if ($call === null) {
+            return [];
+        }
+
+        $data = $call->result['data'];
+        $rows = array_values(array_filter((array) ($data['rows'] ?? []), 'is_array'));
+        $hasNumber = array_filter($rows, static fn (array $row): bool => array_filter($row, 'is_numeric') !== []) !== [];
+
+        // Строки без единого числа таблицей не показываются: число не выдумывается, а пустые ячейки читались бы как нули.
+        if ($rows !== [] && $hasNumber) {
+            $columns = array_slice(array_keys($rows[0]), 0, 6);
+
+            return [[
+                'type' => 'table',
+                'title' => 'Результат запроса',
+                'columns' => $columns,
+                'column_titles' => array_combine($columns, array_map(static fn (string $name): string => Measures::title($name), $columns)),
+                'units' => [],
+                'rows' => array_map(static fn (array $row): array => array_map(static fn (mixed $value): mixed => is_numeric($value) ? round((float) $value, 2) : (is_scalar($value) ? (string) $value : ''), array_intersect_key($row, array_flip($columns))), array_slice($rows, 0, 20)),
+                'footer' => null,
+            ]];
+        }
+
+        $period = is_array($data['period'] ?? null) && is_string($data['period']['label'] ?? null) ? ' за '.$data['period']['label'] : '';
+
+        if (! empty($data['filter_value_not_found'])) {
+            return [['type' => 'empty', 'title' => 'Название не найдено в данных', 'caption' => 'Расчёт не выполнялся: такого значения в витрине нет. Проверьте написание названия.', 'hint' => null]];
+        }
+
+        return [['type' => 'empty', 'title' => 'Данных нет', 'caption' => 'Запрос выполнен'.$period.': подходящих строк в витрине нет. Это ответ витрины, а не ноль продаж.', 'hint' => null]];
     }
 
     /**
@@ -348,11 +408,102 @@ final class WidgetBuilder
     }
 
     /**
+     * Виджеты ответа «покажи чек»: итог, число подходящих чеков, позиции чека и крупнейшие из них.
+     *
+     * @param  array<string, mixed>  $data  `data` результата инструмента show_receipt
+     * @return list<array<string, mixed>>
+     */
+    private function receiptWidgets(array $data): array
+    {
+        $unit = Currency::connected() ?? '';
+        $matched = (int) ($data['matched_receipts'] ?? 0);
+
+        if (($data['found'] ?? false) !== true || ($data['receipts'] ?? []) === []) {
+            return [['type' => 'kpi', 'title' => 'Подходящих чеков', 'caption' => 'за выбранный период', 'value' => 0]];
+        }
+
+        $receipt = $data['receipts'][0];
+        $lines = array_values((array) ($receipt['lines'] ?? []));
+        $several = count($data['receipts']) > 1;
+
+        // Одна карточка — один чек. Когда чеков несколько (рейтинг «топ 5»), «Сумма чека» была бы суммой только первого,
+        // поэтому показывается сколько чеков выведено и сумма всех показанных, а чеки сравниваются списком.
+        $widgets = $several
+            ? [
+                ['type' => 'kpi', 'title' => 'Чеков показано', 'caption' => 'из подходящих за период', 'value' => count($data['receipts'])],
+                ['type' => 'kpi', 'title' => 'Подходящих чеков', 'caption' => 'за выбранный период', 'value' => $matched],
+                ['type' => 'kpi', 'title' => 'Сумма показанных чеков', 'caption' => 'сумма итогов этих чеков', 'value' => round(array_sum(array_map(static fn (array $row): float => (float) $row['total'], $data['receipts'])), 2), 'unit' => $unit],
+            ]
+            : [
+                ['type' => 'kpi', 'title' => 'Сумма чека', 'caption' => 'Чек '.$receipt['document_id'].' · '.$receipt['store'], 'value' => $receipt['total'], 'unit' => $unit],
+                ['type' => 'kpi', 'title' => 'Подходящих чеков', 'caption' => 'за выбранный период', 'value' => $matched],
+            ];
+
+        if ($several) {
+            $widgets[] = [
+                'type' => 'top-list',
+                'title' => 'Чеки по сумме',
+                'items' => array_map(static fn (array $row): array => ['label' => (string) $row['date'].' · '.$row['store'].' · '.$row['document_id'], 'value' => (float) $row['total']], array_values($data['receipts'])),
+            ];
+        }
+
+        if ($lines !== []) {
+            $widgets[] = [
+                'type' => 'table',
+                'title' => ($several ? 'Состав первого чека ('.$receipt['document_id'].'): позиций ' : 'Состав чека: позиций ').(int) $receipt['products_total'].($receipt['products_total'] > $receipt['products_shown'] ? ' (показаны первые '.(int) $receipt['products_shown'].')' : ''),
+                'columns' => ['position', 'product', 'quantity', 'unit_price', 'revenue'],
+                'column_titles' => ['position' => '№', 'product' => 'Товар', 'quantity' => 'Количество, ед.', 'unit_price' => 'Цена за ед. (расчётная)', 'revenue' => 'Сумма'],
+                'units' => ['unit_price' => 'money', 'revenue' => 'money'],
+                'rows' => array_map(static fn (array $line, int $index): array => [
+                    'position' => $index + 1,
+                    'product' => (string) $line['product'],
+                    'quantity' => (float) $line['quantity'],
+                    'unit_price' => $line['unit_price'],
+                    'revenue' => (float) $line['revenue'],
+                ], $lines, array_keys($lines)),
+                'footer' => null,
+            ];
+
+            $widgets[] = [
+                'type' => 'top-list',
+                'title' => $several ? 'Крупнейшие позиции первого чека' : 'Крупнейшие позиции чека',
+                'items' => array_map(static fn (array $line): array => ['label' => (string) $line['product'], 'value' => (float) $line['revenue']], array_slice($lines, 0, self::TOP_LIMIT)),
+            ];
+        }
+
+        if (count($data['receipts']) > 1) {
+            $widgets[] = [
+                'type' => 'table',
+                'title' => 'Подходящие чеки',
+                'columns' => ['document_id', 'date', 'store', 'positions', 'total'],
+                'column_titles' => ['document_id' => 'Чек', 'date' => 'Дата', 'store' => 'Магазин', 'positions' => 'Позиций', 'total' => 'Сумма'],
+                'units' => ['total' => 'money'],
+                'rows' => array_map(static fn (array $row): array => [
+                    'document_id' => (string) $row['document_id'],
+                    'date' => (string) $row['date'],
+                    'store' => (string) $row['store'],
+                    'positions' => (int) $row['products_total'],
+                    'total' => (float) $row['total'],
+                ], array_values($data['receipts'])),
+                'footer' => null,
+            ];
+        }
+
+        return $widgets;
+    }
+
+    /**
      * @param  array<int, ToolCall>  $toolCalls
      * @return array<int, array<string, mixed>>
      */
     private function assemble(array $toolCalls, int $limit, ?string $requestedType = null, ?string $question = null): array
     {
+        // Показ чека: сумма и число подходящих чеков карточками, позиции чека таблицей и лидеры по сумме. Прежде у ответа
+        // «покажи чек» виджетов не было вовсе.
+        if (count($toolCalls) === 1 && ($toolCalls[0]->name ?? null) === 'show_receipt' && ($toolCalls[0]->result['success'] ?? false)) {
+            return $this->receiptWidgets($toolCalls[0]->result['data'] ?? []);
+        }
+
         if (count($toolCalls) === 1 && ($toolCalls[0]->name ?? null) === 'describe_data' && ($toolCalls[0]->result['success'] ?? false)) {
             $data = $toolCalls[0]->result['data'] ?? [];
             $dimension = $data['dimension'] ?? null;

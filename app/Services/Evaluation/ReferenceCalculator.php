@@ -124,7 +124,11 @@ final class ReferenceCalculator
         $tail = '';
 
         if ($group !== null) {
-            $label = $this->labelExpression((string) $group);
+            // Несколько разрезов через запятую — одно сочетание: «магазин / категория».
+            $parts = array_map('trim', explode(',', (string) $group));
+            $label = count($parts) > 1
+                ? 'concat('.implode(", ' / ', ", array_map(fn (string $part): string => 'toString('.$this->labelExpression($part).')', $parts)).')'
+                : $this->labelExpression((string) $group);
             $select = $label.' AS label, '.($group === 'sku' ? 'any(product_name) AS name, ' : '').$select;
             $tail = ' GROUP BY label';
             $direction = strtoupper((string) ($spec['order'] ?? '')) === 'ASC' ? 'ASC' : 'DESC';

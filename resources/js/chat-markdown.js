@@ -31,7 +31,9 @@ const escapeHtml = (value) => String(value)
 const inlineMarkdown = (value) => value
     .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
     .replace(/\*(?!\s)([^*\n]+?)(?<!\s)\*/g, '<em>$1</em>')
-    .replace(/`([^`]+)`/g, '<code>$1</code>');
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    // Ссылка допускается только на свой дашборд (/dashboards/<число>): адрес из такого шаблона нельзя превратить в чужой.
+    .replace(/\[([^\]\n]+)\]\((\/dashboards\/\d+)\)/g, '<a class="chat-link" href="$2" target="_blank" rel="noopener">$1</a>');
 
 /** Строка таблицы: начинается с вертикальной черты и что-то в себе несёт. */
 const isTableRow = (line) => typeof line === 'string' && /^\s*\|.*\S/.test(line);
@@ -100,7 +102,13 @@ function renderMarkdown(value) {
     const stash = (block) => `${MARK_OPEN}${blocks.push(block) - 1}${MARK_CLOSE}`;
 
     let html = escapeHtml(String(value).replace(/[\uE000\uE001]/g, ''))
-        .replace(/```(?:[a-z0-9_-]+)?\n?([\s\S]*?)```/gi, (_, code) => stash(`<pre><code>${code.trim()}</code></pre>`));
+        .replace(/```([a-z0-9_-]+)?\n?([\s\S]*?)```/gi, (_, language, code) => (
+            // Блок «receipt» — кассовая лента: пробелы в начале строк (выравнивание по ширине) остаются,
+            // обычный код обрезается как прежде.
+            language === 'receipt'
+                ? stash(`<pre class="chat-receipt"><code>${code.replace(/^\n+|\s+$/g, '')}</code></pre>`)
+                : stash(`<pre><code>${code.trim()}</code></pre>`)
+        ));
 
     html = renderTables(html, stash)
         .replace(/^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/gm, () => stash('<hr>'))

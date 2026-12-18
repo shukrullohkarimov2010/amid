@@ -11,14 +11,16 @@ use App\Models\User;
  *
  * Форма не принимает произвольный JSON: из простых полей собирается тот же вид, что хранит версия дашборда, и
  * проходит ту же проверку (WidgetSpec). Показатель выбирается только из тех, что открыты роли пользователя.
- * Названия магазина и категории проверяются при каждом расчёте самим инструментом (с поправкой опечаток); найти их
- * в данных он не смог бы — результат будет «запрос больше не подходит», а не ноль.
+ * Названия магазина и категории разрешаются по данным при составлении запроса (FilterNames): «магазин 5» становится
+ * записью витрины, а несуществующее или неоднозначное название отклоняется сразу, с подсказкой. Инструмент сверяет
+ * отбор ещё раз при каждом расчёте.
  */
 final class QuerySpecBuilder
 {
     public function __construct(
         private readonly WidgetSpec $specs,
         private readonly MeasureCatalog $catalog,
+        private readonly FilterNames $names,
     ) {}
 
     /**
@@ -67,7 +69,10 @@ final class QuerySpecBuilder
             $value = $input[$field] ?? null;
 
             if (is_string($value) && trim($value) !== '') {
-                $filters[] = ['column' => $column, 'operator' => 'eq', 'value' => trim($value)];
+                // Название приводится к записи данных сразу: «магазин 5» → «Магазин Амид- 5 (19 мкр.)», а несуществующее
+                // и неоднозначное отклоняются здесь, а не при первом расчёте.
+                $resolved = $field === 'store' ? $this->names->store($value) : $this->names->category($value);
+                $filters[] = ['column' => $column, 'operator' => 'eq', 'value' => $resolved];
             }
         }
 

@@ -1115,6 +1115,55 @@ final class SubjectResolver
      * пользователю как он его написал, для сообщения об ошибке.
      */
     /**
+     * Есть ли в названных категориях наименование со всеми этими основами: null — витрина недоступна или проверять нечем.
+     *
+     * @param  list<string>  $categories
+     * @param  list<string>  $words
+     */
+    public function nameExistsInCategories(array $categories, array $words): ?bool
+    {
+        $words = array_values(array_filter(array_map(static fn (string $word): string => mb_strtolower(trim($word)), $words), static fn (string $word): bool => $word !== ''));
+
+        if ($categories === [] || $words === []) {
+            return null;
+        }
+
+        try {
+            return $this->assortment->countNamesInCategories($categories, $words) > 0;
+        } catch (DataSourceUnavailableException) {
+            return null;
+        }
+    }
+
+    /**
+     * Названия категорий и магазинов, в которых есть цифра («Творог жирность до 5,4%», «Амид-14»), в нижнем регистре.
+     *
+     * Нужны разбору порогов: цифра внутри названия не граница значения, а часть имени. Справочник недоступен — пусто.
+     *
+     * @return list<string>
+     */
+    public function namesWithDigits(): array
+    {
+        try {
+            $names = [...$this->assortment->categories(), ...$this->assortment->warehouses()];
+        } catch (DataSourceUnavailableException) {
+            return [];
+        }
+
+        $found = [];
+
+        foreach ($names as $name) {
+            if (is_string($name) && preg_match('/\d/u', $name) === 1 && mb_strlen($name) >= 6) {
+                $found[] = mb_strtolower(str_replace('ё', 'е', $name));
+            }
+        }
+
+        usort($found, static fn (string $a, string $b): int => mb_strlen($b) <=> mb_strlen($a));
+
+        return $found;
+    }
+
+    /**
      * Встречается ли текст целиком в наименованиях витрины. null — витрина недоступна.
      *
      * Нужен для названий с цифрой («Тест-1»): разбор отбрасывает цифру, и «Тест-1» принимался

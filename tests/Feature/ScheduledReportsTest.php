@@ -10,6 +10,7 @@ use App\Models\ScheduledReportRun;
 use App\Models\User;
 use App\Services\Alerts\ReportRunner;
 use App\Services\Alerts\ScheduleSlots;
+use App\Services\Dashboards\DashboardExporter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Mail;
@@ -76,6 +77,21 @@ final class ScheduledReportsTest extends TestCase
 
     // ---------------------------------------------------------------- запуск и письмо
 
+    public function test_the_report_mail_carries_the_same_rows_as_a_csv_attachment_with_real_numbers(): void
+    {
+        $owner = $this->userWithRole('admin');
+        $run = $this->app->make(ReportRunner::class)->run($this->report($owner, ['name' => 'Выручка по категориям']));
+
+        $mail = new ScheduledReportMail($run->load('report'));
+        $attachments = $mail->attachments();
+
+        $this->assertCount(1, $attachments);
+        $csv = (string) app(DashboardExporter::class)->csv((array) $run->result['export']);
+        $this->assertStringContainsString('Молочка;1000', $csv);
+        $this->assertStringContainsString('Итого;1600', $csv);
+        $this->assertSame(1, substr_count($mail->render(), 'Молочка'), 'Таблица в теле письма осталась.');
+    }
+
     public function test_a_run_stores_the_table_sends_the_mail_to_the_owner_and_marks_the_report_done(): void
     {
         $owner = $this->userWithRole('marketer');
@@ -111,7 +127,7 @@ final class ScheduledReportsTest extends TestCase
         $this->assertStringContainsString('1 000,00', $html);
         $this->assertStringContainsString('Итого', $html);
         $this->assertStringContainsString('Как получено', $html);
-        $this->assertSame([], $mail->attachments());
+        $this->assertCount(1, $mail->attachments(), 'Вложение CSV с теми же строками.');
         $this->assertSame('Отчёт: Утренняя выручка', $mail->envelope()->subject);
     }
 
@@ -130,6 +146,43 @@ final class ScheduledReportsTest extends TestCase
 
         $this->assertStringContainsString('Сформирован 18.12.2026 14:03', $html);
         $this->assertStringNotContainsString('Сформирован 18.12.2026 09:03', $html);
+    }
+
+    /**
+     * Найдено по снимку страницы: строка «Итого» стояла вне разметки таблицы (без отступов, значения не под своими
+     * столбцами), а у единственной строки итог просто повторял её.
+     */
+    public function test_the_report_page_uses_one_table_layout_and_shows_totals_only_for_several_rows(): void
+    {
+        $owner = $this->userWithRole('marketer');
+        $report = $this->report($owner);
+
+        $this->actingAs($owner)->get(route('alerts.reports.show', $report));
+        $this->app->make(ReportRunner::class)->run($report);
+
+        $many = $this->actingAs($owner)->get(route('alerts.reports.show', $report))->assertOk();
+        $many->assertSee('<table class="dt">', false)->assertSee('<tfoot>', false)->assertSee('Итого');
+
+        $this->useTool(static fn (): array => ScriptedPivotTool::byCategory([['category' => 'Молочка', 'revenue' => 1000.0, 'share_percent' => 100.0]]));
+        $report->runs()->delete();
+        $this->app->make(ReportRunner::class)->run($report->fresh());
+
+        $this->actingAs($owner)->get(route('alerts.reports.show', $report))->assertOk()->assertDontSee('<tfoot>', false);
+    }
+
+    public function test_a_data_quality_caveat_of_the_result_reaches_the_report_notes(): void
+    {
+        $owner = $this->userWithRole('marketer');
+        $this->useTool(static fn (): array => ScriptedPivotTool::byCategory(null, ['data_checks' => [
+            ['id' => 'zero_cost', 'status' => 'warn', 'handled' => 'flagged', 'detail' => 'Себестоимость не заведена в строках с 11,5 % выручки: маржа завышена.', 'affects' => ['margin']],
+            ['id' => 'virtual_stock', 'status' => 'pass', 'handled' => 'none', 'detail' => 'Виртуальных остатков нет.', 'affects' => []],
+        ]]));
+
+        $run = $this->app->make(ReportRunner::class)->run($this->report($owner));
+        $notes = (array) ($run->result['notes'] ?? []);
+
+        $this->assertContains('Себестоимость не заведена в строках с 11,5 % выручки: маржа завышена.', $notes);
+        $this->assertNotContains('Виртуальных остатков нет.', $notes);
     }
 
     public function test_a_large_result_is_capped_in_the_snapshot_and_the_mail_says_so(): void

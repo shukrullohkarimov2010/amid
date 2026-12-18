@@ -125,6 +125,28 @@ final class FilterValueNotFoundTest extends TestCase
         $this->assertStringContainsString("category = '{$canonical}'", implode("\n", $this->queries));
     }
 
+    /**
+     * Найдено живым чатом: модель передала магазин «34мкр», в данных «Магазин Амид-12 (34 мкр.)», и ответ гласил «Расчёт не
+     * выполнялся: значения «34мкр» в данных нет». Однозначное название приводится к записи данных; двусмысленное не угадывается.
+     */
+    public function test_a_store_written_glued_or_loosely_is_resolved_when_it_is_unambiguous(): void
+    {
+        $stores = ['Магазин Амид-12 (34 мкр.)', 'Магазин Амид-13 (8 мкр.)', 'Магазин Амид-17 (8мкр-Миёна)', 'Магазин Амид- 8 (Спутник)'];
+        $this->fakeClickHouse(['warehouse' => $stores]);
+
+        $data = $this->callTool([['column' => 'warehouse', 'operator' => 'eq', 'value' => '34мкр']]);
+
+        $this->assertArrayNotHasKey('filters_not_found', $data);
+        $this->assertSame('Магазин Амид-12 (34 мкр.)', $data['filter_resolutions'][0]['resolved'] ?? null);
+        $this->assertStringContainsString("warehouse = 'Магазин Амид-12 (34 мкр.)'", implode("\n", $this->queries));
+        $this->assertTrue($this->aggregateWasRun());
+
+        $this->queries = [];
+        $ambiguous = $this->callTool([['column' => 'warehouse', 'operator' => 'eq', 'value' => '8мкр']]);
+
+        $this->assertArrayHasKey('filters_not_found', $ambiguous, 'два магазина на 8 мкр.: название не угадывается');
+    }
+
     public function test_yo_and_ye_are_the_same_letter(): void
     {
         $this->fakeClickHouse(['warehouse' => ['Гипермаркет Орёл Новый']]);

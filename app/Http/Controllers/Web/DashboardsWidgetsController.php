@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Web;
 
+use App\Exceptions\UnknownFilterNameException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\DashboardWidgetSaveRequest;
 use App\Http\Requests\DashboardWidgetStoreRequest;
@@ -12,8 +13,10 @@ use App\Models\DashboardVersion;
 use App\Models\User;
 use App\Services\Dashboards\DashboardVersioner;
 use App\Services\Dashboards\DashboardWidgetRenderer;
+use App\Services\Dashboards\PageFilters;
 use App\Services\Dashboards\QuerySpecBuilder;
 use App\Services\Dashboards\SpecOutcome;
+use App\Services\Dashboards\WidgetSpec;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -35,6 +38,7 @@ final class DashboardsWidgetsController extends Controller
         private readonly DashboardVersioner $versioner,
         private readonly DashboardWidgetRenderer $renderer,
         private readonly QuerySpecBuilder $specs,
+        private readonly PageFilters $pageFilters,
     ) {}
 
     /**
@@ -55,8 +59,18 @@ final class DashboardsWidgetsController extends Controller
             return response()->json(['message' => 'Такого виджета в дашборде нет.'], 404);
         }
 
+        // Фильтры страницы (период, магазин, категория) накладываются на спецификацию перед расчётом и ничего не сохраняют.
         try {
-            $card = $this->renderer->render($widgets[$index], $user, $index);
+            $filters = $this->pageFilters->parse($request->query());
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        $filtered = $this->pageFilters->apply($widgets[$index], $filters);
+
+        try {
+            $card = $this->renderer->render($filtered['spec'], $user, $index);
+            $card['page_filters'] = ['applied' => $filtered['applied'], 'skipped' => $filtered['skipped']];
         } catch (\Throwable $e) {
             Log::error('Dashboard widget render failed', ['dashboard_id' => $dashboard->getKey(), 'index' => $index, 'error' => $e->getMessage()]);
 
@@ -86,7 +100,7 @@ final class DashboardsWidgetsController extends Controller
             $spec = $this->specs->build($request->validated(), $user);
             $this->versioner->addWidget($dashboard, $spec, $user);
         } catch (\InvalidArgumentException $e) {
-            throw ValidationException::withMessages(['widget' => $e->getMessage()]);
+            throw ValidationException::withMessages([$e instanceof UnknownFilterNameException ? $e->field : 'widget' => $e->getMessage()]);
         }
 
         return redirect()->route('dashboards.show', $dashboard)->with('toast', 'Виджет добавлен: создана новая версия дашборда.');
@@ -135,6 +149,8 @@ final class DashboardsWidgetsController extends Controller
         /** @var User $user */
         $user = $request->user();
         $data = $request->validated();
+        // План из чата несёт пометки вида ответа (период по умолчанию, перечень строкой): к числам они отношения не имеют.
+        $data['widget']['arguments'] = WidgetSpec::withoutPresentationFlags((array) $data['widget']['arguments']);
 
         try {
             if (! empty($data['dashboard_id'])) {
@@ -150,7 +166,7 @@ final class DashboardsWidgetsController extends Controller
         }
 
         return response()->json([
-            'dashboard' => ['id' => $dashboard->getKey(), 'title' => $dashboard->title, 'url' => route('dashboards.show', $dashboard)],
+            'dashboard' => ['id' => $dashboard->getKey(), 'title' => $dashboard->title, 'url' => route('dashboards.show', $dashboard, false)],
             'version' => $version?->number,
             'widgets_count' => count((array) ($version?->widgets ?? [])),
         ], 201);

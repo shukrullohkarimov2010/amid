@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Web;
 
+use App\Exceptions\UnknownFilterNameException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\AlertRuleStoreRequest;
 use App\Models\AlertRule;
@@ -65,7 +66,7 @@ final class AlertsRulesController extends Controller
                 'title' => $data['name'],
             ], $user);
         } catch (\InvalidArgumentException $e) {
-            throw ValidationException::withMessages(['measure' => $e->getMessage()]);
+            throw ValidationException::withMessages([$e instanceof UnknownFilterNameException ? $e->field : 'measure' => $e->getMessage()]);
         }
 
         [, $measure] = $this->catalog->parse($data['measure']);

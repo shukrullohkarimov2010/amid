@@ -349,7 +349,6 @@ final class WarehouseResolver
         if ($this->stores !== null && preg_match('/[«“"]|\b(?:магазин|склад|филиал|точк|гипермаркет|супермаркет|экспресс)/u', $q)) {
             $warehouses = array_unique([...$warehouses, ...$this->explicitStoreNames($q, $this->stores->stores())]);
         }
-        $words = self::questionWords($q);
         $mentionsAPlace = preg_match('/(?<![\p{L}])(?:склад|магазин|гипермаркет|рц|точк|филиал|подразделен)\p{L}*/u', $q) === 1;
 
         /** @var array<int, string> $found позиция в вопросе => название */
@@ -363,13 +362,22 @@ final class WarehouseResolver
         // магазина считался вместе с остатком распределительного центра — 18,8 млн вместо 243 тыс.
         $covered = [];
 
+        // Текст, занятый полным названием, остальным способам поиска не принадлежит: в «кроме Амид-19 (Ф5 ДушанбеЦУМ) и Амид-17
+        // (8мкр-Миёна)» числа «19», «5» и «мкр» из этих названий складывались в третий магазин «Амид- 5 (19 мкр.)», и его
+        // выручка выпадала из итога (96,1 млн вместо 104,5 млн). Название заменяется словами-пустышками того же числа:
+        // порядок слов в вопросе не сдвигается.
+        $remaining = $q;
+
         foreach ($warehouses as $name) {
             $full = mb_strtolower($name);
 
             if ($this->fullNamePosition($q, $full) !== null) {
                 array_push($covered, ...(preg_split('/[^\p{L}\d]+/u', $full, -1, PREG_SPLIT_NO_EMPTY) ?: []));
+                $remaining = $this->withoutNamedStore($remaining, $full);
             }
         }
+
+        $words = self::questionWords($remaining);
 
         foreach ($warehouses as $name) {
             $full = mb_strtolower($name);
@@ -1120,6 +1128,18 @@ final class WarehouseResolver
         }
 
         return $names;
+    }
+
+    /**
+     * Вопрос, в котором полное название магазина заменено пустыми словами того же числа.
+     */
+    private function withoutNamedStore(string $question, string $name): string
+    {
+        return (string) preg_replace_callback(
+            '/(?<![\p{L}\d])'.preg_quote($name, '/').'(?![\p{L}\d])/u',
+            static fn (array $match): string => ' '.implode(' ', array_fill(0, max(1, count(self::wordsOf($match[0]))), 'ъъъ')).' ',
+            $question,
+        );
     }
 
     private function fullNamePosition(string $question, string $name): ?int

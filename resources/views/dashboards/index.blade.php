@@ -32,6 +32,30 @@
             </form>
         </x-page.section>
 
+        <x-page.section title="Собрать по описанию" description="Опишите, что нужно увидеть. Состав предлагает модель, но каждый виджет проверяется по данным и по вашим правам; что не прошло проверку, в дашборд не попадёт — причина будет названа.">
+            <form method="POST" action="{{ route('dashboards.design') }}" class="space-y-3" x-data="{ busy: false }" @submit="busy = true">
+                @csrf
+                <div>
+                    <label for="dashboard-design" class="label">Что показать</label>
+                    <textarea id="dashboard-design" name="description" rows="3" required maxlength="800" class="input" placeholder="Например: продажи магазина 5 за месяц, топ категорий и динамика по дням">{{ old('description') }}</textarea>
+                    @error('description')
+                        <p class="mt-1 text-sm text-red-700">{{ $message }}</p>
+                    @enderror
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                    <button type="submit" class="btn-primary" :disabled="busy"><x-page.icon name="plus" class="h-4 w-4" /> <span x-text="busy ? 'Собираю и проверяю виджеты…' : 'Собрать дашборд'">Собрать дашборд</span></button>
+                    <span class="text-xs text-graphite-600">Быстрый старт:</span>
+                    @foreach ([
+                        'Продажи сети за месяц: выручка, маржа, чеки, магазины и категории',
+                        'Остатки по магазинам и категориям',
+                        'Продажи за прошлую неделю по магазинам и динамика по дням',
+                    ] as $preset)
+                        <button type="submit" name="description" value="{{ $preset }}" formnovalidate class="btn-secondary btn-sm" :disabled="busy">{{ \Illuminate\Support\Str::before($preset, ':') }}</button>
+                    @endforeach
+                </div>
+            </form>
+        </x-page.section>
+
         <x-page.section title="Мои дашборды" flush>
             @if ($mine->isEmpty())
                 <x-page.empty icon="layers" title="Своих дашбордов пока нет" text="Создайте первый выше или нажмите «Сохранить в дашборд» под виджетом в чате." class="!border-0 !bg-transparent" />

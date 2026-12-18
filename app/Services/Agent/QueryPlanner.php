@@ -71,6 +71,9 @@ final class QueryPlanner
     /** Сколько показателей помещается в один ответ, не вытесняя сам вопрос. */
     private const MAX_MEASURES = 3;
 
+    /** Сколько самых продаваемых позиций показывается в цене «товар × магазин», когда названа группа или марка. */
+    private const PRICE_PRODUCTS = 5;
+
     private const MEASURES = [
         'средний чек' => 'average_check',
         'среднего чека' => 'average_check',
@@ -638,6 +641,8 @@ final class QueryPlanner
             $plans = $this->planAllAsAsked($query, $audience, $previousQuery, $earlierQueries);
         }
 
+        $plans = $this->priceAsAColumn($plans, $query);
+
         if (count($plans) === 1 && $plans[0]->tool === 'run_pivot_query') {
             $plan = $plans[0];
             $args = $plan->arguments;
@@ -648,6 +653,16 @@ final class QueryPlanner
             }
             if (count($dimensions) === 1 && preg_match('/\bво?\s+сколько\s+раз\b/iu', $query)) {
                 $args['ratio_in_order'] = true;
+            }
+            // «Покажи все бренды и сколько стоит»: цена названа в вопросе, а таблица без неё отвечала «данных по ценам нет».
+            // Цена за единицу — средняя цена продажи (выручка ÷ количество) по каждой строке разреза.
+            if (($args['table'] ?? 'sales') === 'sales' && $dimensions !== [] && $this->asksUnitPrice($query)
+                && ! in_array('average_price', (array) ($args['measures'] ?? []), true)
+                && array_filter((array) ($args['filters'] ?? []), static fn (mixed $filter): bool => is_array($filter) && ($filter['column'] ?? null) === 'unit_price') === []) {
+                $args['measures'] = [...array_values((array) ($args['measures'] ?? [])), 'average_price'];
+                $plan = new QueryPlan($plan->tool, $args, $plan->stage, $plan->rationale,
+                    trim($plan->focus.' Цена за единицу спрошена: назови среднюю цену продажи (average_price = выручка ÷ количество) для каждой показанной позиции, это фактическая цена продажи за период, а не прайс.'),
+                    $plan->focusRow, $plan->focusRows, $plan->periodIsDeliberate);
             }
             // «Продажи» без уточнения — штуки или деньги. Порядок рейтинга задаёт первый показатель, но число второго названо
             // в тексте рядом: читатель, имевший в виду другую величину, находит свой ответ, а не только чужое число.
@@ -677,7 +692,7 @@ final class QueryPlanner
                     $args['summary_measures'] = $totals;
                 }
             }
-            if ($args !== $plan->arguments) {
+            if ($args !== $plans[0]->arguments) {
                 $plans[0] = new QueryPlan($plan->tool, $args, $plan->stage,
                     $plan->rationale, $plan->focus, $plan->focusRow, $plan->focusRows, $plan->periodIsDeliberate);
             }
@@ -2056,6 +2071,18 @@ final class QueryPlanner
 
             $clausePlans = $this->planClause($clause);
 
+            // «Маржа по категориям и по магазинам, топ 5»: часть «по магазинам, топ 5» сама показателя не называет — он общий
+            // для всей фразы. Свой план части брал показатель по умолчанию (количество) и ранжировал по нему, поэтому вторая
+            // таблица отвечала на другой вопрос. Часть, которая называет только разрез, продолжает предыдущую.
+            if ($plans !== [] && $this->isBreakdownContinuation($clause, $clausePlans, $plans[count($plans) - 1])) {
+                $continued = $this->planFollowingClause($clause, $plans[count($plans) - 1], $previousClause ?? '');
+
+                if (count($continued) === 1 && $continued[0]->tool === 'run_pivot_query') {
+                    $clausePlans = $continued;
+                    $plans = $this->withSharedTopN($plans, $continued[0], $this->explicitTopN($clause));
+                }
+            }
+
             // «…и по каким магазинам больше всего» после вопроса о продажах товара: это тот же вопрос в разрезе магазинов, а не
             // справочник магазинов по площади. Свойств магазина (площадь, город, формат) в части нет — значит, это разрез.
             if ($plans !== [] && count($clausePlans) === 1 && $clausePlans[0]->tool === 'store_directory'
@@ -2480,6 +2507,54 @@ final class QueryPlanner
     }
 
     /**
+     * «Топ N» в конце фразы «маржа по категориям и по магазинам, топ 5» относится ко всем её частям-разрезам.
+     *
+     * Первая часть строилась со списком в сто строк и пересказывалась крайними значениями, а топ-5 получала только вторая:
+     * числа второго и третьего места первой таблицы в ответе не назывались. Предыдущие части того же показателя, которым
+     * лимит не задан, получают то же число позиций.
+     *
+     * @param  list<QueryPlan>  $plans
+     * @return list<QueryPlan>
+     */
+    private function withSharedTopN(array $plans, QueryPlan $continued, ?int $top): array
+    {
+        if ($top === null) {
+            return $plans;
+        }
+
+        return array_map(function (QueryPlan $plan) use ($continued, $top): QueryPlan {
+            $sameFamily = $plan->tool === 'run_pivot_query'
+                && ($plan->arguments['measures'] ?? null) === ($continued->arguments['measures'] ?? [])
+                && ($plan->arguments['limit'] ?? 0) >= self::CLOSED_LIST_LIMIT;
+
+            return $sameFamily ? new QueryPlan(
+                tool: $plan->tool,
+                arguments: [...$plan->arguments, 'limit' => $top],
+                stage: $plan->stage,
+                rationale: $plan->rationale,
+                focus: $plan->focus,
+                periodIsDeliberate: $plan->periodIsDeliberate,
+            ) : $plan;
+        }, $plans);
+    }
+
+    /**
+     * Часть фразы «…и по магазинам, топ 5»: называет только разрез (и, может быть, число позиций) и продолжает прошлый расчёт.
+     *
+     * @param  list<QueryPlan>  $ownPlans  то, что часть построила сама
+     */
+    private function isBreakdownContinuation(string $clause, array $ownPlans, QueryPlan $previous): bool
+    {
+        return $previous->tool === 'run_pivot_query'
+            && ($previous->arguments['table'] ?? null) === null
+            && count($ownPlans) === 1
+            && $ownPlans[0]->tool === 'run_pivot_query'
+            && preg_match('/^\s*по\s/u', $clause) === 1
+            && $this->measure($clause) === null
+            && $this->dimension($clause) !== null;
+    }
+
+    /**
      * План для части фразы, которая сама ничего не называет, но продолжает предыдущую.
      *
      * «Сколько продали молока и сколько осталось» — «сколько осталось» не содержит предмета; он
@@ -2506,7 +2581,7 @@ final class QueryPlanner
         if ($dimension !== null && $this->measure($clause) === null && ($previous->arguments['table'] ?? null) === null) {
             return [new QueryPlan(
                 tool: $previous->tool,
-                arguments: [...$previous->arguments, 'dimensions' => [$dimension], 'limit' => $previous->arguments['limit'] ?? self::CLOSED_LIST_LIMIT],
+                arguments: [...$previous->arguments, 'dimensions' => [$dimension], 'limit' => $this->explicitTopN($clause) ?? $previous->arguments['limit'] ?? self::CLOSED_LIST_LIMIT],
                 stage: $previous->stage,
                 rationale: 'продолжение предыдущей части вопроса в другом разрезе',
                 periodIsDeliberate: $previous->periodIsDeliberate,
@@ -3992,7 +4067,12 @@ final class QueryPlanner
             ?: $this->wrap($this->planSalesFromOneC($q))
             // Порог по сумме ЧЕКА («сколько чеков больше 1000») — раньше всех разборов о чеках и периодах:
             // иначе число терялось, и ответом шёл общий счёт чеков без условия.
+            // Просьба ПОКАЗАТЬ чек и его товары — раньше порога по сумме: тот отвечает числом чеков, а «покажи один чек
+            // на сумму больше 1500, что за товары покупал» просит сам чек.
+            ?: $this->wrap($this->planReceiptView($q))
             ?: $this->wrap($this->planCheckAmountThreshold($q))
+            // «Сколько стоит 1 банка горошка на магазинах»: цена по каждому магазину, а не цена справочника и не слово «банка» как товар.
+            ?: $this->wrap($this->planPricePerStore($q))
             // Списания — отдельная таблица (документы списания), а не продажи: брак, просрочка, недостача.
             ?: $this->wrap($this->planWriteoffs($q))
             // Сверка с первоисточником проверяется первой: в ней назван
@@ -6130,12 +6210,116 @@ final class QueryPlanner
     }
 
     /**
+     * Слова вопроса, похожие на название товара, но не найденные ни в одном названии и не учтённые планом.
+     *
+     * «Майнез кальве»: слово «кальве» нашло товары, а «майнез» (опечатка «майонеза») тихо выпало из отбора, и ответ шёл по
+     * всем товарам марки, включая соусы. Слово, которого нет в данных и которое план не использовал, не должно пропадать
+     * молча: ответ называет его, и человек видит, что запрос выполнен без него. Служебные слова, показатели, разрезы, периоды,
+     * названия в кавычках и слова, известные данным, сюда не попадают.
+     *
+     * @param  list<QueryPlan>  $plans
+     * @return list<string>
+     */
+    public function unexplainedProductWords(string $question, array $plans): array
+    {
+        // Отбор по названию товара, который построил план: слова этого отбора и есть «найденная часть» названия.
+        $terms = [];
+
+        foreach ($plans as $plan) {
+            if ($plan->tool !== 'run_pivot_query') {
+                continue;
+            }
+
+            foreach ((array) ($plan->arguments['filters'] ?? []) as $filter) {
+                if (is_array($filter) && ($filter['column'] ?? null) === 'product_name' && in_array($filter['operator'] ?? null, ['word_starts', 'words_start', 'contains'], true)) {
+                    foreach ((array) ($filter['value'] ?? []) as $value) {
+                        if (is_string($value) && mb_strlen($value) >= 3) {
+                            $terms[] = mb_strtolower(str_replace('ё', 'е', $value));
+                        }
+                    }
+                }
+            }
+        }
+
+        if ($terms === []) {
+            return [];
+        }
+
+        $text = mb_strtolower(str_replace('ё', 'е', (string) preg_replace('/«[^»]*»|"[^"]*"/u', ' ', SpokenNoise::strip($question))));
+        $tokens = preg_split('/[^\p{L}\p{N}]+/u', $text, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $isFound = static function (string $token) use ($terms): bool {
+            foreach ($terms as $term) {
+                if (str_starts_with($token, $term) || (mb_strlen($token) >= 4 && str_starts_with($term, mb_substr($token, 0, max(4, mb_strlen($token) - 2))))) {
+                    return true;
+                }
+            }
+
+            return false;
+        };
+        $service = [...$this->structuralWords(), ...self::SERVICE_NAME_WORDS];
+        $found = [];
+
+        // Подозрительно слово, стоящее ВПЛОТНУЮ к найденному названию («майнез кальве»): оно из того же названия, но в отбор не
+        // попало. Слова вдали от названия (показатель, период, оборот речи) сюда не относятся — иначе помечалась бы любая речь.
+        foreach ($tokens as $index => $token) {
+            if (! $isFound($token)) {
+                continue;
+            }
+
+            foreach ([$index - 1, $index + 1] as $neighbour) {
+                $word = $tokens[$neighbour] ?? null;
+
+                if ($word === null || mb_strlen($word) < 5 || preg_match('/[^а-я]/u', $word) === 1 || $isFound($word) || in_array($word, $found, true)) {
+                    continue;
+                }
+
+                $served = false;
+
+                foreach ($service as $stem) {
+                    if (mb_strlen($stem) >= 3 && str_starts_with($word, $stem)) {
+                        $served = true;
+
+                        break;
+                    }
+                }
+
+                // Месяцы, дни недели и единицы времени — период, а не слово названия.
+                if (preg_match('/^(?:январ|феврал|апрел|август|сентябр|октябр|ноябр|декабр|понедельник|вторник|четверг|пятниц|суббот|воскресень|квартал|недел|месяц|сегодня|вчера|позавчера)\p{L}*$|^март\p{L}{0,2}$|^июн\p{L}?$|^июл\p{L}?$/u', $word) === 1) {
+                    continue;
+                }
+
+                if ($served || QuestionLexicon::isServiceWord($word) || QuestionLexicon::isServiceWord($word, 'filler') || QuestionLexicon::isServiceWord($word, 'presentation')) {
+                    continue;
+                }
+
+                // false — в названиях товаров такого начала нет; null — справочник недоступен, и проверять нечем.
+                if ($this->subjects->productNameExists(mb_substr($word, 0, max(4, mb_strlen($word) - 2))) === false) {
+                    $found[] = $word;
+                }
+            }
+        }
+
+        return array_slice($found, 0, 3);
+    }
+
+    /**
      * Есть ли слово в названиях товаров витрины; null — витрина недоступна. По этому ответу продолжение диалога решает,
      * что остаток реплики — товар, а что — слово, которого данные не знают.
      */
     public function productWordIsKnown(string $word): ?bool
     {
         return $this->subjects->productNameExists($word);
+    }
+
+    /**
+     * Продаётся ли названный товар внутри прежнего отбора по категориям: false — такого наименования там нет.
+     *
+     * @param  list<string>  $categories
+     * @param  list<string>  $words
+     */
+    public function productFitsCategories(array $categories, array $words): ?bool
+    {
+        return $this->subjects->nameExistsInCategories($categories, $words);
     }
 
     /**
@@ -10395,16 +10579,67 @@ final class QueryPlanner
         $parts = $this->withClarificationsMerged($parts === false ? [$normalized] : $parts);
 
         foreach ($parts as $part) {
-            foreach ($this->splitByConnectors($part) as $clause) {
-                $clause = trim($clause);
+            foreach ($this->splitPairedMeasures($part) as $piece) {
+                foreach ($this->splitByConnectors($piece) as $clause) {
+                    $clause = trim($clause);
 
-                if ($clause !== '') {
-                    $clauses[] = $clause;
+                    if ($clause !== '') {
+                        $clauses[] = $clause;
+                    }
                 }
             }
         }
 
         return $clauses === [] ? [$normalized] : $clauses;
+    }
+
+    /**
+     * «Выручка по категориям и себестоимость по магазинам»: два показателя, у каждого свой разрез, — это две части.
+     *
+     * Без деления фраза читалась одним расчётом с двумя показателями и первым разрезом, а «по магазинам» пропадало целиком.
+     * Делится только когда по обе стороны «и» стоят показатель и разрез, показатели разные и разрезы разные:
+     * «выручка и маржа по магазинам» и «выручка по магазинам и по категориям» остаются как были.
+     *
+     * @return list<string>
+     */
+    private function splitPairedMeasures(string $part): array
+    {
+        $names = [];
+        $masked = (string) preg_replace_callback('/«[^»]*»|"[^"]*"/u', static function (array $match) use (&$names): string {
+            $names[] = $match[0];
+
+            return "\x02".(count($names) - 1)."\x03";
+        }, $part);
+
+        if (preg_match_all('/\s+и\s+/u', $masked, $found, PREG_OFFSET_CAPTURE) < 1) {
+            return [$part];
+        }
+
+        foreach ($found[0] as [$connector, $offset]) {
+            $left = trim(substr($masked, 0, $offset));
+            $right = trim(substr($masked, $offset + strlen($connector)));
+            $rightHead = preg_split('/\s+по\s+/u', $right, 2)[0] ?? '';
+
+            if (! str_contains($right, ' по ') || $rightHead === '' || ! str_contains($left, ' по ')) {
+                continue;
+            }
+
+            $leftHead = preg_split('/\s+по\s+/u', $left, 2)[0] ?? '';
+            $leftMeasure = $this->measure($leftHead);
+            $rightMeasure = $this->measure($rightHead);
+            $leftDimension = $this->dimension(substr($left, strlen($leftHead)));
+            $rightDimension = $this->dimension(substr($right, strlen($rightHead)));
+
+            if ($leftMeasure !== null && $rightMeasure !== null && $leftMeasure !== $rightMeasure
+                && $leftDimension !== null && $rightDimension !== null && $leftDimension !== $rightDimension
+                && ! preg_match('/\s+и\s+/u', $leftHead.' '.$rightHead)) {
+                $restore = static fn (string $piece): string => (string) preg_replace_callback('/\x02(\d+)\x03/', static fn (array $m): string => $names[(int) $m[1]], $piece);
+
+                return [$restore($left), $restore($right)];
+            }
+        }
+
+        return [$part];
     }
 
     /**
@@ -11689,7 +11924,16 @@ final class QueryPlanner
      */
     private function thresholdsIn(string $q, bool $checkAmount = false): array
     {
-        $q = mb_strtolower($q);
+        // Слова в «кавычках» — название («Творог жирность до 5,4%»), а не граница: «до 5,4%» читалось порогом «меньше 5,4».
+        $q = (string) preg_replace('/«[^»]*»/u', ' ', mb_strtolower($q));
+
+        // То же для названия без кавычек: разбор снимает кавычки с известной категории или магазина, и цифра в её названии
+        // («до 5,4%», «Амид-14») снова выглядела границей. Названия с цифрами берутся из справочника и вырезаются целиком.
+        foreach ($this->subjects->namesWithDigits() as $name) {
+            if (str_contains(str_replace('ё', 'е', $q), $name)) {
+                $q = (string) str_ireplace($name, ' ', str_replace('ё', 'е', $q));
+            }
+        }
 
         // «Выручка больше миллиона» — число без цифры: читается как «больше 1 миллиона».
         $q = (string) preg_replace('/(?<![\p{L}])('.self::THRESHOLD_OPERATOR.')\s+(миллион\p{L}*|миллиард\p{L}*)(?![\p{L}])/u', '$1 1 $2', $q);
@@ -13123,6 +13367,264 @@ final class QueryPlanner
                 .($supplier === null ? '' : ', контрагент «'.implode('», «', $suppliers).'»'),
             focus: implode(' ', array_filter($focus)),
             periodIsDeliberate: true,
+        );
+    }
+
+    /**
+     * Название группы по косвенной форме слова: «горошка» → категория «Горошек консервированный».
+     *
+     * У слов с беглой гласной («горошек — горошка», «кусочек — кусочка», «огурец — огурца») основа в косвенных формах другая,
+     * и разбор находил не группу, а любые товары с таким началом слова («перец горошком», «кастрюля Горошки»). Предмет заменяется
+     * группой только когда названная форма — единственное слово предмета и в справочнике есть категория с её именительной формой.
+     *
+     * @param  list<string>  $exclude
+     */
+    private function nominativeCategory(ResolvedSubject $subject, string $text, array $exclude): ?ResolvedSubject
+    {
+        if ($subject->source !== ResolvedSubject::IN_PRODUCT_NAME || $subject->extraTerms !== []) {
+            return null;
+        }
+
+        $stem = (string) preg_replace('/(?:ами|ями|ах|ях|ов|ев|ей|ам|ям|ом|ем|ой|ий|ых|ую|ю|ы|и|а|у|е|я)$/u', '', mb_strtolower($subject->word));
+
+        if (mb_strlen($stem) < 4 || ! in_array(mb_substr($stem, -1), ['к', 'ц'], true)) {
+            return null;
+        }
+
+        $base = mb_substr($stem, 0, -1);
+
+        foreach (mb_substr($stem, -1) === 'ц' ? [$base.'ец'] : [$base.'ек', $base.'ок'] as $nominative) {
+            $alternative = $this->resolveSubject($this->withoutWords($text, [$subject->word]).' '.$nominative, $exclude);
+
+            if ($alternative !== null && $alternative->isCategory()) {
+                return $alternative;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * «Покажи все бренды горошка и сколько стоит»: цена — столбец списка, а не отдельный вопрос о справочнике.
+     *
+     * Фраза «и сколько стоит» разбиралась как второй вопрос: к перечню продаж добавлялись два плана по справочнику номенклатуры
+     * (нижний и верхний край цен), и у брендов цены не было вовсе. Если вопрос — разрез продаж по позициям, а остальные планы —
+     * только эти края цен, остаётся один план продаж; цену за единицу к нему добавляет общее правило ниже.
+     *
+     * @param  list<QueryPlan>  $plans
+     * @return list<QueryPlan>
+     */
+    private function priceAsAColumn(array $plans, string $query): array
+    {
+        if (count($plans) < 2 || ! $this->asksUnitPrice($query)) {
+            return $plans;
+        }
+
+        $isSalesList = static fn (QueryPlan $plan): bool => $plan->tool === 'run_pivot_query'
+            && ($plan->arguments['table'] ?? 'sales') === 'sales'
+            && ($plan->arguments['dimensions'] ?? []) !== [];
+        $isCatalogPrice = static fn (QueryPlan $plan): bool => $plan->tool === 'run_pivot_query'
+            && ($plan->arguments['table'] ?? null) === AnalyticsSchema::TABLE_NOMENCLATURE
+            && ($plan->arguments['measures'] ?? null) === ['min_price', 'max_price', 'average_price'];
+
+        $lists = array_values(array_filter($plans, $isSalesList));
+        $catalog = array_filter($plans, $isCatalogPrice);
+
+        return count($lists) === 1 && count($catalog) === count($plans) - 1 ? $lists : $plans;
+    }
+
+    /**
+     * Спрошена ли цена за единицу: «сколько стоит», «цена», «почём», «стоимость» (себестоимость сюда не входит).
+     */
+    private function asksUnitPrice(string $query): bool
+    {
+        $q = mb_strtolower($query);
+
+        return preg_match('/(?<![\p{L}])(?:сколько\s+сто(?:ит|ят)|цен[аыуе]|цен|почём|почем|стоимост\p{L}*)(?![\p{L}])/u', $q) === 1
+            && preg_match('/(?<![\p{L}])(?:дороже|дешевле|дорог\p{L}*|дешёв\p{L}*|дешев\p{L}*|себестоимост\p{L}*)(?![\p{L}])/u', $q) !== 1;
+    }
+
+    /**
+     * «Сколько стоит 1 банка горошка на магазинах», «цена горошка Safa по магазинам»: цена товара в каждом магазине.
+     *
+     * Вопрос о цене уходил в справочник номенклатуры (одна цена на весь список, без магазинов), слово «банка» принималось
+     * за название товара («Банка д\зерновых»), а марка и «по магазинам» терялись без единого слова в ответе. Здесь ответ —
+     * фактическая цена продажи за единицу в каждом магазине: выручка, делённая на количество, по строкам продаж за период.
+     * Несколько товаров (марка, группа) раскладываются по позициям, чтобы цены разных товаров не сливались в одно число.
+     */
+    private function planPricePerStore(string $q): ?QueryPlan
+    {
+        $t = mb_strtolower($q);
+
+        if (preg_match('/(?<![\p{L}])(?:цен[аыуе]|цен|стоимост\p{L}*|почём|почем|сколько\s+сто(?:ит|ят))(?![\p{L}])/u', $t) !== 1
+            || preg_match('/(?<![\p{L}])(?:по|на|в|во)\s+(?:(?:(?:всех|всем|разных|наших)\s+)?(?:магазинам|магазинах|точкам|точках|филиалам|филиалах)|(?:каждом|каждому)\s+(?:магазине|магазину|точке|точку|филиале|филиалу))(?![\p{L}\d])/u', $t) !== 1
+            || preg_match('/(?:магазин\p{L}*|точк\p{L}*|филиал\p{L}*)\s*[-№#]?\s*\d/u', $t) === 1
+            || preg_match('/(?<![\p{L}])(?:выручк\p{L}*|продаж\p{L}*|продан\p{L}*|дорог\p{L}*|дешёв\p{L}*|дешев\p{L}*|сколько\s+(?:было|продано|продали)|наценк\p{L}*|марж\p{L}*|динамик\p{L}*|измен\p{L}*)(?![\p{L}])/u', $t) === 1
+            || $this->skuNamed($t)) {
+            return null;
+        }
+
+        // «1 банка», «одна пачка», «за штуку»: единица измерения вопроса, а не название товара.
+        $units = '(?:штук\p{L}*|шт|банк\p{L}*|банок|пачк\p{L}*|пачек|бутылк\p{L}*|бутылок|упаковк\p{L}*|упаковок|пакет\p{L}*|коробк\p{L}*|единиц\p{L}*|кг|килограмм\p{L}*|литр\p{L}*|л)';
+        $text = (string) preg_replace('/(?<![\p{L}\d])(?:1|одн\p{L}+|за)\s*'.$units.'(?![\p{L}\d])/u', ' ', $t);
+        $exclude = [...$this->structuralWords(), 'магазин', 'точк', 'филиал', 'каждо', 'стоит', 'стоят', 'почём', 'почем'];
+        $subject = $this->resolveSubject($text, $exclude);
+
+        if ($subject === null) {
+            return null;
+        }
+
+        $spoken = [$subject->word];
+        $subject = $this->nominativeCategory($subject, $text, $exclude) ?? $subject;
+        $filters = [[
+            'column' => $subject->filterColumn(),
+            'operator' => $subject->filterOperator(),
+            'value' => $subject->filterValue(),
+        ]];
+
+        // Группа названа вместе с маркой («горошек Safa»): категория отбирается целиком, марка — вторым условием, а не теряется.
+        if ($subject->isCategory()) {
+            $rest = $this->withoutWords($text, [...$spoken, $subject->word]);
+            $brand = $this->resolveSubject($rest, $exclude);
+
+            if ($brand !== null && $brand->source === ResolvedSubject::IN_PRODUCT_NAME) {
+                $filters[] = ['column' => $brand->filterColumn(), 'operator' => $brand->filterOperator(), 'value' => $brand->filterValue()];
+            }
+        }
+
+        $size = $this->sizeFilter($t, $subject);
+
+        if ($size !== null) {
+            $filters[] = $size;
+        }
+
+        $single = $subject->source === ResolvedSubject::IN_PRODUCT_NAME && $subject->matches === 1 && count($filters) === 1;
+        $period = $this->period($t) ?? 'last_30_days';
+        $arguments = [
+            'measures' => ['average_price', 'quantity'],
+            'dimensions' => $single ? ['warehouse'] : ['product_name', 'warehouse'],
+            'order_by' => 'average_price',
+            'order_direction' => 'desc',
+            'limit' => 100,
+            'period' => $period,
+            'filters' => $filters,
+            // Все строки (цена каждого магазина) приложение дописывает в ответ само, теми же числами из результата.
+            'list_page' => true,
+        ];
+        $this->applyNamedMonths($arguments, $t);
+
+        // Группа или марка — десятки позиций, и «товар × магазин» не поместился бы в сотню строк: берутся самые продаваемые
+        // за тот же период, а остальные ответ называет отдельно (в результате — число участников рейтинга).
+        if (! $single) {
+            $arguments['within_top'] = array_filter([
+                'dimension' => 'product_name',
+                'measure' => 'revenue',
+                'limit' => self::PRICE_PRODUCTS,
+                'period' => $arguments['period'] ?? null,
+                'period_start' => $arguments['period_start'] ?? null,
+                'period_end' => $arguments['period_end'] ?? null,
+                'filters' => $filters,
+            ], static fn (mixed $value): bool => $value !== null);
+        }
+
+        return new QueryPlan(
+            tool: 'run_pivot_query',
+            arguments: $arguments,
+            stage: 'Смотрю цену товара по магазинам',
+            rationale: 'спрошена цена товара в каждом магазине: средняя цена продажи за единицу по магазинам',
+            focus: 'Цена за единицу здесь — фактическая средняя цена продажи (выручка ÷ количество) в каждом магазине за период, а не прайс из справочника: так и скажи. '
+                .'Единица — как в данных: штука или килограмм. Назови цену по каждой строке результата, без округления и домыслов. '
+                .'Магазина, которого нет в результате, в периоде не продавал этот товар: не называй для него цену.',
+            periodIsDeliberate: true,
+        );
+    }
+
+    /**
+     * «Покажи один чек на сумму больше 1500, что за товары покупал»: показать чек, а не посчитать чеки.
+     *
+     * Вопрос с суммой чека всегда становился счётчиком: ответом шло «3044» вместо чека. Здесь просьба показать, открыть,
+     * найти чек или спросить, что в нём было, отправляется в инструмент показа чека. Слова о счёте («сколько», «количество»,
+     * «средний»), разрез («по магазинам») и рейтинг оставляют вопрос прежним разборам.
+     */
+    private function planReceiptView(string $q): ?QueryPlan
+    {
+        $t = mb_strtolower($q);
+
+        if (preg_match('/(?<![\p{L}])чек\p{L}*/u', $t) !== 1) {
+            return null;
+        }
+
+        // «Топ 5 больших чеков», «самый крупный чек», «самые маленькие чеки»: просят чеки по размеру суммы, а не ближайшие к порогу.
+        $numberWords = implode('|', array_keys(array_filter(self::RANK_NUMBERS, static fn (int $value): bool => $value <= 20)));
+        $big = '(?:самы[хйеюя]\s+|наиболее\s+)?(?:больш(?:ой|ая|ое|ие|ую|ого|ому|ом|им|ими|их|ых|ыми)|крупн\p{L}+|дорог\p{L}+|огромн\p{L}+|максимальн\p{L}+|наибольш\p{L}+)';
+        $small = '(?:самы[хйеюя]\s+|наиболее\s+)?(?:маленьк\p{L}+|мелк\p{L}+|дешёв\p{L}+|дешев\p{L}+|минимальн\p{L}+|наименьш\p{L}+)';
+        $rank = '(?<![\p{L}])(?:топ|рейтинг\p{L}*)[\s-]*(?:\d{1,2}|'.$numberWords.')?\s*(?:'.$big.'|'.$small.')?\s*чек\p{L}*';
+        $sized = '(?<![\p{L}])(?:'.$big.'|'.$small.')\s+чек\p{L}*';
+        $order = null;
+
+        if (preg_match('/'.$sized.'|'.$rank.'/u', $t) === 1) {
+            $order = preg_match('/(?<![\p{L}])'.$small.'\s+чек|(?:топ|рейтинг\p{L}*)[\s-]*(?:\d{1,2}|'.$numberWords.')?\s*'.$small.'\s*чек/u', $t) === 1 ? 'smallest' : 'largest';
+        }
+
+        // Слова счёта, разреза и рейтинга чего-то другого оставляют вопрос прежним разборам; рейтинг самих чеков — наш.
+        $scan = $order === null ? $t : (string) preg_replace('/'.$sized.'|'.$rank.'/u', ' чеки ', $t);
+
+        if ($order === null
+            && preg_match('/(?<![\p{L}])(?:покажи\p{L}*|показать|выведи\p{L}*|дай|найди|приведи|открой|что\s+(?:за|в|было|входит|покупал\p{L}*|купил\p{L}*)|какие\s+(?:товар|позиц)\p{L}*|состав\p{L}*|содержим\p{L}*|из\s+чего)(?![\p{L}])/u', $t) !== 1) {
+            return null;
+        }
+
+        if (preg_match('/(?<![\p{L}])(?:сколько|количеств\p{L}*|числ\p{L}*|посчитай\p{L}*|средн\p{L}*|медиан\p{L}*|всего|итог\p{L}*|распределен\p{L}*|динамик\p{L}*|топ|рейтинг\p{L}*)(?![\p{L}])|по\s+(?:магазин|категор|дням|месяц|недел|товар)/u', $scan) === 1) {
+            return null;
+        }
+
+        $arguments = [];
+        $periodText = $t;
+        $phrase = $this->checkAmountPhrase($t);
+
+        if ($phrase !== null) {
+            foreach ($this->thresholdsIn($phrase[0], checkAmount: true) as $condition) {
+                $key = match ($condition['op']) {
+                    'gt' => 'total_gt',
+                    'gte' => 'total_gte',
+                    'lt' => 'total_lt',
+                    'lte' => 'total_lte',
+                    default => null,
+                };
+
+                if ($key !== null) {
+                    $arguments[$key] = $condition['value'];
+                }
+            }
+
+            $periodText = substr_replace($t, ' ', $phrase[1], strlen($phrase[0]));
+        }
+
+        $arguments['period'] = $this->period($periodText) ?? 'last_30_days';
+        $this->applyNamedMonths($arguments, $periodText);
+
+        // «Чеки» во множественном числе без «один / любой» — несколько; иначе один. Названное число («пять чеков», «топ 5») — предел.
+        $several = preg_match('/(?<![\p{L}])чеки(?![\p{L}])/u', $t) === 1 && preg_match('/(?<![\p{L}])(?:один|одн\p{L}+|любой|любую|какой-нибудь)(?![\p{L}])/u', $t) !== 1;
+        $arguments['limit'] = $several ? 3 : 1;
+
+        if (preg_match('/(?<![\p{L}\d])(\d{1,2}|'.$numberWords.')\s+(?:(?:самых|наиболее)\s+)?(?:\p{L}+\s+)?чек/u', $t, $count) === 1
+            || preg_match('/(?<![\p{L}])(?:топ|рейтинг\p{L}*)[\s-]*(\d{1,2}|'.$numberWords.')(?![\p{L}\d])/u', $t, $count) === 1) {
+            $arguments['limit'] = max(1, min(20, self::RANK_NUMBERS[$count[1]] ?? (int) $count[1]));
+        } elseif ($order !== null && preg_match('/(?<![\p{L}])(?:топ|рейтинг\p{L}*)/u', $t) === 1) {
+            $arguments['limit'] = 5;
+        }
+
+        if ($order !== null) {
+            $arguments['order'] = $order;
+        }
+
+        return new QueryPlan(
+            tool: 'show_receipt',
+            arguments: $arguments,
+            stage: 'Нахожу чек',
+            rationale: 'просьба показать чек и его товары, а не посчитать чеки',
+            focus: 'Назови чек (номер, дату, магазин, сумму) и перечисли его товары как в результате. Число подходящих чеков за период назови отдельной фразой. '
+                .'Чек выбран по названному в результате правилу: скажи, по какому.',
         );
     }
 
@@ -14883,6 +15385,17 @@ final class QueryPlanner
                     ));
                 }
 
+                // Удвоенная буква («нацценка», «выруучка») — самая частая описка при быстром наборе: слово сверяется
+                // ещё раз без повторов подряд. В основах показателей двойных букв нет, поэтому сжатие их не портит.
+                $collapsed = (string) preg_replace('/(\p{L})\1+/u', '$1', $word);
+
+                if ($collapsed !== $word) {
+                    $distance = min($distance, $this->letterDistance(
+                        $this->withVowelClasses(mb_substr($collapsed, 0, mb_strlen($stem))),
+                        $this->withVowelClasses($stem),
+                    ));
+                }
+
                 if (mb_substr($word, 0, mb_strlen($stem)) === $stem || $distance > $limit) {
                     continue;
                 }
@@ -15296,7 +15809,7 @@ final class QueryPlanner
      * @var list<string>
      */
     private const WAREHOUSES_LIST_TOOLS = [
-        'inventory_analytics', 'analyze_underperformance', 'analyze_average_check', 'basket_analysis',
+        'inventory_analytics', 'analyze_underperformance', 'analyze_average_check', 'basket_analysis', 'show_receipt',
         'analyze_product_attributes', 'analyze_price_change',
     ];
 
@@ -15308,7 +15821,7 @@ final class QueryPlanner
     private const WAREHOUSE_PARAM_TOOLS = [
         'get_sales_analytics', 'analyze_average_check', 'basket_analysis', 'analyze_underperformance',
         'inventory_analytics', 'order_analytics', 'analyze_price_change', 'analyze_product_attributes',
-        'get_inventory', 'get_sales',
+        'get_inventory', 'get_sales', 'show_receipt',
     ];
 
     /**
@@ -16126,18 +16639,27 @@ final class QueryPlanner
             return null;
         }
         $intent = (string) preg_replace('/[«“"][^»”"]+[»”"]/u', ' ', $text);
-        if (preg_match('/[;:%<>]|\b(?:не\b|или\b|топ|кроме|исключая|отдельно|сравн|против|динамик|дол[яию]|рост|выше|ниже|лучши|худши|перв|больш|меньш|относительн|измен|возврат|оплат|остат|скидк|постав|закуп|списан|если|без\b|ежеднев|в среднем|дням недели)/u', $intent)) {
+        // «Топ N» в общей группировке допустим, если число названо и рейтинг идёт от лучших: «слабых», «худших»
+        // и «наименьших» меняют порядок, и такой вопрос остаётся прежним путям.
+        $top = $this->explicitTopN($intent);
+        if ($top !== null && preg_match('/слаб|худш|наименьш|хуже|низк|антирейтинг|меньше всего/u', $intent) === 1) {
+            return null;
+        }
+        $disqualifiers = $top === null
+            ? 'не\b|или\b|топ|кроме|исключая|отдельно|сравн|против|динамик|дол[яию]|рост|выше|ниже|лучши|худши|перв|больш|меньш|относительн|измен|возврат|оплат|остат|скидк|постав|закуп|списан|если|без\b|ежеднев|в среднем'
+            : 'не\b|или\b|кроме|исключая|отдельно|сравн|против|динамик|дол[яию]|рост|выше|ниже|худши|перв|больш|меньш|относительн|измен|возврат|оплат|остат|скидк|постав|закуп|списан|если|без\b|ежеднев|в среднем';
+        if (preg_match('/[;:%<>]|\b(?:'.$disqualifiers.')/u', $intent)) {
             return null;
         }
 
         $labels = QueryMeaningGuard::BREAKDOWNS;
         $names = implode('|', array_keys($labels));
         $separator = '(?:\s+и\s+|,\s*)';
-        $axis = '/\bпо\s+((?:'.$names.')\b(?:'.$separator.'(?:'.$names.')\b)*)/u';
+        $axis = '/\bпо\s+((?:'.$names.')\b(?:'.$separator.'(?:по\s+)?(?:'.$names.')\b)*)/u';
         if (preg_match_all($axis, $intent, $groups) > 1 || (isset($groups[0][0]) && substr_count($text, $groups[0][0]) !== 1)) {
             return null;
         }
-        $dimensions = isset($groups[1][0]) ? array_map(static fn (string $label): string => $labels[$label][0], preg_split('/'.$separator.'/u', $groups[1][0])) : [];
+        $dimensions = isset($groups[1][0]) ? array_map(static fn (string $label): string => $labels[(string) preg_replace('/^по\s+/u', '', $label)][0], preg_split('/'.$separator.'/u', $groups[1][0])) : [];
         $aliases = ReportEdit::SALES_ALIASES;
         $terms = implode('|', array_keys($aliases));
         if (! preg_match('/^(?:(?:покажи(?:те)?|посчитай(?:те)?|выведи(?:те)?)\s+)?((?:'.$terms.')\b(?:'.$separator.'(?:'.$terms.')\b)*)/u', $text, $match)) {
@@ -16152,6 +16674,9 @@ final class QueryPlanner
         }
 
         $base = trim(str_replace($groups[0][0] ?? '', ' ', mb_substr($text, mb_strlen($match[0]))));
+        if ($top !== null) {
+            $base = trim((string) preg_replace('/,?\s*(?:(?:топ|top)[\s-]*\d{1,3}|(?:первы[ех]\s+)?\d{1,3}\s+лучших)\b/u', ' ', $base));
+        }
         $remainder = (string) preg_replace('/[«“"][^»”"]+[»”"]/u', ' ', $base);
         if (preg_match('/^(?:,|и\b)|\b(?:'.$terms.')\b/u', $remainder)) {
             return null;
@@ -16187,7 +16712,12 @@ final class QueryPlanner
             unset($args['order_by'], $args['order_direction'], $args['limit']);
             $args['summary_measures'] = $args['measures'];
         } else {
-            $args['limit'] = PivotSpec::MAX_LIMIT;
+            // «Топ N» без разреза по времени: рейтинг сочетаний по первому показателю. Со временем порядок — по датам,
+            // и «топ» там не имеет смысла, поэтому такой вопрос остаётся прежним путям.
+            if ($top !== null && $time !== []) {
+                return null;
+            }
+            $args['limit'] = $top ?? PivotSpec::MAX_LIMIT;
             $args['list_measures'] = true;
         }
         $plan = new QueryPlan('run_pivot_query', $args, 'Строю сводку', 'Общая группировка для запрошенных показателей', periodIsDeliberate: true);

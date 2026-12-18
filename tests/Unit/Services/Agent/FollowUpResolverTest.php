@@ -253,6 +253,27 @@ class FollowUpResolverTest extends TestCase
         $this->assertSame(FollowUpResolution::NONE, $resolution->kind, $utterance);
     }
 
+    /**
+     * Найдено живой перепиской: после рейтинга горошка реплика «майнез кальве» прилипла к категории «Горошек» и ответилась
+     * «ни одна строка не подошла». Название товара, которого нет в прежних категориях, — новый вопрос, а не уточнение.
+     */
+    public function test_a_product_that_is_not_in_the_previous_categories_starts_a_new_question(): void
+    {
+        $frame = $this->frameOf('выручка по товарам категории Молочные продукты за ноябрь');
+        $categories = array_column(array_filter($frame->plan['arguments']['filters'] ?? [], static fn (array $filter): bool => ($filter['column'] ?? null) === 'category'), 'value');
+        $this->assertNotEmpty($categories, 'опорный вопрос обязан иметь отбор по категории');
+
+        $other = $this->resolver->resolve('лимонад криница', $frame, '');
+        $this->assertNotEmpty($this->planner->followUpDelta('лимонад криница')['filters'], 'реплика разобрана как название товара');
+        $this->assertSame(FollowUpResolution::NONE, $other->kind, 'лимонада нет среди молочных продуктов');
+
+        $inside = $this->resolver->resolve('молоко домик', $frame, '');
+        $this->assertSame(FollowUpResolution::PLANS, $inside->kind, 'такая марка есть среди молочных продуктов: это уточнение');
+        $filters = array_column($inside->plans[0]->arguments['filters'], 'column');
+        $this->assertContains('category', $filters, 'уточнение сужает прежний отбор');
+        $this->assertContains('product_name', $filters);
+    }
+
     public function test_without_a_frame_nothing_is_inherited(): void
     {
         $this->assertSame(FollowUpResolution::NONE, $this->resolver->resolve('а в прошлом месяце?', null, '')->kind);

@@ -105,11 +105,33 @@ final class WidgetSpec
         'order_by', 'order_direction', 'limit', 'share_of_whole',
     ];
 
+    /**
+     * Пометки плана из чата, которые меняют только вид ответа, а не числа: период по умолчанию, перечень строкой, форма итога.
+     *
+     * Кадр диалога хранит план целиком, вместе с этими пометками. Дашборд повторяет запрос по существу, поэтому пометки
+     * отбрасываются явно — по списку, а не «всё лишнее»: параметр, который меняет выборку (порог, ранг, смещение страницы,
+     * отбор по справочнику), в списке не стоит, и такой запрос по-прежнему отклоняется.
+     *
+     * @var list<string>
+     */
+    public const PRESENTATION_FLAGS = ['assumed_period', 'list_measures', 'list_page', 'ratio_in_order', 'summary_measures'];
+
     private const MAX_FILTERS = 10;
 
     private const MAX_FILTER_VALUES = 100;
 
     public function __construct(private readonly AnalyticsSchema $schema) {}
+
+    /**
+     * Аргументы плана из чата без пометок вида ответа.
+     *
+     * @param  array<string, mixed>  $arguments
+     * @return array<string, mixed>
+     */
+    public static function withoutPresentationFlags(array $arguments): array
+    {
+        return array_diff_key($arguments, array_flip(self::PRESENTATION_FLAGS));
+    }
 
     /**
      * Привести спецификацию к нормальному виду.
@@ -439,6 +461,16 @@ final class WidgetSpec
         }
 
         return 'текущий срез';
+    }
+
+    /**
+     * Название периода для фразы «за …»: «за прошлую неделю», а не «за прошлая неделя».
+     *
+     * Меняются только женские названия (неделя): у остальных винительный падеж совпадает с именительным.
+     */
+    public static function afterFor(string $label): string
+    {
+        return str_replace(['прошлая неделя', 'эта неделя', 'Прошлая неделя', 'Эта неделя'], ['прошлую неделю', 'эту неделю', 'Прошлую неделю', 'Эту неделю'], $label);
     }
 
     /**

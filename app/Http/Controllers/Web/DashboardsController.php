@@ -4,20 +4,26 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Web;
 
+use App\Contracts\KnowsTheAssortment;
+use App\Exceptions\DataSourceUnavailableException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\DashboardRenameRequest;
 use App\Http\Requests\DashboardStoreRequest;
 use App\Models\Dashboard;
 use App\Models\DashboardVersion;
 use App\Models\User;
+use App\Services\Authorization\AccessScope;
+use App\Services\Dashboards\DashboardDesigner;
 use App\Services\Dashboards\DashboardSharing;
 use App\Services\Dashboards\DashboardVersioner;
 use App\Services\Dashboards\MeasureCatalog;
+use App\Services\Dashboards\PageFilters;
 use App\Services\Dashboards\WidgetSpec;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 use Illuminate\View\View;
 use Spatie\Permission\Models\Role;
 
@@ -35,6 +41,9 @@ final class DashboardsController extends Controller
         private readonly DashboardVersioner $versioner,
         private readonly DashboardSharing $sharing,
         private readonly MeasureCatalog $catalog,
+        private readonly DashboardDesigner $designer,
+        private readonly PageFilters $pageFilters,
+        private readonly KnowsTheAssortment $assortment,
     ) {}
 
     public function index(Request $request): View
@@ -69,6 +78,58 @@ final class DashboardsController extends Controller
         return redirect()->route('dashboards.show', $dashboard)->with('toast', 'Дашборд создан. Добавьте первый виджет.');
     }
 
+    /**
+     * Собрать дашборд по описанию: модель предлагает состав, код проверяет и выполняет каждый виджет, в дашборд идёт то,
+     * что прошло. Что отброшено или исправлено — показывается на странице дашборда, а не прячется.
+     */
+    public function design(Request $request): RedirectResponse
+    {
+        /** @var User $user */
+        $user = $request->user();
+        $description = (string) $request->validate(['description' => ['required', 'string', 'max:800']], [
+            'description.required' => 'Опишите, что нужно увидеть в дашборде.',
+            'description.max' => 'Описание слишком длинное: не больше 800 знаков.',
+        ])['description'];
+
+        try {
+            $design = $this->designer->design($description, $user);
+        } catch (\InvalidArgumentException $e) {
+            throw ValidationException::withMessages(['description' => $e->getMessage()]);
+        }
+
+        $dashboard = $this->designer->create($design, $user);
+
+        return redirect()->route('dashboards.show', $dashboard)
+            ->with('toast', 'Дашборд собран: '.count($design->widgets).' '.self::widgetsWord(count($design->widgets)).'.')
+            ->with('design_notes', $design->notes)
+            ->with('design_source', $design->source);
+    }
+
+    /**
+     * @param  callable(): array<int, mixed>  $source
+     * @return list<string>
+     */
+    private function namesOf(callable $source): array
+    {
+        try {
+            return array_values(array_filter($source(), 'is_string'));
+        } catch (DataSourceUnavailableException) {
+            return [];
+        }
+    }
+
+    private static function widgetsWord(int $count): string
+    {
+        $last = $count % 10;
+        $tens = $count % 100;
+
+        return $tens >= 11 && $tens <= 14 ? 'виджетов' : match (true) {
+            $last === 1 => 'виджет',
+            $last >= 2 && $last <= 4 => 'виджета',
+            default => 'виджетов',
+        };
+    }
+
     public function show(Request $request, Dashboard $dashboard): View
     {
         $this->authorize('view', $dashboard);
@@ -89,13 +150,40 @@ final class DashboardsController extends Controller
         $level = (string) $this->sharing->levelFor($dashboard, $user);
         $isCurrent = $version !== null && $current !== null && $version->is($current);
         $catalog = $this->catalog->measuresFor($user);
+        $canEdit = in_array($level, ['owner', 'edit'], true) && $isCurrent;
+
+        // Фильтры страницы: из адреса, ничего не сохраняют. Неверный фильтр не роняет страницу: ошибка над виджетами, виджеты — без него.
+        $filters = ['period' => null, 'from' => null, 'to' => null, 'store' => null, 'category' => null];
+        $filterError = null;
+
+        try {
+            $filters = $this->pageFilters->parse($request->query());
+        } catch (\InvalidArgumentException $e) {
+            $filterError = $e->getMessage();
+        }
+
+        $scope = AccessScope::forUser($user);
 
         return view('dashboards.show', [
             'dashboard' => $dashboard->loadMissing('owner'),
             'version' => $version,
             'isCurrent' => $isCurrent,
             'level' => $level,
-            'canEdit' => in_array($level, ['owner', 'edit'], true) && $isCurrent,
+            'canEdit' => $canEdit,
+            'editing' => $canEdit && $request->query('mode') === 'edit',
+            'pageFilters' => $filters,
+            'filterQuery' => $this->pageFilters->query($filters),
+            'filterTyped' => [
+                'period' => (string) $request->query('period', ''),
+                'from' => (string) $request->query('from', ''),
+                'to' => (string) $request->query('to', ''),
+                'store' => (string) $request->query('store', ''),
+                'category' => (string) $request->query('category', ''),
+            ],
+            'filterError' => $filterError,
+            // Подсказки полей — только то, что человеку открыто: ограниченной роли чужие названия не показываются.
+            'storeNames' => $scope->stores ?? $this->namesOf(fn (): array => $this->assortment->warehouses()),
+            'categoryNames' => $scope->categories ?? $this->namesOf(fn (): array => $this->assortment->categories()),
             'isOwner' => $level === 'owner',
             'widgets' => array_values((array) ($version?->widgets ?? [])),
             'shares' => $level === 'owner' ? $dashboard->shares()->with('user')->get() : collect(),
@@ -145,7 +233,7 @@ final class DashboardsController extends Controller
             ->map(fn (Dashboard $dashboard): array => [
                 'id' => $dashboard->getKey(),
                 'title' => $dashboard->title,
-                'url' => route('dashboards.show', $dashboard),
+                'url' => route('dashboards.show', $dashboard, false),
             ])
             ->values();
 

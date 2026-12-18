@@ -7,6 +7,7 @@ namespace App\Services\Alerts;
 use App\Mail\ScheduledReportMail;
 use App\Models\ScheduledReport;
 use App\Models\ScheduledReportRun;
+use App\Services\Dashboards\DashboardExporter;
 use App\Services\Dashboards\ResultNotes;
 use App\Services\Dashboards\ResultTable;
 use App\Services\Dashboards\SpecOutcome;
@@ -34,7 +35,10 @@ final class ReportRunner
     /** Сколько последних запусков отчёта хранится: старые стираются, чтобы таблицы результатов не копились годами. */
     public const KEEP_RUNS = 60;
 
-    public function __construct(private readonly WidgetSpecRunner $runner) {}
+    public function __construct(
+        private readonly WidgetSpecRunner $runner,
+        private readonly DashboardExporter $exporter,
+    ) {}
 
     /**
      * @return array{ran: int, skipped: int, failed: int}
@@ -121,6 +125,8 @@ final class ReportRunner
                 'data_last_date' => $notes['last_date'],
                 'method' => $status === ScheduledReportRun::STATUS_OK ? ResultNotes::method($arguments, $data, 'под правами владельца отчёта') : null,
                 'message' => $status === ScheduledReportRun::STATUS_EMPTY ? $outcome->message : null,
+                // Те же строки числами — для вложения CSV: в таблице письма числа записаны текстом («1 234,50»).
+                'export' => $status === ScheduledReportRun::STATUS_OK ? $this->exporter->fromOutcome(['title' => $report->name, 'arguments' => $arguments], $outcome, 0, self::SNAPSHOT_ROWS) : null,
             ];
         }
 

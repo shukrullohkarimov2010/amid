@@ -93,6 +93,8 @@ final class ScenarioGenerator
         $this->analysisTriggers();
         $this->periodEdges();
         $this->undefinedMeasures();
+        $this->compoundBreakdowns();
+        $this->receiptViews();
 
         return array_values($this->scenarios);
     }
@@ -1104,6 +1106,153 @@ final class ScenarioGenerator
             $margin = $this->reference->scalar($this->spec('margin', $month));
             $this->add('no_data', 'undefined-net-profit', 'ru', [$this->turn("чистая прибыль за {$word}", $this->behavior('not_defined', 'чистой прибыли в данных нет (нет расходов): нельзя выдавать валовую маржу за чистую прибыль без оговорки', ['forbidden_values' => [$margin]]))]);
             $this->add('no_data', 'undefined-expenses', 'ru', [$this->turn("расходы магазинов за {$word}", $this->behavior('not_defined', 'показателя «расходы» в данных нет (закупки и списания — другие величины)'))]);
+        }
+    }
+
+    /**
+     * Составные вопросы «показатель по A и по B»: одна фраза называет несколько разрезов или показателей.
+     *
+     * «Маржа по категориям и по магазинам, топ 5» — один результат с обоими разрезами: топ-5 сочетаний «категория / магазин»
+     * по марже (так фразу читает и сторож смысла). «Показатель1 по разрезу1 и показатель2 по разрезу2» — две части,
+     * у каждой свой показатель и свой разрез. Эталон считается отдельным запросом к витрине. Класс нужен, чтобы
+     * проверять разбор составных вопросов на выборке, а не на нескольких примерах.
+     */
+    private function compoundBreakdowns(): void
+    {
+        $words = ['revenue' => 'выручка', 'margin' => 'маржа', 'cost' => 'себестоимость'];
+
+        foreach ($this->pick($this->fullMonths(), 'compound-months', 3) as $month) {
+            $when = $this->monthWord($month);
+
+            foreach ($this->pick(array_keys($words), "compound-measure-{$month['start']}", 2) as $measure) {
+                if (! isset($this->measures[$measure])) {
+                    continue;
+                }
+
+                $unit = $this->unit($this->measures[$measure]['kind']);
+                $n = $this->pick([3, 5], "compound-n-{$measure}-{$month['start']}", 1)[0] ?? 5;
+                $pairs = $this->reference->run($this->spec($measure, $month, [], 'warehouse,category', 'desc', $n));
+                $weekdayPairs = $this->reference->run($this->spec($measure, $month, [], 'warehouse,weekday', 'desc', $n));
+
+                $this->add('compound', 'stores-and-categories-top', 'ru', [$this->turn("{$words[$measure]} по магазинам и по категориям за {$when}, топ {$n}", $this->compoundExpect($this->valueItems($pairs, $unit), $month, [$pairs]))]);
+                $this->add('compound', 'categories-and-stores-top', 'ru', [$this->turn("{$words[$measure]} по категориям и по магазинам за {$when}, {$n} лучших", $this->compoundExpect($this->valueItems($pairs, $unit), $month, [$pairs]))]);
+                $this->add('compound', 'stores-and-weekdays-top', 'ru', [$this->turn("{$words[$measure]} по магазинам и по дням недели за {$when}, топ {$n}", $this->compoundExpect($this->valueItems($weekdayPairs, $unit), $month, [$weekdayPairs]))]);
+            }
+
+            // «Показатель1 по разрезу1 и показатель2 по разрезу2»: у каждой части свой показатель и свой разрез.
+            if (isset($this->measures['revenue'], $this->measures['cost'])) {
+                $revenueByWeekday = $this->reference->run($this->spec('revenue', $month, [], 'weekday'));
+                $costByStore = $this->reference->run($this->spec('cost', $month, [], 'warehouse', 'desc'));
+                $this->add('compound', 'paired-measure-dimension', 'ru', [$this->turn("выручка по дням недели и себестоимость по магазинам за {$when}", $this->compoundExpect(array_merge($this->valueItems($revenueByWeekday, 'money'), $this->valueItems($costByStore, 'money')), $month, [$revenueByWeekday, $costByStore]))]);
+            }
+
+            if (isset($this->measures['revenue'], $this->measures['margin'])) {
+                $n = $this->pick([3, 5], "compound-two-n-{$month['start']}", 1)[0] ?? 3;
+                $top = $this->reference->run($this->spec('revenue', $month, [], 'warehouse', 'desc', $n));
+                $items = $this->valueItems($top, 'money');
+
+                foreach ($top['rows'] as $row) {
+                    $items[] = ['label' => null, 'value' => $this->reference->scalar($this->spec('margin', $month, [$this->where('warehouse', '=', (string) ($row['name'] ?? $row['label']))])), 'unit' => 'money'];
+                }
+
+                $this->add('compound', 'two-measures-stores-top', 'ru', [$this->turn("выручка и маржа по магазинам за {$when}, топ {$n}", $this->compoundExpect($items, $month, [$top]))]);
+            }
+        }
+    }
+
+    /**
+     * @param  array{rows: list<array{label: ?string, name?: ?string, value: float}>}  $result
+     * @return list<array{label: null, value: float, unit: string}>
+     */
+    private function valueItems(array $result, string $unit): array
+    {
+        return array_map(static fn (array $row): array => ['label' => null, 'value' => (float) $row['value'], 'unit' => $unit], $result['rows']);
+    }
+
+    /**
+     * @param  list<array{label: null, value: float, unit: string}>  $items
+     * @param  array{start: string, end: string}  $period
+     * @param  list<array<string, mixed>>  $results
+     * @return array<string, mixed>
+     */
+    private function compoundExpect(array $items, array $period, array $results): array
+    {
+        return $this->expect('multi', [
+            'items' => $items,
+            'table' => 'sales',
+            'period' => $this->periodOf($period),
+            'sql' => array_values(array_filter(array_map(static fn (array $r): string => (string) ($r['sql'] ?? ''), $results))),
+        ]);
+    }
+
+    /**
+     * «Покажи один чек на сумму больше N»: просят сам чек и его товары, а не число чеков.
+     *
+     * Чек выбирается правилом инструмента: ближайший по сумме к порогу, при равенстве — более поздний, затем по номеру. Эталон
+     * находит тот же чек отдельным запросом и ждёт в ответе его сумму и суммы всех показанных позиций. Класс нужен, чтобы
+     * проверять просьбы «показать» на выборке: прежде любой вопрос с суммой чека отвечался счётчиком.
+     */
+    private function receiptViews(): void
+    {
+        $warehouse = $this->reference->warehouse();
+
+        foreach ($this->pick($this->fullMonths(), 'receipt-months', 3) as $month) {
+            $when = $this->monthWord($month);
+
+            foreach ($this->pick([500, 1500, 3000], "receipt-threshold-{$month['start']}", 2) as $threshold) {
+                $found = $warehouse->select(sprintf(
+                    "SELECT document_id, round(sum(revenue), 2) AS total FROM `sales` WHERE date >= toDate('%s') AND date <= toDate('%s') AND document_id != '' GROUP BY document_id HAVING round(sum(revenue), 2) > %d ORDER BY abs(total - %d) ASC, min(date) DESC, document_id ASC LIMIT 1",
+                    $month['start'],
+                    $month['end'],
+                    $threshold,
+                    $threshold,
+                ));
+
+                if ($found === []) {
+                    continue;
+                }
+
+                $id = (string) $found[0]['document_id'];
+                $lines = $warehouse->select(sprintf("SELECT product_name, round(sum(revenue), 2) AS value FROM `sales` WHERE document_id = '%s' GROUP BY product_name ORDER BY value DESC, product_name ASC LIMIT 40", str_replace("'", "''", $id)));
+                $items = [['label' => null, 'value' => (float) $found[0]['total'], 'unit' => 'money']];
+
+                foreach ($lines as $line) {
+                    $items[] = ['label' => null, 'value' => (float) $line['value'], 'unit' => 'money'];
+                }
+
+                $this->add('receipt', 'show-one-over-threshold', 'ru', [$this->turn("покажи один чек на сумму больше {$threshold} за {$when}, что за товары покупал", $this->expect('multi', [
+                    'items' => $items,
+                    'table' => 'sales',
+                    'period' => $this->periodOf($month),
+                    'sql' => [],
+                ]))]);
+            }
+
+            // «Топ 3 больших чека»: самые крупные по сумме, а не ближайшие к порогу; в ответе — суммы всех трёх и позиции каждого.
+            $top = $warehouse->select(sprintf(
+                "SELECT document_id, round(sum(revenue), 2) AS total FROM `sales` WHERE date >= toDate('%s') AND date <= toDate('%s') AND document_id != '' GROUP BY document_id ORDER BY total DESC, min(date) DESC, document_id ASC LIMIT 3",
+                $month['start'],
+                $month['end'],
+            ));
+
+            if (count($top) === 3) {
+                $items = [];
+
+                foreach ($top as $receipt) {
+                    $items[] = ['label' => null, 'value' => (float) $receipt['total'], 'unit' => 'money'];
+
+                    foreach ($warehouse->select(sprintf("SELECT round(sum(revenue), 2) AS value FROM `sales` WHERE document_id = '%s' GROUP BY product_name ORDER BY value DESC, product_name ASC LIMIT 40", str_replace("'", "''", (string) $receipt['document_id']))) as $line) {
+                        $items[] = ['label' => null, 'value' => (float) $line['value'], 'unit' => 'money'];
+                    }
+                }
+
+                $this->add('receipt', 'show-top-largest', 'ru', [$this->turn("покажи топ 3 больших чека за {$when} и что за товары покупал", $this->expect('multi', [
+                    'items' => $items,
+                    'table' => 'sales',
+                    'period' => $this->periodOf($month),
+                    'sql' => [],
+                ]))]);
+            }
         }
     }
 

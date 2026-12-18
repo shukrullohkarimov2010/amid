@@ -192,8 +192,8 @@ final class AlertEvaluator
         $label = is_string($meta['label'] ?? null) ? $meta['label'] : (Measures::TITLES[$rule->measure] ?? $rule->measure);
         $unit = is_string($meta['unit'] ?? null) ? $meta['unit'] : null;
         $period = is_array($data['period'] ?? null) && is_string($data['period']['label'] ?? null)
-            ? ' за '.$data['period']['label']
-            : (isset($rule->spec['arguments']['period']) ? ' за '.WidgetSpec::periodLabel((array) $rule->spec['arguments']) : ' на текущий момент');
+            ? ' за '.WidgetSpec::afterFor($data['period']['label'])
+            : (isset($rule->spec['arguments']['period']) ? ' за '.WidgetSpec::afterFor(WidgetSpec::periodLabel((array) $rule->spec['arguments'])) : ' на текущий момент');
         $notes = ResultNotes::describe($data);
 
         $message = sprintf(

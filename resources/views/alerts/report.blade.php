@@ -34,11 +34,11 @@
                 </div>
             @else
                 <div class="table-scroll">
-                    <table class="table">
+                    <table class="dt">
                         <thead>
                             <tr>
                                 @foreach ($result['columns'] ?? [] as $column)
-                                    <th @class(['text-right' => $column['numeric'] ?? false])>{{ $column['label'] }}</th>
+                                    <th @class(['dt-num' => $column['numeric'] ?? false])>{{ $column['label'] }}</th>
                                 @endforeach
                             </tr>
                         </thead>
@@ -46,16 +46,17 @@
                             @foreach ($result['rows'] ?? [] as $row)
                                 <tr>
                                     @foreach ($row as $index => $cell)
-                                        <td @class(['text-right tabular-nums' => $result['columns'][$index]['numeric'] ?? false])>{{ $cell }}</td>
+                                        <td @class(['dt-num' => $result['columns'][$index]['numeric'] ?? false, 'dt-name' => $index === 0 && ! ($result['columns'][0]['numeric'] ?? false)])>{{ $cell }}</td>
                                     @endforeach
                                 </tr>
                             @endforeach
                         </tbody>
-                        @if (! empty($result['footer']))
+                        {{-- Итог у единственной строки повторял бы её саму: показывается, когда есть что складывать. --}}
+                        @if (! empty($result['footer']) && count($result['rows'] ?? []) > 1)
                             <tfoot>
-                                <tr class="font-semibold">
+                                <tr>
                                     @foreach ($result['footer'] as $index => $cell)
-                                        <td @class(['text-right tabular-nums' => $result['columns'][$index]['numeric'] ?? false])>{{ $cell }}</td>
+                                        <td @class(['dt-num' => $result['columns'][$index]['numeric'] ?? false])>{{ $cell !== '' ? $cell : '—' }}</td>
                                     @endforeach
                                 </tr>
                             </tfoot>
@@ -63,19 +64,19 @@
                     </table>
                 </div>
                 @if (($result['truncated'] ?? false) === true)
-                    <p class="px-5 py-3 text-xs text-graphite-600 sm:px-6">Показаны первые {{ count($result['rows'] ?? []) }} строк из {{ $result['total_rows'] ?? '?' }}.</p>
+                    <p class="px-5 py-3 text-xs text-graphite-600">Показаны первые {{ count($result['rows'] ?? []) }} строк из {{ $result['total_rows'] ?? '?' }}.</p>
                 @endif
             @endif
 
-            @if ($selected && ($result['notes'] ?? []) !== [])
-                <div class="space-y-1 px-5 pb-4 text-xs leading-5 text-amber-800 sm:px-6">
-                    @foreach ($result['notes'] as $note)
-                        <p>{{ $note }}</p>
+            @if ($selected && (($result['notes'] ?? []) !== [] || ! empty($result['method'])))
+                <div class="dt-notes">
+                    @foreach ($result['notes'] ?? [] as $note)
+                        <p class="dt-note">{{ $note }}</p>
                     @endforeach
+                    @if (! empty($result['method']))
+                        <p class="dt-method">{{ $result['method'] }}</p>
+                    @endif
                 </div>
-            @endif
-            @if ($selected && ! empty($result['method']))
-                <p class="px-5 pb-5 text-xs leading-5 text-graphite-600 sm:px-6">{{ $result['method'] }}</p>
             @endif
         </x-page.section>
 

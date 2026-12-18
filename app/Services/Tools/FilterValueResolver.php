@@ -14,6 +14,7 @@ use App\Services\Analytics\SupplierGroups;
 use App\Services\Authorization\AccessScope;
 use App\Services\Authorization\CategoryScope;
 use App\Services\Authorization\StoreScope;
+use App\Services\Dashboards\FilterNames;
 use App\Services\Data\ClickHouseService;
 use Illuminate\Support\Facades\Cache;
 
@@ -476,6 +477,21 @@ final class FilterValueResolver
                 continue;
             }
 
+            // Магазин, названный не так, как в данных, но однозначно: «34мкр» вместо «Магазин Амид-12 (34 мкр.)», «магазина 8».
+            // Модель передаёт название в том виде, как его написал человек, и отказ «такого значения нет» при существующем
+            // магазине оставлял вопрос без ответа. Однозначное название приводится к записи данных и называется в ответе;
+            // двусмысленное («8мкр» — два магазина) по-прежнему не угадывается.
+            if ($column === 'warehouse') {
+                $fits = FilterNames::fitting($value, $known);
+
+                if (count($fits) === 1) {
+                    $values[] = $fits[0];
+                    $resolutions[] = ['column' => $column, 'requested' => $value, 'resolved' => $fits[0]];
+
+                    continue;
+                }
+            }
+
             // «Магазин Амид- 9» есть в справочнике магазинов, но последние чеки у него в январе, а витрина продаж начинается
             // с сентября: в продажах его нет. «Такого магазина нет в данных» здесь ложь — магазин есть, нет строк за период.
             // Значение остаётся в отборе, запрос выполняется и честно возвращает пустоту, а ответ говорит, что проверено.
@@ -855,6 +871,11 @@ final class FilterValueResolver
             }
 
             public function countNamesWithAllStems(array $stems): int
+            {
+                return 0;
+            }
+
+            public function countNamesInCategories(array $categories, array $stems): int
             {
                 return 0;
             }

@@ -35,6 +35,8 @@ final class QueryMeaningGuard
         'категориям' => ['category'],
         'товарам' => ['product_name', 'sku'],
         'артикулам' => ['sku'],
+        // Длиннее — раньше: «по дням недели» разрез по дню недели, а не по дате.
+        'дням недели' => ['weekday'],
         'дням' => ['day', 'date'],
         'неделям' => ['week'],
         'месяцам' => ['month'],
@@ -49,6 +51,15 @@ final class QueryMeaningGuard
         $verdict = $this->findings($question, $calls);
         if ($verdict === []) {
             return null;
+        }
+
+        // Просили показать, что внутри, а посчитано число: причина не в показателе или периоде, и обычное «уточните
+        // показатель» увело бы в сторону.
+        foreach ($verdict as $item) {
+            if ($item['findings'][0]->kind === MeaningMismatch::AnswerShape) {
+                return 'Вы просили показать, что внутри (товары, позиции чека), а по этому запросу посчитано только число. '
+                    .'Уточните, что показать: например, «покажи один чек на сумму больше 1500 за ноябрь» или «какие товары чаще всего покупают».';
+            }
         }
 
         $reasons = array_map(static fn (array $item): string => $item['findings'][0]->reason, $verdict);
@@ -103,8 +114,8 @@ final class QueryMeaningGuard
         }
 
         $verdict = [];
-        foreach ($pivots as $call) {
-            $found = $this->mismatches($q, $clean, $call, $spelling);
+        foreach ($pivots as $index => $call) {
+            $found = $this->mismatches($q, $clean, $call, $spelling, $this->dimensionsOfOthers($pivots, $index), $this->measuresOfOthers($pivots, $index));
             if ($found === []) {
                 return [];
             }
@@ -112,6 +123,72 @@ final class QueryMeaningGuard
         }
 
         return $verdict;
+    }
+
+    /**
+     * Вопрос просит показать, что внутри: товары, позиции, состав чека.
+     */
+    private function asksToShowContents(string $clean): bool
+    {
+        return preg_match('/(?<![\p{L}])(?:покажи\p{L}*|показать|выведи\p{L}*|перечисли\p{L}*|что\s+за|какие|что\s+в|что\s+было|состав\p{L}*|что\s+(?:покупал|купил)\p{L}*)(?![\p{L}])/u', $clean) === 1
+            && preg_match('/(?<![\p{L}])(?:товар\p{L}*|позици\p{L}*|чек\p{L}*|покупк\p{L}*|состав\p{L}*)/u', $clean) === 1
+            && preg_match('/(?<![\p{L}])(?:сколько|количеств\p{L}*|числ\p{L}*|посчитай\p{L}*|средн\p{L}*|медиан\p{L}*|всего|итог\p{L}*)(?![\p{L}])/u', $clean) !== 1;
+    }
+
+    /**
+     * Показатели всех расчётов вопроса, кроме одного.
+     *
+     * @param  list<ToolCall>  $pivots
+     * @return list<string>
+     */
+    private function measuresOfOthers(array $pivots, int $except): array
+    {
+        $measures = [];
+
+        foreach ($pivots as $index => $call) {
+            if ($index === $except) {
+                continue;
+            }
+
+            $listed = (array) ($call->result['data']['measures'] ?? $call->arguments['measures'] ?? []);
+            array_push($measures, ...array_map('strval', array_is_list($listed) ? $listed : array_keys($listed)));
+        }
+
+        return array_values(array_unique($measures));
+    }
+
+    /**
+     * Разрезы других расчётов вопроса, у которых свои показатели.
+     *
+     * @param  list<ToolCall>  $pivots
+     * @return list<string>
+     */
+    private function dimensionsOfOthers(array $pivots, int $except): array
+    {
+        $own = $this->measureKeys($pivots[$except]);
+        $dimensions = [];
+
+        foreach ($pivots as $index => $call) {
+            // Расчёт с теми же показателями — не «вторая таблица парной фразы», а недостающая часть общего разреза:
+            // «маржа по категориям и по месяцам» требует оба разреза в одном результате.
+            if ($index !== $except && $this->measureKeys($call) !== $own) {
+                array_push($dimensions, ...array_values((array) ($call->result['data']['dimensions'] ?? $call->arguments['dimensions'] ?? [])));
+            }
+        }
+
+        return array_values(array_unique($dimensions));
+    }
+
+    /**
+     * @return list<string> показатели расчёта по алфавиту
+     */
+    private function measureKeys(ToolCall $call): array
+    {
+        $listed = (array) ($call->result['data']['measures'] ?? $call->arguments['measures'] ?? []);
+        $keys = array_map('strval', array_is_list($listed) ? $listed : array_keys($listed));
+        sort($keys);
+
+        return $keys;
     }
 
     /**
@@ -136,9 +213,11 @@ final class QueryMeaningGuard
      * Все расхождения одного расчёта; порядок проверок прежний, поэтому первое — то, о чём спрашивало прежнее уточнение.
      *
      * @param  array<string, string>  $spelling  название в нижнем регистре => как оно написано в вопросе
+     * @param  list<string>  $siblingDimensions  разрезы остальных расчётов того же вопроса
+     * @param  list<string>  $siblingMeasures  показатели остальных расчётов того же вопроса
      * @return list<MeaningFinding>
      */
-    private function mismatches(string $question, string $clean, ToolCall $call, array $spelling = []): array
+    private function mismatches(string $question, string $clean, ToolCall $call, array $spelling = [], array $siblingDimensions = [], array $siblingMeasures = []): array
     {
         $data = $call->result['data'];
         $args = $call->arguments;
@@ -161,25 +240,48 @@ final class QueryMeaningGuard
                 array_keys(self::SALES_METRICS),
                 static fn (string $metric): bool => preg_match(self::SALES_METRICS[$metric], $clean) === 1,
             ));
+            // «Выручка по дням недели и себестоимость по магазинам»: два расчёта, у каждого свой показатель. Расчёт, у которого
+            // есть свой названный показатель, а остальные названные есть у соседних расчётов, вопросу отвечает.
+            $coversOne = array_intersect($named, $measures) !== [];
             foreach ($named as $metric) {
-                if (! in_array($metric, $measures, true)) {
-                    $found[] = new MeaningFinding(MeaningMismatch::Measure, 'показатель для расчёта', ['measure' => $metric, 'named' => $named]);
+                if (in_array($metric, $measures, true)) {
+                    continue;
                 }
+                if ($coversOne && in_array($metric, $siblingMeasures, true)) {
+                    continue;
+                }
+                $found[] = new MeaningFinding(MeaningMismatch::Measure, 'показатель для расчёта', ['measure' => $metric, 'named' => $named]);
             }
+        }
+
+        // Ответ не того вида: «покажи чек, что за товары» отвечен числом «3044». Просьба показать или перечислить, при этом
+        // ни слова о счёте («сколько», «количество», «средний»), а расчёт — одно число-счётчик без разреза.
+        if ($this->asksToShowContents($clean) && $dimensions === [] && array_diff($measures, ['orders_count']) === []) {
+            $found[] = new MeaningFinding(MeaningMismatch::AnswerShape, 'показать содержимое, а не число', ['asked' => 'contents']);
         }
 
         $names = implode('|', array_keys(self::BREAKDOWNS));
         if (! preg_match('/\b(?:сколько|всего|итог|кроме|исключая|вместе|суммарно|в\s+целом)\b/u', $clean)
             && preg_match_all('/\bпо\s+(?:всем\s+)?(?:'.$names.')\b(?:(?:\s+и\s+|,\s*)(?:'.$names.')\b)*/u', $clean, $groups)) {
             $reported = [];
+            $named = [];
             foreach ($groups[0] as $phrase) {
                 preg_match_all('/\b(?:'.$names.')\b/u', $phrase, $requested);
-                foreach ($requested[0] as $name) {
-                    if (! array_intersect(self::BREAKDOWNS[$name], $dimensions) && ! isset($reported[$name])) {
-                        $reported[$name] = true;
-                        $found[] = new MeaningFinding(MeaningMismatch::Breakdown, 'разбивку по '.$name, ['dimensions' => self::BREAKDOWNS[$name]]);
-                    }
+                array_push($named, ...$requested[0]);
+            }
+            // Фраза «по магазинам и по категориям» честно делится на несколько таблиц, по одной на разрез. Расчёт, у которого
+            // есть свой названный разрез, а остальные названные разрезы есть у соседних расчётов того же вопроса, вопросу
+            // отвечает: расхождения тут нет. Расчёт вообще без названного разреза остаётся расхождением.
+            $coversOneNamed = array_filter($named, static fn (string $name): bool => array_intersect(self::BREAKDOWNS[$name], $dimensions) !== []) !== [];
+            foreach ($named as $name) {
+                if (array_intersect(self::BREAKDOWNS[$name], $dimensions) || isset($reported[$name])) {
+                    continue;
                 }
+                if ($coversOneNamed && array_intersect(self::BREAKDOWNS[$name], $siblingDimensions) !== []) {
+                    continue;
+                }
+                $reported[$name] = true;
+                $found[] = new MeaningFinding(MeaningMismatch::Breakdown, 'разбивку по '.$name, ['dimensions' => self::BREAKDOWNS[$name]]);
             }
         }
 
@@ -189,7 +291,8 @@ final class QueryMeaningGuard
             $found[] = new MeaningFinding(MeaningMismatch::TopSize, 'число позиций рейтинга', ['limit' => (int) $top[1]]);
         }
 
-        $ascending = preg_match('/\b(?:по возрастанию|наименьш|сам\p{L}*\s+низк)/u', $clean);
+        // «5 худших», «три слабых магазина» — тоже порядок от меньшего: прежде такой рейтинг шёл от лучших, и «худшие» были лучшими.
+        $ascending = preg_match('/\b(?:по возрастанию|наименьш|сам\p{L}*\s+низк|худш|слаб\p{L}*\s+(?:магазин|категор|товар|позиц))/u', $clean);
         $descending = preg_match('/\b(?:по убыванию|наибольш|сам\p{L}*\s+высок)/u', $clean);
         if ($ascending !== $descending && isset($args['order_direction']) && in_array($args['order_by'] ?? null, $measures, true)
             && ($data['truncated'] ?? false) && $args['order_direction'] !== ($ascending ? 'asc' : 'desc')) {

@@ -67,6 +67,21 @@ final class FollowUpResolver
             return FollowUpResolution::none();
         }
 
+        // Прошлый ответ — показ чека: «покажи на магазин 5», «а за октябрь», «покажи 5 чеков», «а больше 2000» меняют
+        // параметры показа, а не начинают новый вопрос (без этого уточнение уходило в справку о магазине). Проверяется
+        // раньше прочих разборов: слово «чеков» они принимали за название источника и отвечали «ничего не меняется».
+        if (($frame->plan['tool'] ?? null) === 'show_receipt') {
+            $isBare = ! $this->mentionsAny($lower, 'question_words') && count($words) <= self::BARE_MAX_WORDS;
+
+            if ($this->startsWithLead($lower) || $isBare) {
+                $edit = $this->editReceipt($frame, $this->planner->followUpDelta($text), $lower);
+
+                if ($edit->kind !== FollowUpResolution::NONE) {
+                    return $edit;
+                }
+            }
+        }
+
         if (preg_match('/^(?:а\s+|теперь\s+)?(?:сравни(?:те)?|сопоставь(?:те)?|compare)(?:\s+(?:их|оба периода|эти периоды|them))?[.?!]*$/u', $lower)) {
             return $this->compareWindows($frame, $frame->toPlan(), ['сравнение']);
         }
@@ -135,6 +150,12 @@ final class FollowUpResolver
             }
         }
 
+        // Название товара, которого нет в прежнем отборе по категории, — новый предмет, а не уточнение: «майонез Calve» после
+        // рейтинга горошка прилипал к категории «Горошек» и отвечался «ни одна строка не подошла». Проверяет справочник.
+        if ($this->namesAnotherProduct($frame, $delta)) {
+            return FollowUpResolution::none();
+        }
+
         // «По магазину <название>»: слово «магазин» — не разрез, когда отбор по магазину назван.
         $filterColumns = array_values(array_unique(array_column($delta['filters'], 'column')));
 
@@ -166,6 +187,100 @@ final class FollowUpResolver
         }
 
         return $this->apply($frame, $delta, $text, $asksForRest);
+    }
+
+    /**
+     * Реплика называет только товар (слова названия), и в категориях прежнего отбора такого наименования нет.
+     *
+     * @param  array<string, mixed>  $delta
+     */
+    private function namesAnotherProduct(DialogueFrame $frame, array $delta): bool
+    {
+        $filters = (array) ($delta['filters'] ?? []);
+
+        if ($filters === [] || $delta['period'] !== null || $delta['measure'] !== null || $delta['dimension'] !== null
+            || $delta['direction'] !== null || $delta['limit'] !== null || $delta['exclusion'] || $delta['view']) {
+            return false;
+        }
+
+        $words = [];
+
+        foreach ($filters as $filter) {
+            if (($filter['column'] ?? null) !== 'product_name' || ! in_array($filter['operator'] ?? null, ['word_starts', 'words_start'], true)) {
+                return false;
+            }
+
+            array_push($words, ...array_values(array_filter((array) ($filter['value'] ?? []), 'is_string')));
+        }
+
+        $categories = [];
+
+        foreach ((array) ($frame->plan['arguments']['filters'] ?? []) as $filter) {
+            if (is_array($filter) && ($filter['column'] ?? null) === 'category' && in_array($filter['operator'] ?? null, ['eq', 'in'], true)) {
+                array_push($categories, ...array_values(array_filter((array) ($filter['value'] ?? []), 'is_string')));
+            }
+        }
+
+        return $words !== [] && $categories !== [] && $this->planner->productFitsCategories($categories, $words) === false;
+    }
+
+    /**
+     * Правка показа чека: магазин, период, число чеков, порог суммы. Всё остальное оставляется прежним.
+     *
+     * @param  array<string, mixed>  $delta
+     */
+    private function editReceipt(DialogueFrame $frame, array $delta, string $lower): FollowUpResolution
+    {
+        $arguments = $frame->plan['arguments'];
+        $changes = [];
+
+        foreach ((array) $delta['filters'] as $filter) {
+            if (($filter['column'] ?? null) === 'warehouse' && ($filter['operator'] ?? 'eq') === 'eq') {
+                $value = is_array($filter['value'] ?? null) ? ($filter['value'][0] ?? null) : ($filter['value'] ?? null);
+
+                if (is_string($value) && $value !== '') {
+                    $arguments['warehouse'] = $value;
+                    $changes[] = 'магазин';
+                }
+            }
+        }
+
+        if ($delta['period'] !== null) {
+            unset($arguments['period'], $arguments['period_start'], $arguments['period_end'], $arguments['assumed_period']);
+            $arguments = [...$arguments, ...$delta['period']];
+            $changes[] = 'период';
+        }
+
+        // «Покажи 5 чеков», «три чека»: число названо перед словом «чек».
+        if (preg_match('/(?<![\p{L}\d])(\d{1,2}|один|одн\p{L}+|два|две|три|четыре|пять)\s+чек/u', $lower, $count) === 1) {
+            $words = ['один' => 1, 'два' => 2, 'две' => 2, 'три' => 3, 'четыре' => 4, 'пять' => 5];
+            $arguments['limit'] = max(1, min(20, $words[$count[1]] ?? (ctype_digit($count[1]) ? (int) $count[1] : 1)));
+            $changes[] = 'число чеков';
+        } elseif (is_int($delta['limit']) && $delta['limit'] > 0) {
+            $arguments['limit'] = min(20, $delta['limit']);
+            $changes[] = 'число чеков';
+        }
+
+        $amount = static fn (string $text): ?float => is_numeric($clean = preg_replace('/\s+/u', '', $text)) ? (float) $clean : null;
+
+        if (preg_match('/(?<![\p{L}])(?:больше|более|свыше|выше|дороже)\s+(\d[\d\s]*)/u', $lower, $above) === 1 && ($value = $amount($above[1])) !== null) {
+            unset($arguments['total_gte'], $arguments['total_lt'], $arguments['total_lte']);
+            $arguments['total_gt'] = $value;
+            $changes[] = 'порог суммы';
+        } elseif (preg_match('/(?<![\p{L}])(?:меньше|менее|ниже|дешевле)\s+(\d[\d\s]*)/u', $lower, $below) === 1 && ($value = $amount($below[1])) !== null) {
+            unset($arguments['total_gt'], $arguments['total_gte'], $arguments['total_lte']);
+            $arguments['total_lt'] = $value;
+            $changes[] = 'порог суммы';
+        }
+
+        if ($changes === []) {
+            return FollowUpResolution::none();
+        }
+
+        return FollowUpResolution::plans(
+            [new QueryPlan('show_receipt', $arguments, $frame->plan['stage'], 'Изменён показ чека', periodIsDeliberate: $frame->plan['period_is_deliberate'])],
+            $changes,
+        );
     }
 
     /**

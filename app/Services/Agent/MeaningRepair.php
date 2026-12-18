@@ -59,6 +59,8 @@ final class MeaningRepair
                 MeaningMismatch::Breakdown => $this->withBreakdown($args, $table, (array) ($finding->expected['dimensions'] ?? []), $finding->reason),
                 MeaningMismatch::TopSize => $this->withLimit($args, (int) ($finding->expected['limit'] ?? 0)),
                 MeaningMismatch::SortDirection => $this->withDirection($args, (string) ($finding->expected['order_direction'] ?? '')),
+                // Число вместо показа содержимого перестроить нечем: нужен другой инструмент, а не другие аргументы.
+                MeaningMismatch::AnswerShape => null,
                 MeaningMismatch::FilterName, MeaningMismatch::FilterExclusion => $this->withFilter(
                     $args,
                     $table,
