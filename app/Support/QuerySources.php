@@ -15,6 +15,7 @@ final class QuerySources
     /** @var array<string, array{0: string, 1: string, 2: string}> источник => [подпись, цвет, вид метки] */
     private const KNOWN = [
         'llm' => ['Ответ модели', '#2f7d24', ''],
+        'structured_fallback' => ['Разбор моделью, проверено кодом', '#2f7d24', ''],
         'clickhouse' => ['Витрина данных', '#2f7d24', ''],
         'cache' => ['Из кэша', '#2a6fdb', 'cache'],
         'documents' => ['Документы', '#2a6fdb', 'cache'],

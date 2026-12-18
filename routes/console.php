@@ -91,3 +91,25 @@ Schedule::command('analytics:tools-selftest')
     ->withoutOverlapping()
     ->runInBackground()
     ->sendOutputTo(storage_path('logs/tools-selftest.log'));
+
+/*
+|--------------------------------------------------------------------------
+| Оповещения и отчёты по расписанию
+|--------------------------------------------------------------------------
+|
+| Обе команды идемпотентны: правило или отчёт выполняется, только если после последнего
+| выполнения наступило новое место расписания, поэтому частый запуск безопасен. Расчёт идёт
+| по правам владельца; сбой источника даёт «не проверено», а не «ок» и не нули.
+| Правило, которое не удалось проверить, перепроверяется через 15 минут.
+*/
+Schedule::command('alerts:run')
+    ->everyFifteenMinutes()
+    ->withoutOverlapping(10)
+    ->runInBackground()
+    ->sendOutputTo(storage_path('logs/alerts-run.log'));
+
+Schedule::command('reports:run')
+    ->hourly()
+    ->withoutOverlapping(30)
+    ->runInBackground()
+    ->sendOutputTo(storage_path('logs/reports-run.log'));

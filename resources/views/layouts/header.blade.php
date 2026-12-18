@@ -71,6 +71,8 @@
     </div>
 
     <div class="ml-auto flex items-center gap-3">
+        <x-page.alerts-bell :count="$alertsUnreadCount ?? 0" />
+
         <span class="hidden items-center gap-2 rounded-full bg-brand-100 px-2.5 py-1 text-xs font-semibold text-brand-800 xl:inline-flex">
             <span class="status-dot"></span> Защищено
         </span>

@@ -5,13 +5,21 @@ namespace App\Providers;
 use App\Contracts\DescribesColumnTypes;
 use App\Contracts\GrantsReadAccess;
 use App\Contracts\ProbesTheSqlSource;
+use App\Models\AlertEvent;
+use App\Models\AlertRule;
 use App\Models\ConversationExport;
+use App\Models\Dashboard;
 use App\Models\DatabaseAccessRequest;
 use App\Models\Department;
+use App\Models\ScheduledReport;
+use App\Models\ScheduledReportRun;
 use App\Models\User;
+use App\Policies\AlertOwnershipPolicy;
 use App\Policies\ChatAccessPolicy;
 use App\Policies\ConversationExportPolicy;
+use App\Policies\DashboardPolicy;
 use App\Policies\DatabaseAccessRequestPolicy;
+use App\Services\Analytics\SourceHealth;
 use App\Services\Data\MysqlReadGrantExecutor;
 use App\Services\Data\OneCMysqlProbe;
 use Illuminate\Contracts\View\View as ViewContract;
@@ -26,7 +34,7 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        $this->app->singleton(\App\Services\Analytics\SourceHealth::class);
+        $this->app->singleton(SourceHealth::class);
         $this->app->bind(ProbesTheSqlSource::class, OneCMysqlProbe::class);
         $this->app->bind(GrantsReadAccess::class, MysqlReadGrantExecutor::class);
         $this->app->bind(DescribesColumnTypes::class, OneCMysqlProbe::class);
@@ -40,6 +48,12 @@ class AppServiceProvider extends ServiceProvider
         Gate::policy(Department::class, ChatAccessPolicy::class);
         Gate::policy(ConversationExport::class, ConversationExportPolicy::class);
         Gate::policy(DatabaseAccessRequest::class, DatabaseAccessRequestPolicy::class);
+        // Дашборды: чужой и недоступный отвечает 404. Правила, события и отчёты оповещений видит только владелец.
+        Gate::policy(Dashboard::class, DashboardPolicy::class);
+        Gate::policy(AlertRule::class, AlertOwnershipPolicy::class);
+        Gate::policy(AlertEvent::class, AlertOwnershipPolicy::class);
+        Gate::policy(ScheduledReport::class, AlertOwnershipPolicy::class);
+        Gate::policy(ScheduledReportRun::class, AlertOwnershipPolicy::class);
         Gate::define('manage-one-c', static fn (User $user): bool => $user->hasRole('admin'));
         // Раздел «Аналитика»: администратору открыт всегда, остальным — по праву view_analytics, которое выдаёт администратор.
         Gate::define('view-analytics', static fn (User $user): bool => $user->hasRole('admin') || $user->can('view_analytics'));
@@ -50,6 +64,15 @@ class AppServiceProvider extends ServiceProvider
         // Значок «запросы на подключение базы» в шапке: гость и страницы без входа получают 0.
         View::composer('layouts.*', static function (ViewContract $view): void {
             $view->with('dbAccessBadgeCount', DatabaseAccessRequest::badgeCountFor(request()->user()));
+            // Число непрочитанных событий оповещений — на колокольчике в шапке и у пункта «Оповещения».
+            // Считается один раз за запрос: компоновщик вызывается для каждого шаблона раскладки.
+            $request = request();
+
+            if (! $request->attributes->has('alerts_unread_count')) {
+                $request->attributes->set('alerts_unread_count', AlertEvent::unreadCountFor($request->user()));
+            }
+
+            $view->with('alertsUnreadCount', $request->attributes->get('alerts_unread_count'));
         });
     }
 }

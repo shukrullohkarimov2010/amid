@@ -2695,3 +2695,6 @@ html.dark .ai-chart-container,html[data-theme=dark] .ai-chart-container{--ai-sof
 /* Карточка «Источники ответов» тянется по высоте соседнего графика: кольцо стоит посередине свободного места, а не у верхнего края. */
 .donut-card { display: flex; flex-direction: column; }
 .donut-card > div:last-child { display: flex; flex: 1; flex-direction: column; justify-content: center; }
+
+/* Колокольчик оповещений в шапке: значок стоит поверх колокольчика, а не в строке с ним. */
+[data-alerts-bell] .side-badge { position: absolute; top: -0.125rem; right: -0.125rem; margin-left: 0; box-shadow: 0 0 0 2px #ffffff; }

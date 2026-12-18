@@ -6,6 +6,7 @@ namespace App\Services\Agent;
 
 use App\Contracts\DescribesTheAgent;
 use App\Contracts\KnowsTheAssortment;
+use App\Contracts\KnowsTheStores;
 use App\Contracts\LLMDriver;
 use App\Contracts\OperatesOnUploadedDataset;
 use App\Contracts\RequiresDataSource;
@@ -14,6 +15,7 @@ use App\Contracts\RequiresGroundedText;
 use App\Contracts\SourceAgnostic;
 use App\Contracts\ToolInterface;
 use App\DTO\Agent\Audience;
+use App\DTO\Agent\MeaningRepairResult;
 use App\DTO\Agent\QueryPlan;
 use App\DTO\ToolCall;
 use App\DTO\ToolCallDefinition;
@@ -23,22 +25,26 @@ use App\Exceptions\DataSourceUnavailableException;
 use App\Models\OneCSetting;
 use App\Models\User;
 use App\Services\Analytics\AnalyticsSchema;
-use App\Services\Analytics\SourceHealth;
 use App\Services\Analytics\ClosestProducts;
 use App\Services\Analytics\MartOrigin;
+use App\Services\Analytics\PeriodResolver;
 use App\Services\Analytics\Provenance;
+use App\Services\Analytics\SourceHealth;
 use App\Services\Analytics\SupplierGroups;
 use App\Services\Authorization\AccessControlService;
 use App\Services\Authorization\AccessScope;
+use App\Services\Authorization\StoreScope;
 use App\Services\Charts\ChartSpecBuilder;
 use App\Services\Charts\WidgetBuilder;
 use App\Services\Data\ClickHouseService;
+use App\Services\Evaluation\NoLlmDriver;
 use App\Services\Llm\LlmRouter;
 use App\Services\Llm\WebResearch;
 use App\Services\RAG\RAGService;
 use App\Services\Recommendations\EffectReport;
 use App\Services\Recommendations\RecommendationEffect;
 use App\Services\Recommendations\RecommendationJournal;
+use App\Services\Tools\FilterValueResolver;
 use App\Services\Uploads\ActiveSourceResolver;
 use App\Services\Verification\AnswerExtractor;
 use App\Services\Verification\AnswerLanguageGuard;
@@ -537,6 +543,41 @@ class AgentService
 
     /** @var list<array{from: string, to: string}> как поняты слова с опечатками в текущем вопросе */
     private array $typoCorrections = [];
+
+    /** Пометка над ответом: запрос перестроен автоматически или вопрос разобран моделью; null — пометки нет */
+    private ?string $meaningNote = null;
+
+    /** Источник итогового ответа: `llm`, а у ответа по запасному пути «структурный запрос» — `structured_fallback` */
+    private string $answerSource = 'llm';
+
+    /**
+     * Сведения об автоматической починке или запасном пути для метаданных ответа.
+     *
+     * @var array<string, mixed>
+     */
+    private array $answerExtras = [];
+
+    /**
+     * Что перестроено автоматически: идентификаторы новых вызовов и список изменений.
+     *
+     * @var array{ids: list<string>, changes: list<string>}|null
+     */
+    private ?array $repairResult = null;
+
+    /**
+     * Что предложила модель и код принял: идентификатор вызова и описание для пометки.
+     *
+     * @var array{id: string, summary: list<string>}|null
+     */
+    private ?array $structuredResult = null;
+
+    /** Попытка перестроить вызов по расхождению с вопросом уже была: не более одной на вопрос */
+    private bool $meaningRepairTried = false;
+
+    /** Модель уже просили предложить структуру запроса: один вызов на вопрос */
+    private bool $structuredTried = false;
+
+    private ?WarehouseResolver $storeResolver = null;
 
     /** Кадр удавшегося запроса текущего вопроса (`meta.frame` ответа); null — состояние диалога выключено или плана нет */
     private ?DialogueFrame $frameForAnswer = null;
@@ -1212,6 +1253,7 @@ class AgentService
         $this->typoCorrections = [];
         $this->frameForAnswer = null;
         $this->languageRecord = null;
+        $this->forgetMeaningState();
         app(SourceHealth::class)->begin();
         $response = $this->answerQuery($query, $user, $options);
         $outage = $this->outageInsteadOfMisunderstanding($response->source, $response->metadata);
@@ -1227,7 +1269,7 @@ class AgentService
             );
         }
 
-        $note = TypoCorrector::note($this->typoCorrections);
+        $note = $this->answerPreface();
 
         return $note === '' ? $response : new AgentResponse(
             content: $note.'
@@ -1616,6 +1658,18 @@ class AgentService
                         'attempts' => $forceToolAttempts,
                     ]);
 
+                    // Правила вопрос не поняли, модель инструмент не выбрала: последний шанс — структура запроса от модели, проверенная кодом.
+                    $structured = $onDataset ? null : $this->structuredFallbackCall($sanitizedQuery, $user, $failedPlanned);
+
+                    if ($structured !== null) {
+                        $toolCallHistory[] = $structured;
+                        $toolCallCount++;
+                        $lastContent = '';
+                        $messages[] = ['role' => 'tool', 'content' => json_encode($this->compactForModel($structured->result ?? []), JSON_THROW_ON_ERROR), 'tool_call_id' => $structured->id];
+
+                        break;
+                    }
+
                     // Витрина на месте — не понят вопрос. Отказ источника
                     // отличается от непонимания: см. sourceOutage().
                     [$noAnswer, $clarification] = $this->withClarification(
@@ -1706,6 +1760,15 @@ class AgentService
             }
         }
 
+        // Правила вопрос не поняли, и ни один инструмент не выбран: модель один раз предлагает структуру запроса,
+        // а код проверяет её и исполняет готовым инструментом. Не прошло проверку — ниже прежнее «не понял».
+        if ($toolCallHistory === [] && ! $onDataset && ($structured = $this->structuredFallbackCall($sanitizedQuery, $user, $failedPlanned)) !== null) {
+            $toolCallHistory[] = $structured;
+            $toolCallCount++;
+            $lastContent = '';
+            $messages[] = ['role' => 'tool', 'content' => json_encode($this->compactForModel($structured->result ?? []), JSON_THROW_ON_ERROR), 'tool_call_id' => $structured->id];
+        }
+
         // Ответ на вопрос о данных собирается из результатов инструментов
         // отдельным коротким запросом — см. composeMessages(). Собственный
         // текст модели, написанный внутри длинного диалога, для этого не
@@ -1740,7 +1803,30 @@ class AgentService
         $lastContent = $this->ensureRussian($lastContent, $options);
         $lastContent = $this->nonEmptyAnswer($lastContent, $toolCallHistory);
         if (! $onDataset) {
-            $lastContent = (new QueryMeaningGuard)->clarification($sanitizedQuery, $toolCallHistory) ?? $lastContent;
+            // Расхождение вопроса с посчитанным сначала чинится один раз по названному в вопросе, и только потом — уточнение.
+            $repair = $this->repairedByMeaning($sanitizedQuery, $toolCallHistory, $user, $options);
+
+            // Источник отказал в этом вопросе (до починки или на перестроенном вызове): это не «не понял», и отвечает
+            // приложение как при сбое источника.
+            if ($repair->isOutage()) {
+                return $this->buildResponse(
+                    content: $this->repairOutageText($repair),
+                    source: 'clarification',
+                    status: $this->repairOutageStatus($repair),
+                    user: $user,
+                    query: $query,
+                    startTime: $startTime,
+                    metadata: ['tool_calls' => [], 'total_tool_calls' => 0, 'is_data_query' => $isDataQuery],
+                );
+            }
+
+            if ($repair->isRepaired()) {
+                $toolCallHistory = $repair->history;
+                $toolCallCount++;
+                $lastContent = $repair->content;
+            } else {
+                $lastContent = (new QueryMeaningGuard)->clarification($sanitizedQuery, $toolCallHistory) ?? $lastContent;
+            }
         }
 
         // Отказ «условие не применено» написан приложением: результаты инструментов отвечают на другой вопрос,
@@ -1798,9 +1884,14 @@ class AgentService
             $verifiedContent = $this->say(self::VERIFICATION_FAILED);
         }
 
+        // Пометка об автоматическом уточнении или разборе моделью — только у ответа, который остался ответом по данным.
+        if ($clarification === null && ! $conditionRefusal && $status !== AnswerStatus::TechnicalError) {
+            $this->markMeaningWork($toolCallHistory);
+        }
+
         return $this->buildResponse(
             content: (new ChartClaimGuard)->withoutPseudoDiagrams($this->formatNumbersForReading($verifiedContent)),
-            source: 'llm',
+            source: $this->answerSource,
             status: $status,
             user: $user,
             query: $query,
@@ -1813,7 +1904,7 @@ class AgentService
                 'intent' => $intentResult['intent'],
                 'intent_confidence' => $intentResult['confidence'],
                 'clarification' => $clarification,
-            ],
+            ] + $this->answerExtras,
         );
     }
 
@@ -1839,13 +1930,14 @@ class AgentService
         $noted = false;
         $this->frameForAnswer = null;
         $this->languageRecord = null;
+        $this->forgetMeaningState();
         app(SourceHealth::class)->begin();
 
         foreach ($this->streamAnswer($query, $user, $options) as $event) {
-            // Строка «понял … как …» стоит перед первым куском ответа и перед каждой его заменой целиком.
+            // Строка «понял … как …» (и пометка об автоматическом уточнении) стоит перед первым куском ответа и перед каждой его заменой целиком.
             if (preg_match('/^event: (token|replace)\r?\ndata: (.*?)\r?\n\r?\n$/s', $event, $parts) === 1
                 && ($parts[1] === 'replace' || ! $noted)
-                && ($note = TypoCorrector::note($this->typoCorrections)) !== '') {
+                && ($note = $this->answerPreface()) !== '') {
                 $payload = json_decode($parts[2], true);
 
                 if (is_array($payload) && is_string($payload[$parts[1]] ?? null)) {
@@ -2745,6 +2837,24 @@ class AgentService
             }
         }
 
+        // Правила вопрос не поняли, и ни один инструмент не выбран: модель один раз предлагает структуру запроса,
+        // а код проверяет её и исполняет готовым инструментом. Не прошло проверку — ниже прежнее «не понял».
+        if ($toolCallHistory === [] && ! $onDataset && $this->mayProposeStructure($failedPlanned)) {
+            yield $this->stageEvent('structure', 'Разбираю вопрос языковой моделью и проверяю разбор по данным', 'running');
+
+            $structured = $this->structuredFallbackCall($sanitizedQuery, $user, $failedPlanned);
+
+            yield $this->stageEvent('structure', 'Разбираю вопрос языковой моделью и проверяю разбор по данным', $structured !== null ? 'done' : 'failed');
+
+            if ($structured !== null) {
+                $toolCallHistory[] = $structured;
+                $toolsExecuted = true;
+                $cannotInterpret = false;
+                $fullContent = '';
+                $messages[] = ['role' => 'tool', 'content' => json_encode($this->compactForModel($structured->result ?? []), JSON_THROW_ON_ERROR), 'tool_call_id' => $structured->id];
+            }
+        }
+
         // Текст о непонятом вопросе написан приложением, а не моделью,
         // и данных не содержит вовсе. Проверка «взяты ли цифры из данных»
         // отвергала его целиком и подменяла на «У меня нет данных» — то есть
@@ -2799,7 +2909,25 @@ class AgentService
         $fullContent = $this->ensureRussian($fullContent, $options);
         $fullContent = $this->nonEmptyAnswer($fullContent, $toolCallHistory);
         if (! $onDataset) {
-            $fullContent = (new QueryMeaningGuard)->clarification($sanitizedQuery, $toolCallHistory) ?? $fullContent;
+            // Расхождение вопроса с посчитанным сначала чинится один раз по названному в вопросе, и только потом — уточнение.
+            $repair = $this->repairedByMeaning($sanitizedQuery, $toolCallHistory, $user, $options);
+
+            // Источник отказал в этом вопросе (до починки или на перестроенном вызове): это не «не понял», и отвечает
+            // приложение как при сбое источника.
+            if ($repair->isOutage()) {
+                foreach ($this->clarificationEvents($this->repairOutageText($repair), null, $isDataQuery, $startTime, $streamedToClient !== '', $this->repairOutageStatus($repair)) as $event) {
+                    yield $event;
+                }
+
+                return;
+            }
+
+            if ($repair->isRepaired()) {
+                $toolCallHistory = $repair->history;
+                $fullContent = $repair->content;
+            } else {
+                $fullContent = (new QueryMeaningGuard)->clarification($sanitizedQuery, $toolCallHistory) ?? $fullContent;
+            }
         }
         $contentReplaced = $fullContent !== $beforeFinalFixes;
 
@@ -2894,6 +3022,9 @@ class AgentService
         yield $this->stageEvent('verify', 'Все цифры подтверждены данными', 'done');
         yield $this->stageEvent('answer', 'Готовлю ответ', 'running');
 
+        // Ответ остался ответом по данным: пометка об автоматическом уточнении или разборе моделью идёт перед его первым куском.
+        $this->markMeaningWork($toolCallHistory);
+
         // Разряды расставляются последними: рубежи сверяют числа
         // с результатами инструментов, а решение об отказе принято выше
         // по неизменённому тексту.
@@ -2937,7 +3068,7 @@ class AgentService
         yield "event: done\ndata: ".json_encode([
             'execution_time_ms' => $executionTime,
             'total_tool_calls' => count($toolCallHistory),
-            'source' => 'llm',
+            'source' => $this->answerSource,
             'status' => $this->finalStatus($verifiedContent, $fullContent, false, $toolCallHistory, $failedPlanned)->value,
             'is_data_query' => $isDataQuery,
             'intent' => $intentResult['intent'],
@@ -2959,7 +3090,7 @@ class AgentService
             // пользователь получал бы «я не понял», нажав кнопку, которую
             // ему предложило само приложение.
             'suggestions' => (new FollowUpSuggester($this->planner))->for($sanitizedQuery, $toolCallHistory, $this->askedBefore),
-        ])."\n\n";
+        ] + $this->answerExtras)."\n\n";
     }
 
     /**
@@ -6544,6 +6675,347 @@ class AgentService
             $user,
             fn (): array => app(AbsentProductCheck::class, ['llm' => $this->llm])->review($query, $checked),
         );
+    }
+
+    /**
+     * Забыть всё, что относится к прошлому вопросу: пометки, источник ответа, попытки починки и запасного пути.
+     */
+    private function forgetMeaningState(): void
+    {
+        $this->meaningNote = null;
+        $this->answerSource = 'llm';
+        $this->answerExtras = [];
+        $this->repairResult = null;
+        $this->structuredResult = null;
+        $this->meaningRepairTried = false;
+        $this->structuredTried = false;
+    }
+
+    /**
+     * Пометки над ответом: как поняты слова с опечатками и что запрос уточнён автоматически либо разобран моделью.
+     */
+    private function answerPreface(): string
+    {
+        return trim(implode("\n\n", array_filter(
+            [TypoCorrector::note($this->typoCorrections), (string) $this->meaningNote],
+            static fn (string $note): bool => $note !== '',
+        )));
+    }
+
+    /**
+     * Закрепить за ответом пометку и источник, если расчёт, на котором он стоит, перестроен автоматически или предложен моделью.
+     *
+     * Вызывается, когда ответ уже остался ответом по данным: пометка к уточнению или отказу была бы ложью.
+     *
+     * @param  array<int, ToolCall>  $history  вызовы, по которым построен ответ
+     */
+    private function markMeaningWork(array $history): void
+    {
+        $ids = array_map(static fn (ToolCall $call): string => $call->id, $history);
+
+        if ($this->repairResult !== null && array_intersect($this->repairResult['ids'], $ids) !== []) {
+            $this->meaningNote = MeaningRepair::note($this->repairResult['changes']);
+            $this->answerExtras['meaning_repair'] = ['changes' => $this->repairResult['changes']];
+        }
+
+        if ($this->structuredResult !== null && in_array($this->structuredResult['id'], $ids, true)) {
+            $this->meaningNote = $this->say(
+                'Вопрос не удалось разобрать по правилам, поэтому его разобрала языковая модель; код проверил её разбор по схеме, правам и данным и посчитал готовым инструментом: :summary.',
+                ['summary' => implode('; ', $this->structuredResult['summary'])],
+            );
+            $this->answerSource = 'structured_fallback';
+            $this->answerExtras['structured_fallback'] = ['summary' => $this->structuredResult['summary']];
+        }
+    }
+
+    /**
+     * Перестроить вызов по расхождению вопроса с посчитанным — один раз на вопрос.
+     *
+     * Сторож (`QueryMeaningGuard`) называет вид расхождения и ожидаемое значение; по ним `MeaningRepair` строит аргументы
+     * только из названного в вопросе. Вызов исполняется тем же путём, что и план (права роли, ограничения по категориям
+     * и магазинам, проверки инструмента), и принимается, только если сторож теперь доволен, строки есть, а названия найдены
+     * в данных. Иначе ответ идёт прежним путём — уточнением. Отказ источника на перестроенном вызове — не «не понял»:
+     * он возвращается отдельным исходом.
+     *
+     * @param  array<int, ToolCall>  $history  вызовы, по которым получен ответ
+     * @param  array<string, mixed>  $options
+     */
+    private function repairedByMeaning(string $query, array $history, ?User $user, array $options): MeaningRepairResult
+    {
+        $untouched = MeaningRepairResult::untouched();
+
+        if (! config('chat.meaning_repair.enabled', true) || $this->meaningRepairTried) {
+            return $untouched;
+        }
+
+        $guard = new QueryMeaningGuard;
+        $verdict = $guard->findings($query, array_values($history));
+
+        if ($verdict === []) {
+            return $untouched;
+        }
+
+        // Одна попытка на вопрос, удачная или нет.
+        $this->meaningRepairTried = true;
+        $health = app(SourceHealth::class);
+
+        // Источник уже отказал в этом вопросе (сеть, лимит, тайм-аут): расхождение могло возникнуть из-за него — потерянный
+        // поиском магазин или категория, — и уточнение «не понял» назвало бы причиной формулировку. Ответ — о сбое.
+        if ($health->hadTransientFailure()) {
+            return MeaningRepairResult::outage();
+        }
+
+        $tool = $this->tools['run_pivot_query'] ?? null;
+
+        if ($tool === null || ! $tool->authorized($user) || ! $this->sourceReachable($tool) || $health->hadFailure()) {
+            return $untouched;
+        }
+
+        $repairer = new MeaningRepair;
+        $planned = [];
+        $flagged = [];
+
+        foreach ($verdict as $item) {
+            $call = $item['call'];
+            $data = (array) ($call->result['data'] ?? []);
+
+            // Результат уже сужен планом (одна строка из многих, приписка о наличии): перестроенный вызов этого не повторит.
+            if (isset($data['focus']) || isset($data['rows_hidden']) || isset($data['presence_note'])) {
+                return $untouched;
+            }
+
+            $repaired = $repairer->repair($call->arguments, $item['findings'], $this->periodOverride !== null, $this->storeNameResolver($user));
+
+            if ($repaired === null) {
+                return $untouched;
+            }
+
+            $flagged[] = $call;
+            // Одинаковые перестроенные вызовы (части одного составного вопроса) выполняются один раз.
+            $planned[(string) json_encode($repaired['arguments'], JSON_UNESCAPED_UNICODE)] = $repaired;
+        }
+
+        $fresh = [];
+        $changes = [];
+
+        foreach ($planned as $repaired) {
+            $call = $this->callWithChosenPeriod(new ToolCall(uniqid('repair_', true), 'run_pivot_query', $repaired['arguments']));
+            $result = $this->executeToolWithGuard($call, $user, [], $query, planned: true);
+            $executed = new ToolCall($call->id, $call->name, $call->arguments, $result);
+
+            if (($result['success'] ?? false) !== true) {
+                return $this->isSourceFailure($result) ? MeaningRepairResult::outage($executed) : $untouched;
+            }
+
+            // Пустой результат или название, которого нет в данных, — не исправление: прежнее уточнение честнее.
+            if (empty($result['data']['rows']) || ! empty($result['data']['filter_value_not_found'])) {
+                return $untouched;
+            }
+
+            $fresh[] = $executed;
+            array_push($changes, ...$repaired['changes']);
+        }
+
+        $kept = array_values(array_filter($history, static fn (ToolCall $call): bool => ! in_array($call, $flagged, true)));
+        $repairedHistory = [...$kept, ...$fresh];
+
+        if ($guard->findings($query, $repairedHistory) !== []) {
+            return $untouched;
+        }
+
+        $content = $this->composeAnswer($repairedHistory, $query, $options) ?? $this->conclusionsWhenComposeFailed($repairedHistory);
+
+        if ($content === null || trim($content) === '') {
+            return $untouched;
+        }
+
+        $this->repairResult = ['ids' => array_map(static fn (ToolCall $call): string => $call->id, $fresh), 'changes' => array_values(array_unique($changes))];
+
+        Log::info('meaning_repair', ['verdict' => 'repaired', 'changes' => $this->repairResult['changes']]);
+
+        return MeaningRepairResult::repaired($repairedHistory, $this->ensureRussian($content, $options), $this->repairResult['changes']);
+    }
+
+    /**
+     * Текст ответа, когда источник отказал: по перестроенному вызову либо по отказу, записанному в этом вопросе.
+     */
+    private function repairOutageText(MeaningRepairResult $repair): string
+    {
+        if ($repair->failed !== null) {
+            return $this->noAnswerText([], [$repair->failed]);
+        }
+
+        return $this->say(app(SourceHealth::class)->onlyTimeouts() ? self::CHECK_TIMED_OUT : self::CHECK_FAILED);
+    }
+
+    private function repairOutageStatus(MeaningRepairResult $repair): AnswerStatus
+    {
+        return $repair->failed !== null ? AnswerStatusResolver::forFailedPlans([], [$repair->failed]) : AnswerStatus::SourceUnavailable;
+    }
+
+    /**
+     * Результат инструмента — отказ источника (сеть, лимит, тайм-аут, сбой), а не ошибка запроса.
+     *
+     * @param  array<string, mixed>  $result
+     */
+    private function isSourceFailure(array $result): bool
+    {
+        return in_array($result['code'] ?? null, [self::TOOL_ERROR_TIMEOUT, self::TOOL_ERROR_FAILED, 'data_source_unavailable', 'data_source_limit'], true);
+    }
+
+    /**
+     * Магазины для перестройки вызова: название из вопроса находит справочник магазинов, и принимается только один магазин.
+     *
+     * @return \Closure(string, string): ?string
+     */
+    private function storeNameResolver(?User $user): \Closure
+    {
+        return function (string $column, string $name) use ($user): ?string {
+            if ($column !== 'warehouse') {
+                return $name;
+            }
+
+            try {
+                $names = AccessScope::runFor($user, fn (): array => $this->storeNamesIn('магазин '.$name));
+            } catch (\Throwable) {
+                return null;
+            }
+
+            return count($names) === 1 ? $names[0] : null;
+        };
+    }
+
+    /**
+     * Магазины витрины, названные в тексте, в написании данных и в пределах области доступа.
+     *
+     * @return list<string>
+     */
+    private function storeNamesIn(string $text): array
+    {
+        $this->storeResolver ??= new WarehouseResolver($this->assortment, app(KnowsTheStores::class));
+
+        return array_values(array_filter(
+            $this->storeResolver->namedIn($text),
+            static fn (string $name): bool => StoreScope::allows($name),
+        ));
+    }
+
+    /**
+     * Можно ли просить модель о структуре запроса: путь включён, настоящая модель подключена, источник не отказывал,
+     * и без этого ответом было бы именно «не понял».
+     *
+     * Драйвер «без модели» (оценочные прогоны) путь не включает и не получает ни одного обращения: ответы прогонов не меняются.
+     *
+     * @param  array<int, ToolCall>  $failedPlanned
+     */
+    private function mayProposeStructure(array $failedPlanned): bool
+    {
+        return (bool) config('chat.ai_fallback.enabled', true)
+            && ! $this->structuredTried
+            && ! $this->llm instanceof NoLlmDriver
+            && ! app(SourceHealth::class)->hadFailure()
+            && $this->noAnswerText([], $failedPlanned) === $this->say(self::CANNOT_INTERPRET);
+    }
+
+    /**
+     * Запасной путь «структурный запрос»: модель предлагает структуру, код проверяет и исполняет готовым инструментом.
+     *
+     * Возвращает выполненный вызов, который уже прошёл сторожа (`QueryMeaningGuard`), либо null: тогда вопрос идёт прежним
+     * путём. Модель вызывается не более одного раза на вопрос.
+     *
+     * @param  array<int, ToolCall>  $failedPlanned
+     */
+    private function structuredFallbackCall(string $query, ?User $user, array $failedPlanned): ?ToolCall
+    {
+        if (! $this->mayProposeStructure($failedPlanned)) {
+            return null;
+        }
+
+        $this->structuredTried = true;
+        $tool = $this->tools['run_pivot_query'] ?? null;
+
+        if ($tool === null || ! $tool->authorized($user) || ! $this->sourceReachable($tool)) {
+            return null;
+        }
+
+        try {
+            $fallback = new StructuredQueryFallback(
+                $this->llm instanceof LlmRouter ? $this->llm->withShortTimeout((int) config('chat.ai_fallback.timeout', 12)) : $this->llm,
+                app(AnalyticsSchema::class),
+                app(PeriodResolver::class),
+                $this->entityResolver($user),
+            );
+            $proposal = $fallback->propose($query, $user);
+        } catch (\Throwable $e) {
+            Log::info('structured_fallback', ['verdict' => 'failed', 'error' => mb_substr($e->getMessage(), 0, 120)]);
+
+            return null;
+        }
+
+        if ($proposal === null) {
+            return null;
+        }
+
+        $call = $this->callWithChosenPeriod(new ToolCall(uniqid('structured_', true), 'run_pivot_query', $proposal['arguments']));
+        $result = $this->executeToolWithGuard($call, $user, [], $query, planned: true);
+
+        if (($result['success'] ?? false) !== true || empty($result['data']['rows']) || ! empty($result['data']['filter_value_not_found'])) {
+            return null;
+        }
+
+        $executed = new ToolCall($call->id, $call->name, $call->arguments, $result);
+
+        // Тот же сторож, что и у ответа по правилам: расхождение с вопросом — это прежнее уточнение, а не ответ.
+        if ((new QueryMeaningGuard)->findings($query, [$executed]) !== []) {
+            Log::info('structured_fallback', ['verdict' => 'meaning_mismatch']);
+
+            return null;
+        }
+
+        $this->structuredResult = ['id' => $executed->id, 'summary' => $proposal['summary']];
+
+        return $executed;
+    }
+
+    /**
+     * Справочники для проверки предложения модели: названия категорий и магазинов находятся в данных, товары — в справочнике.
+     *
+     * Всё читается под областью доступа пользователя: роль не узнаёт о существовании чужих категорий и магазинов.
+     *
+     * @return \Closure(string, string, string): list<string>
+     */
+    private function entityResolver(?User $user): \Closure
+    {
+        return function (string $kind, string $phrase, string $table) use ($user): array {
+            try {
+                return AccessScope::runFor($user, function () use ($kind, $phrase, $table): array {
+                    if ($kind === 'product') {
+                        return $this->planner->resolvedProductWords($phrase);
+                    }
+
+                    if ($kind === 'warehouse') {
+                        return $this->storeNamesIn('магазин '.$phrase);
+                    }
+
+                    if ($kind !== 'category') {
+                        return [];
+                    }
+
+                    $check = (new FilterValueResolver(app(ClickHouseService::class), app(AnalyticsSchema::class)))->check(
+                        $table,
+                        ['filters' => [['column' => 'category', 'operator' => 'eq', 'value' => $phrase]]],
+                    );
+
+                    if ($check['blocked'] || $check['not_found'] !== []) {
+                        return [];
+                    }
+
+                    return array_values(array_map('strval', (array) ($check['arguments']['filters'][0]['value'] ?? [])));
+                });
+            } catch (\Throwable) {
+                return [];
+            }
+        };
     }
 
     /**

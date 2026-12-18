@@ -203,18 +203,56 @@ final class LlmRouter implements LLMDriver
     /**
      * Какой API у модели: gpt-6.1-sol вызывает инструменты только через Responses, остальные — через Chat Completions.
      */
-    private function openAiDriver(string $id): LLMDriver
+    private function openAiDriver(string $id, ?OllamaDriver $ollama = null): LLMDriver
     {
         $model = $id === self::OPENAI ? $this->openAiModels()[0] : substr($id, strlen(self::OPENAI) + 1);
+        $ollama ??= $this->ollama;
 
         return in_array($model, (array) config('services.openai.responses_models', []), true)
-            ? new OpenAiResponsesDriver($this->ollama, $model)
-            : new OpenAiDriver($this->ollama, $model);
+            ? new OpenAiResponsesDriver($ollama, $model)
+            : new OpenAiDriver($ollama, $model);
     }
 
     private function masked(LLMDriver $driver): LLMDriver
     {
         return new MaskingLlmDriver($driver, $this->masker ?? app(CustomerNameMasker::class));
+    }
+
+    /**
+     * Драйвер выбранной модели с коротким пределом ожидания и без повторов — для разового вспомогательного вызова.
+     *
+     * Драйверы читают предел из настроек при создании, поэтому вызову строится отдельный экземпляр под временно сниженными
+     * настройками; общие экземпляры, их предел и повторы остаются прежними. Маска имён покупателей у облачных моделей та же.
+     */
+    public function withShortTimeout(int $seconds): LLMDriver
+    {
+        $limits = [
+            'services.ollama.timeout' => max(1, $seconds),
+            'services.anthropic.timeout' => max(1, $seconds),
+            'services.openai.timeout' => max(1, $seconds),
+            'services.anthropic.retries' => 0,
+            'services.openai.retries' => 0,
+        ];
+        $before = [];
+
+        foreach (array_keys($limits) as $key) {
+            $before[$key] = config($key);
+        }
+
+        config($limits);
+
+        try {
+            $ollama = new OllamaDriver;
+            $id = $this->selectedId();
+
+            return match (true) {
+                $id === self::ANTHROPIC => $this->masked(new AnthropicDriver($ollama)),
+                str_starts_with($id, self::OPENAI) => $this->masked($this->openAiDriver($id, $ollama)),
+                default => $ollama,
+            };
+        } finally {
+            config($before);
+        }
     }
 
     public function driver(): LLMDriver

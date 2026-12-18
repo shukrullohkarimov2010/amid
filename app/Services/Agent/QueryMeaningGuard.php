@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Services\Agent;
 
+use App\DTO\Agent\MeaningFinding;
+use App\DTO\Agent\MeaningMismatch;
 use App\DTO\Agent\QueryPlan;
 use App\DTO\ToolCall;
 use App\Services\Analytics\PeriodResolver;
@@ -12,6 +14,9 @@ use App\Support\PlaceMatcher;
 /**
  * Проверяет смысл результата независимо от текста модели. Для одного среза
  * условия должны выполниться вместе, а не по одному в разных запросах.
+ *
+ * Находки типизированы (`findings()`): по виду расхождения и ожидаемому значению вызов можно перестроить
+ * (`MeaningRepair`), а прежний текст уточнения (`clarification()`) строится из тех же находок и не меняется.
  */
 final class QueryMeaningGuard
 {
@@ -41,38 +46,12 @@ final class QueryMeaningGuard
     /** @param list<ToolCall> $calls */
     public function clarification(string $question, array $calls): ?string
     {
-        $pivots = [];
-        foreach ($calls as $call) {
-            if (($call->result['success'] ?? false) !== true) {
-                continue;
-            }
-            if ($call->name !== 'run_pivot_query') {
-                return null;
-            }
-            $data = $call->result['data'] ?? [];
-            if (! isset($data['table'], $data['measures']) || empty($data['rows']) || ! empty($data['filter_value_not_found'])) {
-                return null;
-            }
-            $pivots[] = $call;
-        }
-        if ($pivots === []) {
+        $verdict = $this->findings($question, $calls);
+        if ($verdict === []) {
             return null;
         }
 
-        $q = mb_strtolower(QuestionLexicon::expand($question)['text']);
-        $clean = (string) preg_replace('/[«“"][^»”"]+[»”"]/u', ' ', $q);
-        if (preg_match('/\b(?:сравн|сопостав|относительн|против|динамик|измен|почему|разниц|прогноз|поочередн|отдельно|либо|или\b)|[;?]\s*\p{L}/u', $clean)) {
-            return null;
-        }
-
-        $reasons = [];
-        foreach ($pivots as $call) {
-            $reason = $this->mismatch($q, $clean, $call);
-            if ($reason === null) {
-                return null;
-            }
-            $reasons[] = $reason;
-        }
+        $reasons = array_map(static fn (array $item): string => $item['findings'][0]->reason, $verdict);
         if (count(array_unique($reasons)) > 1) {
             return 'Не получилось применить все условия одновременно. Уточните, пожалуйста, какой показатель и какой отбор нужно сопоставить.';
         }
@@ -80,26 +59,93 @@ final class QueryMeaningGuard
         return 'Не получилось применить все условия запроса. Уточните, пожалуйста, '.$reasons[0].'.';
     }
 
-    private function mismatch(string $question, string $clean, ToolCall $call): ?string
+    /**
+     * Расхождения вопроса с посчитанным в виде, пригодном для исправления вызова.
+     *
+     * Пусто, когда проверять нечего или хотя бы один расчёт вопросу соответствует: ровно тогда `clarification()` молчит.
+     * Иначе по каждому расчёту — все найденные расхождения; первое из них даёт слова для уточнения.
+     *
+     * @param  list<ToolCall>  $calls
+     * @return list<array{call: ToolCall, findings: non-empty-list<MeaningFinding>}>
+     */
+    public function findings(string $question, array $calls): array
+    {
+        $pivots = [];
+        foreach ($calls as $call) {
+            if (($call->result['success'] ?? false) !== true) {
+                continue;
+            }
+            if ($call->name !== 'run_pivot_query') {
+                return [];
+            }
+            $data = $call->result['data'] ?? [];
+            if (! isset($data['table'], $data['measures']) || empty($data['rows']) || ! empty($data['filter_value_not_found'])) {
+                return [];
+            }
+            $pivots[] = $call;
+        }
+        if ($pivots === []) {
+            return [];
+        }
+
+        $q = mb_strtolower(QuestionLexicon::expand($question)['text']);
+        $clean = (string) preg_replace('/[«“"][^»”"]+[»”"]/u', ' ', $q);
+        if (preg_match('/\b(?:сравн|сопостав|относительн|против|динамик|измен|почему|разниц|прогноз|поочередн|отдельно|либо|или\b)|[;?]\s*\p{L}/u', $clean)) {
+            return [];
+        }
+
+        // Названия в кавычках сверяются в нижнем регистре, а ожидаемое значение отдаётся в написании вопроса.
+        $spelling = [];
+        if (preg_match_all('/[«“"]([^»”"]+)[»”"]/u', $question, $quoted) > 0) {
+            foreach ($quoted[1] as $name) {
+                $spelling[mb_strtolower(trim($name))] = trim($name);
+            }
+        }
+
+        $verdict = [];
+        foreach ($pivots as $call) {
+            $found = $this->mismatches($q, $clean, $call, $spelling);
+            if ($found === []) {
+                return [];
+            }
+            $verdict[] = ['call' => $call, 'findings' => $found];
+        }
+
+        return $verdict;
+    }
+
+    /**
+     * Все расхождения одного расчёта; порядок проверок прежний, поэтому первое — то, о чём спрашивало прежнее уточнение.
+     *
+     * @param  array<string, string>  $spelling  название в нижнем регистре => как оно написано в вопросе
+     * @return list<MeaningFinding>
+     */
+    private function mismatches(string $question, string $clean, ToolCall $call, array $spelling = []): array
     {
         $data = $call->result['data'];
         $args = $call->arguments;
         $measures = array_is_list($data['measures']) ? $data['measures'] : array_keys($data['measures']);
         $dimensions = $data['dimensions'] ?? $args['dimensions'] ?? [];
+        $found = [];
+
         $register = (new SchemaVocabulary)->registerNamedIn($clean);
         if ($register !== null && ($register['table'] !== $data['table'] || ! in_array($register['measure'], $measures, true))) {
-            return 'источник и показатель';
+            $found[] = new MeaningFinding(MeaningMismatch::Source, 'источник и показатель', ['table' => $register['table'], 'measure' => $register['measure']]);
         }
 
         if ($register === null && $data['table'] !== 'sales' && preg_match('/^\s*(?:покажи\s+)?(?:выручка|выручку|средний чек|количество чеков)\s+(?:за|по|в)\s/u', $clean)
             && ! preg_match('/карт|возврат|постав|списан|заказ|скидк|бонус|оплат|достав|касс/u', $clean)) {
-            return 'источник продаж';
+            $found[] = new MeaningFinding(MeaningMismatch::SalesSource, 'источник продаж', ['table' => 'sales']);
         }
 
         if ($data['table'] === 'sales' && ! preg_match('/\b(?:дол[яию]|процент|отношени|прирост|потер|услови|больше|меньше|выше|ниже|порог|без\s+продаж)|%/u', $clean)) {
-            foreach (self::SALES_METRICS as $metric => $pattern) {
-                if (preg_match($pattern, $clean) && ! in_array($metric, $measures, true)) {
-                    return 'показатель для расчёта';
+            $named = array_values(array_filter(
+                array_keys(self::SALES_METRICS),
+                static fn (string $metric): bool => preg_match(self::SALES_METRICS[$metric], $clean) === 1,
+            ));
+            foreach ($named as $metric) {
+                if (! in_array($metric, $measures, true)) {
+                    $found[] = new MeaningFinding(MeaningMismatch::Measure, 'показатель для расчёта', ['measure' => $metric, 'named' => $named]);
                 }
             }
         }
@@ -107,11 +153,13 @@ final class QueryMeaningGuard
         $names = implode('|', array_keys(self::BREAKDOWNS));
         if (! preg_match('/\b(?:сколько|всего|итог|кроме|исключая|вместе|суммарно|в\s+целом)\b/u', $clean)
             && preg_match_all('/\bпо\s+(?:всем\s+)?(?:'.$names.')\b(?:(?:\s+и\s+|,\s*)(?:'.$names.')\b)*/u', $clean, $groups)) {
+            $reported = [];
             foreach ($groups[0] as $phrase) {
                 preg_match_all('/\b(?:'.$names.')\b/u', $phrase, $requested);
                 foreach ($requested[0] as $name) {
-                    if (! array_intersect(self::BREAKDOWNS[$name], $dimensions)) {
-                        return 'разбивку по '.$name;
+                    if (! array_intersect(self::BREAKDOWNS[$name], $dimensions) && ! isset($reported[$name])) {
+                        $reported[$name] = true;
+                        $found[] = new MeaningFinding(MeaningMismatch::Breakdown, 'разбивку по '.$name, ['dimensions' => self::BREAKDOWNS[$name]]);
                     }
                 }
             }
@@ -120,18 +168,18 @@ final class QueryMeaningGuard
         if (preg_match('/\b(?:топ|top|первы[ех])[\s-]*(\d{1,3})\b/u', $clean, $top)
             && ! isset($args['within_top']) && ! preg_match('/\b(?:из|в)\s+топ|дол[яию]/u', $clean)
             && ($data['truncated'] ?? false) && (int) ($args['limit'] ?? 0) < (int) $top[1]) {
-            return 'число позиций рейтинга';
+            $found[] = new MeaningFinding(MeaningMismatch::TopSize, 'число позиций рейтинга', ['limit' => (int) $top[1]]);
         }
 
         $ascending = preg_match('/\b(?:по возрастанию|наименьш|сам\p{L}*\s+низк)/u', $clean);
         $descending = preg_match('/\b(?:по убыванию|наибольш|сам\p{L}*\s+высок)/u', $clean);
         if ($ascending !== $descending && isset($args['order_direction']) && in_array($args['order_by'] ?? null, $measures, true)
             && ($data['truncated'] ?? false) && $args['order_direction'] !== ($ascending ? 'asc' : 'desc')) {
-            return 'направление сортировки';
+            $found[] = new MeaningFinding(MeaningMismatch::SortDirection, 'направление сортировки', ['order_direction' => $ascending ? 'asc' : 'desc']);
         }
 
-        if (preg_match_all('/\b(категори\p{L}*|магазин\p{L}*|склад\p{L}*)\s+[«“"]([^»”"]+)[»”"]/u', $question, $names, PREG_SET_ORDER)) {
-            foreach ($names as [, $kind, $value]) {
+        if (preg_match_all('/\b(категори\p{L}*|магазин\p{L}*|склад\p{L}*)\s+[«“"]([^»”"]+)[»”"]/u', $question, $quoted, PREG_SET_ORDER)) {
+            foreach ($quoted as [, $kind, $value]) {
                 $column = str_starts_with($kind, 'категори') ? 'category' : 'warehouse';
                 $negative = preg_match('/(?:кроме|исключая|без)\s+'.preg_quote($kind, '/').'\s+[«“"]'.preg_quote($value, '/').'[»”"]/u', $question) === 1;
                 $selection = $data['catalog_selection'] ?? [];
@@ -140,33 +188,38 @@ final class QueryMeaningGuard
                     continue;
                 }
                 if (! $this->matchesFilter($args['filters'] ?? [], $column, $value, $negative)) {
-                    return $negative ? 'исключение из отбора' : 'название для отбора';
+                    $found[] = new MeaningFinding(
+                        $negative ? MeaningMismatch::FilterExclusion : MeaningMismatch::FilterName,
+                        $negative ? 'исключение из отбора' : 'название для отбора',
+                        ['column' => $column, 'value' => $spelling[trim($value)] ?? trim($value), 'negative' => $negative],
+                    );
                 }
             }
         }
 
         // Магазин назван словами без кавычек («в магазине Ф1 Исфара2»), а в выполненном запросе отбора по магазину нет: название
         // пропало молча, и вопрос о магазине отвечен итогом по всей сети. Проверка не зависит от того, нашёл ли поиск магазин.
-        if ($this->namesAStoreWithoutFilter($clean, $args, $dimensions)) {
-            return 'название магазина для отбора';
+        $store = $this->storeNamedWithoutFilter($clean, $args, $dimensions);
+        if ($store !== null) {
+            $found[] = new MeaningFinding(MeaningMismatch::StoreName, 'название магазина для отбора', ['store_phrase' => $store]);
         }
 
         if (preg_match('/\bпо\s+(?:всем\s+)?(категориям|магазинам|складам)\s*,?\s*(?:кроме|исключая)\s+[«“"]([^»”"]+)[»”"]/u', $question, $excluded)) {
             $column = $excluded[1] === 'категориям' ? 'category' : 'warehouse';
             if (! $this->matchesFilter($args['filters'] ?? [], $column, $excluded[2], true)) {
-                return 'исключение из отбора';
+                $found[] = new MeaningFinding(MeaningMismatch::FilterExclusion, 'исключение из отбора', ['column' => $column, 'value' => $spelling[trim($excluded[2])] ?? trim($excluded[2]), 'negative' => true]);
             }
         }
 
         $period = $data['requested_period'] ?? $data['period'] ?? [];
         if (isset($period['start'], $period['end']) && preg_match('/\bс\s+(\d{4}-\d{2}-\d{2})\s+по\s+(\d{4}-\d{2}-\d{2})\b/u', $clean, $dates)
             && ($period['start'] !== $dates[1] || $period['end'] !== $dates[2])) {
-            return 'границы периода';
+            $found[] = new MeaningFinding(MeaningMismatch::PeriodBounds, 'границы периода', ['period' => ['start' => $dates[1], 'end' => $dates[2]]]);
         }
         if (isset($period['start'], $period['end']) && preg_match('/\b(?:за|в)\s+(?:январ|феврал|март|апрел|ма[йяе]|июн|июл|август|сентябр|октябр|ноябр|декабр)\p{L}*\s+20\d\d\b/u', $clean)) {
             $months = $this->periods->monthsNamedIn($clean);
             if (count($months) === 1 && ($period['start'] < $months[0]['start'] || $period['end'] > $months[0]['end'])) {
-                return 'месяц и год';
+                $found[] = new MeaningFinding(MeaningMismatch::PeriodMonth, 'месяц и год', ['period' => ['start' => $months[0]['start'], 'end' => $months[0]['end']]]);
             }
         }
 
@@ -174,11 +227,11 @@ final class QueryMeaningGuard
         if (isset($period['start'], $period['end']) && ! preg_match('/\b(?:с|от)\s+\d|\bпо\s+\d|последн|прошл|предыдущ|квартал|год/u', $clean)) {
             $months = $this->periods->monthsNamedIn($this->withoutStoreNamesFor($clean));
             if (count($months) === 1 && ($period['start'] < $months[0]['start'] || $period['end'] > $months[0]['end'])) {
-                return 'период';
+                $found[] = new MeaningFinding(MeaningMismatch::Period, 'период', ['period' => ['start' => $months[0]['start'], 'end' => $months[0]['end']]]);
             }
         }
 
-        return null;
+        return $found;
     }
 
     /**
@@ -190,31 +243,34 @@ final class QueryMeaningGuard
     }
 
     /**
-     * Назван ли конкретный магазин («в магазине Ф1 Исфара2»), когда в запросе нет ни отбора, ни разреза по магазину.
+     * Название конкретного магазина («в магазине Ф1 Исфара2»), когда в запросе нет ни отбора, ни разреза по магазину.
      *
      * Слово после «магазин» в единственном числе — название, если оно не общее («сети», «всех») и не вопросительное.
      *
      * @param  array<string, mixed>  $args
      * @param  list<string>  $dimensions
+     * @return string|null название как оно стоит в вопросе; null — магазин не назван или отбор по нему есть
      */
-    private function namesAStoreWithoutFilter(string $clean, array $args, array $dimensions): bool
+    private function storeNamedWithoutFilter(string $clean, array $args, array $dimensions): ?string
     {
         if (in_array('warehouse', $dimensions, true) || isset($args['warehouse']) || isset($args['warehouses'])
             || array_filter((array) ($args['filters'] ?? []), static fn (mixed $filter): bool => is_array($filter) && ($filter['column'] ?? null) === 'warehouse') !== []) {
-            return false;
+            return null;
         }
 
         $stop = 'за|в|во|на|по|с|со|до|и|а|для|у|из|от|к|кроме|без|сколько|какой|какая|какие|какое|где|когда|есть|был|была|были|сети|сеть|всех|всего|каждый|каждого|каждом|этот|этого|этом|любой|любого|любом|нашего|нашем|целом|среднем|продаж|выручка|выручки|товар|товара|товаров';
 
         if (preg_match('/(?<![\p{L}])(?:в\s+)?магазин(?:а|е|у|ом)?\s+((?:(?!(?:'.$stop.')(?![\p{L}\d]))[\p{L}\d\-]+\s*){1,4})/u', $clean, $match) !== 1) {
-            return false;
+            return null;
         }
 
         $name = trim($match[1]);
 
         // Название — это слово из четырёх букв и больше или слово с цифрой («Ф1», «Амид-4»); частица и число месяца названием не бывают.
-        return preg_match('/[\p{L}]{4,}|[\p{L}]+\d|\d+[\p{L}]/u', $name) === 1
+        $isName = preg_match('/[\p{L}]{4,}|[\p{L}]+\d|\d+[\p{L}]/u', $name) === 1
             && $this->periods->monthsNamedIn($name) === [];
+
+        return $isName ? $name : null;
     }
 
     /** @param list<array<string, mixed>> $filters */

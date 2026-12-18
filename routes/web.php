@@ -8,14 +8,21 @@ use App\Http\Controllers\Admin\UserManagementController;
 use App\Http\Controllers\AnalyticsController;
 use App\Http\Controllers\Api\AgentChatController;
 use App\Http\Controllers\ProfileController;
+use App\Http\Controllers\Web\AlertsController;
+use App\Http\Controllers\Web\AlertsRulesController;
 use App\Http\Controllers\Web\CategoryProductsController;
 use App\Http\Controllers\Web\ConversationController;
 use App\Http\Controllers\Web\ConversationExportController;
 use App\Http\Controllers\Web\DashboardController;
+use App\Http\Controllers\Web\DashboardsController;
+use App\Http\Controllers\Web\DashboardsSharesController;
+use App\Http\Controllers\Web\DashboardsVersionsController;
+use App\Http\Controllers\Web\DashboardsWidgetsController;
 use App\Http\Controllers\Web\DatabaseAccessRequestController;
 use App\Http\Controllers\Web\LlmChoicesController;
 use App\Http\Controllers\Web\ProductStoresController;
 use App\Http\Controllers\Web\RoleWorkspaceController;
+use App\Http\Controllers\Web\ScheduledReportsController;
 use App\Http\Controllers\Web\SourceStatusController;
 use App\Http\Controllers\Web\StoreDeadStockController;
 use App\Http\Controllers\Web\StoreShortagesController;
@@ -249,6 +256,71 @@ Route::middleware(['auth', 'verified'])->prefix('shared')->name('shared.')->grou
     Route::delete('/{export}', [ConversationExportController::class, 'destroy'])->name('revoke');
 });
 
+// Постоянные дашборды: личные, с версиями, открываются другому человеку или роли.
+// Чужой и недоступный дашборд отвечает 404 (DashboardPolicy). Числа виджетов считаются при открытии
+// по правам смотрящего, а не владельца. Статические пути стоят выше {dashboard}.
+Route::middleware(['auth', 'verified'])->prefix('dashboards')->name('dashboards.')->group(function (): void {
+    Route::get('/', [DashboardsController::class, 'index'])->name('index');
+    Route::post('/', [DashboardsController::class, 'store'])->name('store');
+    // Список дашбордов, куда можно добавить виджет, и само добавление спецификации виджета из чата.
+    Route::get('/options', [DashboardsController::class, 'options'])->name('options');
+    Route::post('/widgets', [DashboardsWidgetsController::class, 'save'])->name('widgets.save');
+
+    Route::get('/{dashboard}', [DashboardsController::class, 'show'])->whereNumber('dashboard')->name('show');
+    Route::patch('/{dashboard}', [DashboardsController::class, 'update'])->whereNumber('dashboard')->name('update');
+    Route::delete('/{dashboard}', [DashboardsController::class, 'destroy'])->whereNumber('dashboard')->name('destroy');
+
+    Route::get('/{dashboard}/versions', [DashboardsVersionsController::class, 'index'])->whereNumber('dashboard')->name('versions.index');
+    Route::post('/{dashboard}/versions/{number}/restore', [DashboardsVersionsController::class, 'restore'])
+        ->whereNumber(['dashboard', 'number'])
+        ->name('versions.restore');
+
+    // Каждый расчёт идёт в витрину: предел по пользователю, чтобы страница не превратилась в нагрузку.
+    Route::get('/{dashboard}/widgets/{index}', [DashboardsWidgetsController::class, 'show'])
+        ->middleware('throttle:240,1,dashboard-widget')
+        ->whereNumber(['dashboard', 'index'])
+        ->name('widgets.show');
+    Route::post('/{dashboard}/widgets', [DashboardsWidgetsController::class, 'store'])->whereNumber('dashboard')->name('widgets.store');
+    Route::delete('/{dashboard}/widgets/{index}', [DashboardsWidgetsController::class, 'destroy'])
+        ->whereNumber(['dashboard', 'index'])
+        ->name('widgets.destroy');
+    Route::post('/{dashboard}/widgets/{index}/move', [DashboardsWidgetsController::class, 'move'])
+        ->whereNumber(['dashboard', 'index'])
+        ->name('widgets.move');
+
+    Route::post('/{dashboard}/shares', [DashboardsSharesController::class, 'store'])->whereNumber('dashboard')->name('shares.store');
+    Route::delete('/{dashboard}/shares/{share}', [DashboardsSharesController::class, 'destroy'])
+        ->whereNumber(['dashboard', 'share'])
+        ->name('shares.destroy');
+});
+
+// Оповещения и отчёты по расписанию: правило или отчёт считает запрос по правам владельца и пишет события.
+// Видит и меняет их только владелец (AlertOwnershipPolicy), чужое — 404.
+Route::middleware(['auth', 'verified'])->prefix('alerts')->name('alerts.')->group(function (): void {
+    Route::get('/', [AlertsController::class, 'index'])->name('index');
+    Route::post('/events/read-all', [AlertsController::class, 'readAll'])->name('events.read-all');
+    Route::post('/events/{event}/read', [AlertsController::class, 'read'])->whereNumber('event')->name('events.read');
+
+    Route::get('/rules/create', [AlertsRulesController::class, 'create'])->name('rules.create');
+    Route::post('/rules', [AlertsRulesController::class, 'store'])->name('rules.store');
+    Route::post('/rules/{rule}/toggle', [AlertsRulesController::class, 'toggle'])->whereNumber('rule')->name('rules.toggle');
+    // «Проверить сейчас» идёт в витрину и может отправить письмо: предел по пользователю.
+    Route::post('/rules/{rule}/check', [AlertsRulesController::class, 'check'])
+        ->middleware('throttle:20,1,alert-check')
+        ->whereNumber('rule')
+        ->name('rules.check');
+    Route::delete('/rules/{rule}', [AlertsRulesController::class, 'destroy'])->whereNumber('rule')->name('rules.destroy');
+
+    Route::get('/reports/create', [ScheduledReportsController::class, 'create'])->name('reports.create');
+    Route::post('/reports', [ScheduledReportsController::class, 'store'])->name('reports.store');
+    Route::get('/reports/{report}', [ScheduledReportsController::class, 'show'])->whereNumber('report')->name('reports.show');
+    Route::post('/reports/{report}/toggle', [ScheduledReportsController::class, 'toggle'])->whereNumber('report')->name('reports.toggle');
+    Route::post('/reports/{report}/run', [ScheduledReportsController::class, 'run'])
+        ->middleware('throttle:10,1,report-run')
+        ->whereNumber('report')
+        ->name('reports.run');
+    Route::delete('/reports/{report}', [ScheduledReportsController::class, 'destroy'])->whereNumber('report')->name('reports.destroy');
+});
 // API для чата через web-сессии (не требует Sanctum)
 // Profile
 Route::middleware('auth')->group(function () {

@@ -292,6 +292,8 @@
 
         @include('admin.one-c._mart')
 
+        @include('admin.one-c._groups')
+
         @if ($history->isNotEmpty())
             <x-page.section eyebrow="История" title="Последние подключения" flush>
                 <div class="table-scroll border-t border-line">

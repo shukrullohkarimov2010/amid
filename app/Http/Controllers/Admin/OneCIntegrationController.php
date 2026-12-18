@@ -17,6 +17,7 @@ use App\Services\Analytics\MartCoverage;
 use App\Services\Analytics\MartRefreshStatus;
 use App\Services\Analytics\MartSync;
 use App\Services\Analytics\MartSyncLauncher;
+use App\Services\Analytics\TableGroups;
 use App\Services\Data\DatabaseAccessService;
 use App\Services\Data\LiveSalesWindow;
 use App\Services\Data\OneCMysqlProbe;
@@ -227,7 +228,7 @@ final class OneCIntegrationController extends Controller
     /**
      * Show the 1C integration settings page.
      */
-    public function index(MartCoverage $coverage): View
+    public function index(MartCoverage $coverage, TableGroups $groups): View
     {
         $settings = OneCSetting::getActive();
         $history = OneCSetting::with('updatedBy')->latest()->take(10)->get();
@@ -235,7 +236,11 @@ final class OneCIntegrationController extends Controller
         // Нет в кэше — панель покажет заглушку и сразу запросит статус.
         $martCoverage = $coverage->cached();
 
-        return view('admin.one-c.index', compact('settings', 'history', 'martCoverage'));
+        // Группы данных: из кэша; если его нет, но витрина недавно отвечала, проверяются сейчас. Когда витрина молчит,
+        // страница не ждёт десятки обращений, а показывает, что проверка ещё не выполнялась.
+        $tableGroups = $groups->cached() ?? ($martCoverage !== null ? $groups->snapshot() : null);
+
+        return view('admin.one-c.index', compact('settings', 'history', 'martCoverage', 'tableGroups'));
     }
 
     /**
