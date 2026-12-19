@@ -84,7 +84,7 @@ final class AgentChatController extends Controller
         $user = $request->user();
         $options = $validated['options'] ?? [];
         // Кадр диалога берётся только из сохранённого ответа; присланный клиентом отбрасывается.
-        unset($options['frame'], $options['previous_ranking']);
+        unset($options['frame'], $options['previous_ranking'], $options['sql_turns']);
 
         // Быстрого пути мимо агента здесь нет намеренно. Он отправлял любой
         // вопрос со словом «сколько» или «склад» прямо в поиск по номенклатуре
@@ -255,7 +255,7 @@ final class AgentChatController extends Controller
         $user = $request->user();
         $options = $validated['options'] ?? [];
         // Кадр диалога берётся только из сохранённого ответа; присланный клиентом отбрасывается.
-        unset($options['frame'], $options['previous_ranking']);
+        unset($options['frame'], $options['previous_ranking'], $options['sql_turns']);
         $ipAddress = $request->ip();
         $userAgent = $request->userAgent();
 
@@ -297,6 +297,8 @@ final class AgentChatController extends Controller
             // Read the context before appending the new question, or it lands twice.
             $options['history'] = $this->conversations->context($conversation);
             $options['previous_ranking'] = $this->conversations->lastRanking($conversation);
+            // Запросы прошлых ходов движка SQL: «а за октябрь?» продолжает их, а не разбирается по словам.
+            $options['sql_turns'] = $this->conversations->sqlTurns($conversation);
 
             // Язык, который человек выбрал словами («отвечай по-английски»), держится до конца разговора.
             $options['language'] = LanguageChoice::valid($options['language'] ?? null) ?? $this->conversations->lastLanguageChoice($conversation);

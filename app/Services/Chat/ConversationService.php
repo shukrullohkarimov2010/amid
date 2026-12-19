@@ -244,6 +244,44 @@ final class ConversationService
     }
 
     /** @return array<string, mixed>|null */
+    /**
+     * Ходы движка SQL из последних ответов диалога (старые первыми): вопрос, смысл, запрос и период.
+     *
+     * Вопрос берётся из `meta.sql_turn` самого ответа: это тот текст, по которому строился запрос.
+     *
+     * @return list<array{question: string, interpretation: string, sql: string|null, period: array<string, mixed>|null}>
+     */
+    public function sqlTurns(Conversation $conversation, int $limit = 3): array
+    {
+        $messages = $conversation->messages()
+            ->where('role', 'assistant')
+            ->reorder()
+            ->latest('id')
+            ->limit(8)
+            ->get(['id', 'meta']);
+
+        $turns = [];
+
+        foreach ($messages as $message) {
+            $turn = is_array($message->meta) ? ($message->meta['sql_turn'] ?? null) : null;
+
+            if (is_array($turn) && is_string($turn['question'] ?? null)) {
+                $turns[] = [
+                    'question' => (string) $turn['question'],
+                    'interpretation' => (string) ($turn['interpretation'] ?? ''),
+                    'sql' => is_string($turn['sql'] ?? null) ? $turn['sql'] : null,
+                    'period' => is_array($turn['period'] ?? null) ? $turn['period'] : null,
+                ];
+            }
+
+            if (count($turns) >= $limit) {
+                break;
+            }
+        }
+
+        return array_reverse($turns);
+    }
+
     public function lastRanking(Conversation $conversation): ?array
     {
         $last = $conversation->messages()->reorder()->latest('id')->first(['role', 'meta']);

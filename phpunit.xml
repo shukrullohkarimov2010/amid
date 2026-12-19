@@ -19,6 +19,7 @@
     </source>
     <php>
         <env name="LLM_DRIVER" value="ollama"/>
+        <env name="CHAT_ENGINE" value="rules"/>
         <env name="AGENT_PRODUCT_PHRASE_AUDIT" value="false"/>
         <env name="CHAT_AI_FALLBACK" value="false"/>
         <env name="LLM_MASK_CUSTOMER_NAMES" value="false"/>

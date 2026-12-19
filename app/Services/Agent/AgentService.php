@@ -44,6 +44,9 @@ use App\Services\RAG\RAGService;
 use App\Services\Recommendations\EffectReport;
 use App\Services\Recommendations\RecommendationEffect;
 use App\Services\Recommendations\RecommendationJournal;
+use App\Services\SqlChat\SqlChatEngine;
+use App\Services\SqlChat\SqlOutcome;
+use App\Services\SqlChat\SqlQuestion;
 use App\Services\Tools\FilterValueResolver;
 use App\Services\Uploads\ActiveSourceResolver;
 use App\Services\Verification\AnswerExtractor;
@@ -60,6 +63,7 @@ use App\Support\NumberFormat;
 use App\Support\SeriesLabels;
 use Carbon\CarbonImmutable;
 use Generator;
+use Illuminate\Contracts\Container\BindingResolutionException;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -1422,7 +1426,18 @@ class AgentService
         // числами из витрины под тем же по форме, но неверным ответом.
         $onDataset = $user !== null && app(ActiveSourceResolver::class)->hasActiveDataset($user);
 
+        // Движок SQL (`chat.engine`): ответ строит модель, которая пишет запрос по описанным представлениям.
+        if (! $onDataset && $this->sqlEngineMode() === 'sql'
+            && ($sqlResponse = $this->sqlResponse($sanitizedQuery, $user, $query, $startTime, $context, $options, false)) !== null) {
+            return $sqlResponse;
+        }
+
         $gap = ($onDataset || $this->asksOutsideInfo($sanitizedQuery)) ? null : $this->dataGaps->find($sanitizedQuery);
+
+        if ($gap !== null && ! $onDataset && $this->sqlEngineMode() === 'hybrid'
+            && ($sqlResponse = $this->sqlResponse($sanitizedQuery, $user, $query, $startTime, $context, $options, true)) !== null) {
+            return $sqlResponse;
+        }
 
         if ($gap !== null) {
             return $this->buildResponse(
@@ -1455,6 +1470,13 @@ class AgentService
         } else {
             $plans = ($onDataset || ! config('chat.planner_enabled', true)) ? $plans : $this->withAuditedProduct($plans, $sanitizedQuery, $context, $options);
         }
+        // Гибридный режим: правила не дали плана или переспрашивают «не понял» — вопрос уходит по пути SQL.
+        if (! $onDataset && $this->sqlEngineMode() === 'hybrid' && $followUp?->kind !== FollowUpResolution::PLANS
+            && ($plans === [] || $followUp?->kind === FollowUpResolution::CLARIFY)
+            && ($sqlResponse = $this->sqlResponse($sanitizedQuery, $user, $query, $startTime, $context, $options, true)) !== null) {
+            return $sqlResponse;
+        }
+
         $periodAsk = ($onDataset || $followUp?->kind === FollowUpResolution::PLANS) ? null : $this->unrecognisedPeriodAsk($sanitizedQuery, $plans);
 
         if ($periodAsk !== null) {
@@ -1483,6 +1505,11 @@ class AgentService
 
         // Условие «кроме …» / «без …», которое нельзя выполнить точно: число с потерянным условием не считается, человеку — вопрос.
         $unmetAsk = $this->unmetConditionAsk($sanitizedQuery, $plans, $onDataset, $followUp?->kind === FollowUpResolution::PLANS);
+
+        if ($unmetAsk !== null && ! $onDataset && $this->sqlEngineMode() === 'hybrid'
+            && ($sqlResponse = $this->sqlResponse($sanitizedQuery, $user, $query, $startTime, $context, $options, true)) !== null) {
+            return $sqlResponse;
+        }
 
         if ($unmetAsk !== null) {
             return $this->buildResponse(
@@ -2454,7 +2481,20 @@ class AgentService
         // и не должен участвовать, пока у пользователя активен файл.
         $onDataset = $user !== null && app(ActiveSourceResolver::class)->hasActiveDataset($user);
 
+        // Движок SQL (`chat.engine`): тот же выбор, что и в processQuery().
+        if (! $onDataset && $this->sqlEngineMode() === 'sql') {
+            yield $this->stageEvent('understand', 'Разбираю вопрос', 'done');
+
+            if (yield from $this->sqlEvents($sanitizedQuery, $user, $context, $options, $startTime, false)) {
+                return;
+            }
+        }
+
         $gapInData = ($onDataset || $this->asksOutsideInfo($sanitizedQuery)) ? null : $this->dataGaps->find($sanitizedQuery);
+
+        if ($gapInData !== null && ! $onDataset && $this->sqlEngineMode() === 'hybrid' && (yield from $this->sqlEvents($sanitizedQuery, $user, $context, $options, $startTime, true))) {
+            return;
+        }
 
         yield $this->stageEvent('understand', 'Разбираю вопрос', 'done');
 
@@ -2506,6 +2546,13 @@ class AgentService
             $plans = ($onDataset || ! config('chat.planner_enabled', true)) ? $plans : $this->withAuditedProduct($plans, $sanitizedQuery, $context, $options);
         }
 
+        // Гибридный режим: правила не дали плана или переспрашивают «не понял» — вопрос уходит по пути SQL.
+        if (! $onDataset && $this->sqlEngineMode() === 'hybrid' && $followUp?->kind !== FollowUpResolution::PLANS
+            && ($plans === [] || $followUp?->kind === FollowUpResolution::CLARIFY)
+            && (yield from $this->sqlEvents($sanitizedQuery, $user, $context, $options, $startTime, true))) {
+            return;
+        }
+
         $periodAsk = ($onDataset || $followUp?->kind === FollowUpResolution::PLANS) ? null : $this->unrecognisedPeriodAsk($sanitizedQuery, $plans);
 
         if ($periodAsk !== null) {
@@ -2526,6 +2573,10 @@ class AgentService
 
         // Условие «кроме …» / «без …», которое нельзя выполнить точно: число с потерянным условием не считается, человеку — вопрос.
         $unmetAsk = $this->unmetConditionAsk($sanitizedQuery, $plans, $onDataset, $followUp?->kind === FollowUpResolution::PLANS);
+
+        if ($unmetAsk !== null && ! $onDataset && $this->sqlEngineMode() === 'hybrid' && (yield from $this->sqlEvents($sanitizedQuery, $user, $context, $options, $startTime, true))) {
+            return;
+        }
 
         if ($unmetAsk !== null) {
             foreach ($this->clarificationEvents($unmetAsk['question'], $unmetAsk, $isDataQuery, $startTime, false, AnswerStatus::NeedsClarification) as $event) {
@@ -6750,6 +6801,149 @@ class AgentService
             'suggestions' => [],
             'clarification' => $clarification,
         ], JSON_UNESCAPED_UNICODE)."\n\n";
+    }
+
+    /**
+     * Режим движка ответов (`chat.engine`): rules, sql или hybrid; неизвестное значение читается как sql.
+     */
+    private function sqlEngineMode(): string
+    {
+        $mode = (string) config('chat.engine', 'sql');
+
+        return in_array($mode, ['rules', 'sql', 'hybrid'], true) ? $mode : 'sql';
+    }
+
+    /**
+     * Ход движка SQL: события этапов по ходу работы, итог — SqlOutcome.
+     *
+     * Null: движок не собран, либо это запасной путь гибридного режима, а модель отказала («не про данные», «такого нет»)
+     * или не смогла построить запрос, — тогда вопрос остаётся правилам.
+     *
+     * @param  array<int, array{role: string, content: string}>  $context
+     * @param  array<string, mixed>  $options
+     * @return Generator<int, array{id: string, title: string, status: string}, mixed, SqlOutcome|null>
+     */
+    private function sqlOutcome(string $sanitizedQuery, ?User $user, array $context, array $options, bool $fallback): Generator
+    {
+        try {
+            $engine = app(SqlChatEngine::class);
+        } catch (BindingResolutionException $e) {
+            Log::critical('Движок SQL не собран из контейнера, вопрос остаётся правилам', ['error' => $e->getMessage()]);
+
+            return null;
+        }
+
+        $turns = array_values(array_filter((array) ($options['sql_turns'] ?? []), static fn (mixed $turn): bool => is_array($turn) && is_string($turn['question'] ?? null)));
+
+        $outcome = yield from $engine->answer(new SqlQuestion(
+            text: $sanitizedQuery,
+            user: $user,
+            language: $this->answerLanguage,
+            history: $context,
+            turns: array_slice($turns, -3),
+            periodOverride: $this->periodOverride,
+            askedBefore: $this->askedBefore,
+        ));
+
+        if ($fallback && (($outcome->extra['sql_failed'] ?? false) === true || in_array($outcome->status, [AnswerStatus::OutOfScope, AnswerStatus::DataGap], true))) {
+            return null;
+        }
+
+        return $outcome;
+    }
+
+    /**
+     * Ответ движка SQL для processQuery(); null — вопрос остаётся правилам.
+     *
+     * @param  array<int, array{role: string, content: string}>  $context
+     * @param  array<string, mixed>  $options
+     */
+    private function sqlResponse(string $sanitizedQuery, ?User $user, string $query, float $startTime, array $context, array $options, bool $fallback): ?AgentResponse
+    {
+        $running = $this->sqlOutcome($sanitizedQuery, $user, $context, $options, $fallback);
+
+        foreach ($running as $ignored) {
+            // события этапов нужны только потоку
+        }
+
+        $outcome = $running->getReturn();
+
+        if ($outcome === null) {
+            return null;
+        }
+
+        return $this->buildResponse(
+            content: $this->sqlAnswerText($outcome, $user),
+            source: $outcome->isAnswer() ? 'llm' : 'clarification',
+            user: $user,
+            query: $query,
+            startTime: $startTime,
+            metadata: $this->sqlMetadata($outcome),
+            status: $outcome->status,
+        );
+    }
+
+    /**
+     * События потока для ответа движка SQL; true — ответ отдан, false — вопрос остаётся правилам (ничего не отдано).
+     *
+     * @param  array<int, array{role: string, content: string}>  $context
+     * @param  array<string, mixed>  $options
+     * @return Generator<int, string, mixed, bool>
+     */
+    private function sqlEvents(string $sanitizedQuery, ?User $user, array $context, array $options, float $startTime, bool $fallback): Generator
+    {
+        $running = $this->sqlOutcome($sanitizedQuery, $user, $context, $options, $fallback);
+
+        foreach ($running as $stage) {
+            yield $this->stageEvent($stage['id'], $stage['title'], $stage['status']);
+        }
+
+        $outcome = $running->getReturn();
+
+        if ($outcome === null) {
+            return false;
+        }
+
+        yield $this->stageEvent('answer', 'Ответ готов', 'done');
+        yield "event: token\ndata: ".json_encode(['token' => $this->sqlAnswerText($outcome, $user)], JSON_UNESCAPED_UNICODE)."\n\n";
+        yield "event: done\ndata: ".json_encode([
+            'execution_time_ms' => (int) ((microtime(true) - $startTime) * 1000),
+            'source' => $outcome->isAnswer() ? 'llm' : 'clarification',
+            'status' => $outcome->status->value,
+        ] + $this->sqlMetadata($outcome, true), JSON_UNESCAPED_UNICODE)."\n\n";
+
+        return true;
+    }
+
+    private function sqlAnswerText(SqlOutcome $outcome, ?User $user): string
+    {
+        if (! $outcome->isAnswer()) {
+            return $outcome->content;
+        }
+
+        return $this->sourceWarning($outcome->toolCalls, $user).$outcome->content.$this->sourceOriginTail($outcome->toolCalls, $user);
+    }
+
+    /**
+     * Метаданные ответа движка SQL; у потока вызовы идут массивами (как у обычных ответов), у обычного пути — объектами.
+     *
+     * @return array<string, mixed>
+     */
+    private function sqlMetadata(SqlOutcome $outcome, bool $forStream = false): array
+    {
+        $calls = $forStream
+            ? array_map(static fn (ToolCall $call): array => ['id' => $call->id, 'name' => $call->name, 'arguments' => $call->arguments, 'result' => $call->result], $outcome->toolCalls)
+            : $outcome->toolCalls;
+
+        return [
+            'total_tool_calls' => count($outcome->toolCalls),
+            'is_data_query' => true,
+            'tool_calls' => $calls,
+            'chart' => null,
+            'widgets' => $outcome->widgets,
+            'suggestions' => $outcome->suggestions,
+            'clarification' => $outcome->clarification,
+        ] + $outcome->extra;
     }
 
     /**

@@ -185,6 +185,7 @@ final class VerifiedLine
         $limits = [];
         $partialDay = false;
         $caveats = $failedChecks = $blockedBy = [];
+        $sqlCurrency = null;
 
         foreach ($toolCalls as $call) {
             $call = $call instanceof ToolCall ? ['name' => $call->name, 'arguments' => $call->arguments, 'result' => $call->result] : $call;
@@ -192,6 +193,18 @@ final class VerifiedLine
             $data = $call['result']['data'] ?? null;
 
             if (($call['result']['success'] ?? false) !== true || ! is_array($data)) {
+                continue;
+            }
+
+            // Ответ движка SQL: источник, период и отбор называет сам вызов (их собрал код при ответе), а не схема витрины.
+            if ($name === 'sql_query') {
+                $sources[] = implode(', ', array_map('strval', (array) ($data['views'] ?? [])));
+                $periods[] = (string) ($data['period_text'] ?? $this->t('на момент последней выгрузки'));
+                $filters = [...$filters, ...array_map('strval', (array) ($data['filters_text'] ?? []))];
+                $caveats = [...$caveats, ...array_map('strval', (array) ($data['caveats'] ?? []))];
+                $partialDay = $partialDay || ($data['partial_last_day'] ?? false) === true;
+                $sqlCurrency = is_string($data['currency'] ?? null) && $data['currency'] !== '' ? $data['currency'] : $sqlCurrency;
+
                 continue;
             }
 
@@ -290,6 +303,11 @@ final class VerifiedLine
 
         if ($currency !== null && preg_match('/выручк|себестоим|маржа|сумм|чек|цен|стоим|revenue|cost|margin|sum|check|price|value|даромад|арзиш|маржа|маблағ|чек|нарх/ui', implode(' ', $formulas)) === 1) {
             $parts[] = $this->t('суммы — в :currency', ['currency' => Currency::connectedSymbol($this->language)]);
+        }
+
+        // Валюту ответа движка SQL называет каталог по колонкам результата, а не настройка подключённой базы.
+        if ($sqlCurrency !== null) {
+            $parts[] = $this->t('суммы — в :currency', ['currency' => $this->t($sqlCurrency)]);
         }
 
         return implode('; ', $parts).'.';
