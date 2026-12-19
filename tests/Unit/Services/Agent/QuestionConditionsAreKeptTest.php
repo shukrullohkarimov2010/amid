@@ -31,7 +31,7 @@ class QuestionConditionsAreKeptTest extends TestCase
     use BuildsPlannerOnFakeAssortment;
 
     private const STORES = [
-        'Магазин Амид- 1 (Театр)', 'Магазин Амид- 2 (31 мкр.)', 'Магазин Амид- 3 (13 мкр.)', 'Магазин Амид- 5 (19 мкр.)',
+        'Магазин Амид- 1 (Театр)', 'Магазин Амид- 2 (31 мкр.)', 'Магазин Амид- 3 (13 мкр.)', 'Магазин Амид- 4 (Шелкокомбинат)', 'Магазин Амид- 5 (19 мкр.)',
         'Магазин Амид- 7 (Ф1 Исфара1)', 'Магазин Амид-10 (Ф3 Истаравшан1)',
     ];
 
@@ -184,6 +184,53 @@ class QuestionConditionsAreKeptTest extends TestCase
         $plan = $this->plan($question);
 
         $this->assertSame([self::STORE_FIVE], $this->excluded($plan, 'warehouse'), $question);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function storeComparisons(): array
+    {
+        return [
+            'чем отличаются' => ['Чем отличаются магазины 3 и 4 за ноябрь: выручка, чеки, средний чек, маржа'],
+            'сравни' => ['сравни выручку магазин 3 и 4 за ноябрь'],
+            'против' => ['выручка магазин 3 против магазина 4 за ноябрь'],
+            'номера перед словом' => ['выручка 3 и 4 магазины — что лучше за ноябрь'],
+            'порядковые' => ['выручка 3-го и 4-го магазинов за ноябрь'],
+            'после запятой' => ['выручка за ноябрь, 3 и 4 магазины'],
+        ];
+    }
+
+    #[DataProvider('storeComparisons')]
+    public function test_a_list_of_store_numbers_without_exclusion_words_selects_those_stores(string $question): void
+    {
+        $plan = $this->plan($question);
+        $stores = [];
+
+        foreach ($this->filtersOn($plan, 'warehouse') as $filter) {
+            $this->assertContains($filter['operator'], ['in', 'eq'], $question.': это отбор, а не исключение');
+            array_push($stores, ...array_map('strval', (array) $filter['value']));
+        }
+
+        $this->assertNotNull($plan, $question);
+        $this->assertEqualsCanonicalizing(['Магазин Амид- 3 (13 мкр.)', 'Магазин Амид- 4 (Шелкокомбинат)'], $stores, $question);
+        $this->assertSame([], $this->unresolved($question), $question.': перечень без слов исключения не потерянное условие');
+    }
+
+    public function test_numbers_that_only_count_things_do_not_select_stores(): void
+    {
+        foreach (['топ 5 магазинов по выручке за ноябрь', 'выручка за 3 и 4 дня', 'выручка за ноябрь по 3 магазинам'] as $question) {
+            $this->assertSame([], $this->filtersOn($this->plan($question), 'warehouse'), $question);
+        }
+    }
+
+    public function test_the_same_list_after_an_exclusion_word_is_still_an_exclusion(): void
+    {
+        foreach (['кроме 3 и 4', 'исключая магазины 3 и 4', 'без магазина 3 и 4', 'не считая 3-го и 4-го'] as $tail) {
+            $question = "выручка по магазинам за ноябрь {$tail}";
+
+            $this->assertEqualsCanonicalizing(['Магазин Амид- 3 (13 мкр.)', 'Магазин Амид- 4 (Шелкокомбинат)'], $this->excluded($this->plan($question), 'warehouse'), $question);
+        }
     }
 
     public function test_several_numbers_are_excluded_together(): void

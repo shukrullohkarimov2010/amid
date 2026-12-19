@@ -105,7 +105,9 @@ function renderMarkdown(value) {
         .replace(/```([a-z0-9_-]+)?\n?([\s\S]*?)```/gi, (_, language, code) => (
             // Блок «receipt» — кассовая лента: пробелы в начале строк (выравнивание по ширине) остаются,
             // обычный код обрезается как прежде.
-            language === 'receipt'
+            language === 'sqlquery'
+                ? stash(`<details class="chat-query"><summary>Показать SQL-запрос</summary><pre><code>${code.trim()}</code></pre></details>`)
+                : language === 'receipt'
                 ? stash(`<pre class="chat-receipt"><code>${code.replace(/^\n+|\s+$/g, '')}</code></pre>`)
                 : stash(`<pre><code>${code.trim()}</code></pre>`)
         ));

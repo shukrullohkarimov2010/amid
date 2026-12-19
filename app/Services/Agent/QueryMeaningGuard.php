@@ -332,7 +332,7 @@ final class QueryMeaningGuard
 
         // Магазин назван словами без кавычек («в магазине Ф1 Исфара2»), а в выполненном запросе отбора по магазину нет: название
         // пропало молча, и вопрос о магазине отвечен итогом по всей сети. Проверка не зависит от того, нашёл ли поиск магазин.
-        $store = $this->storeNamedWithoutFilter($clean, $args, $dimensions) ?? $this->storeNumberWithoutFilter($clean, $args);
+        $store = $this->storeNamedWithoutFilter($clean, $args, $dimensions) ?? $this->storeNumberWithoutFilter($clean, $args, (array) ($data['rows'] ?? []));
         if ($store !== null) {
             $found[] = new MeaningFinding(MeaningMismatch::StoreName, 'название магазина для отбора', ['store_phrase' => $store]);
         }
@@ -407,15 +407,17 @@ final class QueryMeaningGuard
     }
 
     /**
-     * Номер магазина в вопросе («магазин 3», «точка №7»), а отбора по магазину в выполненном запросе нет.
+     * Номер магазина в вопросе («магазин 3», «магазины 3 и 4», «3-го и 4-го магазинов»), а отбора по магазину в запросе нет.
      *
-     * В отличие от названия, номер условием остаётся и при разрезе по магазинам: итог по всем магазинам не отвечает на вопрос
-     * об одном. Исключение («кроме магазина 5») условием-отбором не является и разбирается отдельно.
+     * Номер не пропал, если расчёт идёт по магазинам и среди его строк есть магазин с этим номером: сравнение двух магазинов,
+     * снятое общим перечнем, их содержит. Не нашёлся хотя бы один — условие потеряно, и называется первый такой номер.
+     * Исключение («кроме магазина 5») условием-отбором не является и разбирается отдельно.
      *
      * @param  array<string, mixed>  $args
+     * @param  list<array<string, mixed>>  $rows  строки результата
      * @return string|null номер как он стоит в вопросе
      */
-    private function storeNumberWithoutFilter(string $clean, array $args): ?string
+    private function storeNumberWithoutFilter(string $clean, array $args, array $rows = []): ?string
     {
         if (isset($args['warehouse']) || isset($args['warehouses'])
             || array_filter((array) ($args['filters'] ?? []), static fn (mixed $filter): bool => is_array($filter) && ($filter['column'] ?? null) === 'warehouse') !== []) {
@@ -423,12 +425,63 @@ final class QueryMeaningGuard
         }
 
         $withoutExclusions = (string) preg_replace(ConstraintLedger::exclusionPattern('(?:\d|[\p{L}]+)'), ' ', $clean);
+        $notAStore = '(?!\s*(?:дн|недел|месяц|год|лет|час|шт|тыс|млн|процент|раз|позиц|товар|числ))';
+        $ordinal = '(?:\s*-?\s*(?:й|го|м|му|ом|ой|ый))?';
+        $number = '(?:№\s*)?\d{1,3}(?![\d\p{L}])'.$ordinal;
+        $list = $number.'(?:\s*(?:,|и|или)\s*(?:(?:магазин|точк|филиал)\p{L}*\s+)?'.$number.')*';
+        $numbers = [];
 
-        if (preg_match('/(?<![\p{L}])(?:магазин|точк|филиал)\p{L}*\s+(?:№\s*|номер\s+)?(\d{1,3})(?![\d\p{L}])(?!\s*(?:дн|недел|месяц|год|лет|час|шт|тыс|млн|процент|раз|позиц|товар|числ))/u', $withoutExclusions, $match) !== 1) {
+        // «Магазин 3», «магазины 3 и 4», «магазин 3 против магазина 4»: слово о месте, затем номера.
+        if (preg_match_all('/(?<![\p{L}])(?:магазин|точк|филиал)\p{L}*\s+(?:номер\s+)?('.$list.')'.$notAStore.'/u', $withoutExclusions, $listed) > 0) {
+            foreach ($listed[1] as $chunk) {
+                preg_match_all('/\d{1,3}/', $chunk, $found);
+                array_push($numbers, ...$found[0]);
+            }
+        }
+
+        // «3 и 4 магазины», «3-го и 4-го магазинов»: номера, затем слово о месте — только перечень из двух и более.
+        if (preg_match_all('/(?<![\p{L}\d])('.$list.')\s+(?:магазин|точк|филиал)\p{L}*/u', $withoutExclusions, $listed) > 0) {
+            foreach ($listed[1] as $chunk) {
+                preg_match_all('/\d{1,3}/', $chunk, $found);
+
+                if (count($found[0]) >= 2) {
+                    array_push($numbers, ...$found[0]);
+                }
+            }
+        }
+
+        $numbers = array_values(array_unique($numbers));
+
+        if ($numbers === []) {
             return null;
         }
 
-        return $match[1];
+        $names = [];
+
+        foreach ($rows as $row) {
+            if (is_array($row) && is_string($row['warehouse'] ?? null)) {
+                // Район в скобках («(13 мкр.)») — не номер магазина.
+                $names[] = (string) preg_replace('/\([^)]*\)/u', ' ', $row['warehouse']);
+            }
+        }
+
+        foreach ($numbers as $found) {
+            $covered = false;
+
+            foreach ($names as $name) {
+                if (preg_match('/(?<![\p{L}\d])0*'.preg_quote((string) (int) $found, '/').'(?![\p{L}\d])/u', $name) === 1) {
+                    $covered = true;
+
+                    break;
+                }
+            }
+
+            if (! $covered) {
+                return $found;
+            }
+        }
+
+        return null;
     }
 
     /** @param list<array<string, mixed>> $filters */

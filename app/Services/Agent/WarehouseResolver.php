@@ -635,12 +635,44 @@ final class WarehouseResolver
             $ordinal = in_array($words[$index + 1] ?? '', ['й', 'го', 'му', 'м', 'ом', 'ый', 'ой'], true)
                 && preg_match('/^магазин/u', $words[$index + 2] ?? '') === 1;
 
-            if ($before || $ordinal) {
+            if ($before || $ordinal || $this->inNumberList($words, $index)) {
                 return $index;
             }
         }
 
         return null;
+    }
+
+    /**
+     * Число стоит в перечне номеров при слове о магазинах: «магазины 3 и 4», «по магазинам 3, 4 и 5», «3-го и 4-го магазинов».
+     *
+     * Перечень — это два номера и больше, соединённых «и», «или» или запятой, и слово о магазинах (в любом числе) перед ним
+     * либо за ним. Одно число перед словом во множественном числе («топ 5 магазинов») перечнем не является и счётом остаётся.
+     *
+     * @param  list<string>  $words  слова вопроса
+     */
+    private function inNumberList(array $words, int $index): bool
+    {
+        $glue = static fn (string $word): bool => in_array($word, ['и', 'или', 'й', 'го', 'му', 'м', 'ом', 'ой', 'ый'], true);
+        $isNumber = static fn (string $word): bool => preg_match('/^\d{1,3}$/', $word) === 1;
+        $inRun = static fn (?string $word): bool => $word !== null && ($isNumber($word) || $glue($word));
+
+        $start = $index;
+        $end = $index;
+
+        while ($inRun($words[$start - 1] ?? null)) {
+            $start--;
+        }
+
+        while ($inRun($words[$end + 1] ?? null)) {
+            $end++;
+        }
+
+        $numbers = count(array_filter(array_slice($words, $start, $end - $start + 1), $isNumber));
+        $place = '/^(?:магазин\p{L}*|точк\p{L}*|точек|филиал\p{L}*)$/u';
+
+        return $numbers >= 2
+            && (preg_match($place, $words[$start - 1] ?? '') === 1 || preg_match($place, $words[$end + 1] ?? '') === 1);
     }
 
     /**

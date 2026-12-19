@@ -856,14 +856,28 @@
                     // рисуются: ни одно значение на клиенте не вычисляется.
                     const panel = buildWidgets(meta);
 
-                    // Команда «убери…» оставила панель пустой. Без этого на экране
-                    // висели бы виджеты прошлого ответа, будто ничего не убрано:
-                    // пустой набор от обычного ответа без виджетов не отличить.
-                    if (!panel && meta.widgets_replaced && dashboardIsVisible()) {
+                    // Что делать с колонкой, решает chat-panel-state.js. Команда «убери…» оставила её пустой: без этого висели бы
+                    // виджеты прошлого ответа, будто ничего не убрано. Ответ по данным без показателей: прежние виджеты
+                    // относились бы к другому вопросу и периоду. Ответ без виджетов вообще (уточнение, отказ, «данных нет»,
+                    // прогноз, предложение показать доступный период): скелет, поднятый на время ответа, снимается сейчас же,
+                    // а не когда закончится всё, что идёт после ответа.
+                    const columnAction = window.chatPanelAfterAnswer?.({
+                        hasWidgets: !!panel,
+                        widgetsReplaced: meta.widgets_replaced === true,
+                        leavesStale: answerLeavesPanelStale(meta),
+                        visible: dashboardIsVisible(),
+                        skeletonShown: !!document.querySelector('#dashboard-body .ai-chart-skeleton'),
+                    }) ?? (!panel && dashboardIsVisible()
+                        // Модуль ещё не подключён (старая сборка): то же решение прежним способом.
+                        ? (meta.widgets_replaced ? 'clear-replaced' : (answerLeavesPanelStale(meta) ? 'clear-stale' : (document.querySelector('#dashboard-body .ai-chart-skeleton') ? 'drop-skeleton' : 'keep')))
+                        : 'keep');
+
+                    if (columnAction === 'clear-replaced') {
                         clearDashboard();
-                    } else if (!panel && answerLeavesPanelStale(meta) && dashboardIsVisible()) {
-                        // Ответ по данным без показателей: прежние виджеты относились бы к другому вопросу и периоду.
+                    } else if (columnAction === 'clear-stale') {
                         clearDashboard('для этого ответа показателей нет');
+                    } else if (columnAction === 'drop-skeleton') {
+                        resetDashboard();
                     }
 
                     if (panel) {
@@ -986,17 +1000,21 @@
                     isBranch: conversation.is_branch === true,
                 }));
             }
+            let historyRequest = 0;
             async function fetchConversations() {
+                const request = ++historyRequest;
                 try {
                     const response = await apiFetch(conversationsEndpoint, {
                         headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
                     });
+                    if (request !== historyRequest) return false;
                     if (!response.ok) throw new Error('Не удалось загрузить список чатов.');
 
                     conversations = Array.isArray(response.data?.conversations) ? response.data.conversations : [];
                     renderHistoryList();
                     return true;
                 } catch (_) {
+                    if (request !== historyRequest) return false;
                     setError('Не удалось загрузить историю чатов.');
                     renderHistoryList();
                     return false;
@@ -1943,8 +1961,8 @@
                 // показатели прежнего ответа не трогаются. Если ответ закончился без виджетов,
                 // панель возвращается в пустое состояние.
                 const dashboardBody = document.getElementById('dashboard-body');
-                if (dashboardBody && dashboardBody.offsetParent !== null) {
-                    if (loading && window.createWidgetSkeleton && dashboardBody.querySelector('#dashboard-empty')) {
+                if (dashboardBody) {
+                    if (loading && dashboardBody.offsetParent !== null && window.createWidgetSkeleton && dashboardBody.querySelector('#dashboard-empty')) {
                         dashboardBody.replaceChildren(window.createWidgetSkeleton(3));
                     } else if (!loading && dashboardBody.querySelector('.ai-chart-skeleton')) {
                         resetDashboard();
@@ -2232,7 +2250,7 @@
 
                     if (screenChanged()) {
                         streamRow.remove();
-                        await fetchConversations();
+                        void fetchConversations();
 
                         return;
                     }
@@ -2263,9 +2281,8 @@
                         setError('Соединение прервалось до конца ответа: текст может быть неполным.');
                     }
 
-                    // Picks up the new thread (or the bumped ordering of an
-                    // existing one) now that the server has stored the reply.
-                    await fetchConversations();
+                    // Ответ уже показан. Снимаем индикатор и возвращаем ввод, пока список бесед обновляется в фоне.
+                    void fetchConversations();
                 } catch (error) {
                     clearTimeout(watchdog);
 

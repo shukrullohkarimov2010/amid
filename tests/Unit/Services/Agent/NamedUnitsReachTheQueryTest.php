@@ -95,6 +95,91 @@ class NamedUnitsReachTheQueryTest extends TestCase
         }
     }
 
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function storeLists(): array
+    {
+        return [
+            'чем отличаются' => ['чем отличаются магазины 3 и 4 за ноябрь: выручка, чеки, маржа', ['3', '4']],
+            'сравни' => ['сравни магазин 3 и 4 за ноябрь', ['3', '4']],
+            'против' => ['магазин 3 против магазина 4 за ноябрь', ['3', '4']],
+            'номера перед словом' => ['3 и 4 магазины — что лучше за ноябрь', ['3', '4']],
+            'через запятую' => ['выручка по магазинам 3, 4 и 5 за ноябрь', ['3', '4', '5']],
+            'порядковые' => ['выручка 3-го и 4-го магазинов за ноябрь', ['3', '4']],
+        ];
+    }
+
+    /**
+     * @param  list<string>  $numbers
+     */
+    #[DataProvider('storeLists')]
+    public function test_a_list_of_store_numbers_is_covered_when_the_result_has_those_stores(string $question, array $numbers): void
+    {
+        $guard = new QueryMeaningGuard;
+        $stores = [
+            '3' => 'Магазин Амид- 3 (13 мкр.)',
+            '4' => 'Магазин Амид- 4 (Шелкокомбинат)',
+            '5' => 'Магазин Амид- 5 (19 мкр.)',
+            '10' => 'Магазин Амид-10 (Ф3 Истаравшан1)',
+            '13' => 'Магазин Амид-13 (8 мкр.)',
+        ];
+        $withRows = static fn (array $names): ToolCall => new ToolCall('1', 'run_pivot_query', ['table' => 'sales', 'dimensions' => ['warehouse']], ['success' => true, 'data' => [
+            'table' => 'sales', 'measures' => ['revenue'], 'dimensions' => ['warehouse'],
+            'rows' => array_map(static fn (string $name): array => ['warehouse' => $name, 'revenue' => 10.0], $names),
+        ]]);
+
+        // Расхождения по другим условиям вопроса (показатели) здесь не предмет: смотрим только на названные магазины.
+        $storeFindings = static function (array $verdict): array {
+            $found = [];
+
+            foreach ($verdict as $item) {
+                foreach ($item['findings'] as $finding) {
+                    if ($finding->kind === MeaningMismatch::StoreName) {
+                        $found[] = $finding;
+                    }
+                }
+            }
+
+            return $found;
+        };
+
+        // Все названные магазины есть среди строк: условие дошло до результата, сравнение не теряется.
+        $this->assertSame([], $storeFindings($guard->findings($question, [$withRows(array_map(static fn (string $number): string => $stores[$number], $numbers))])), $question);
+
+        // Одного названного магазина среди строк нет: условие потеряно, и называется именно он.
+        $without = array_values(array_diff_key($stores, [$numbers[0] => true]));
+        $findings = $storeFindings($guard->findings($question, [$withRows($without)]));
+
+        // Сравнения («сравни», «против») сторож не проверяет вовсе: они делятся на части, и проверка по одной из них ошиблась бы.
+        if (preg_match('/сравн|против/u', $question) === 1) {
+            $this->assertSame([], $findings, $question);
+
+            return;
+        }
+
+        $this->assertCount(1, $findings, $question);
+        $this->assertSame($numbers[0], $findings[0]->expected['store_phrase'], $question);
+
+        // Номер 3 не принимается за «Ф3» в названии десятого магазина и за «13 мкр.» в скобках.
+        $this->assertCount(1, $storeFindings($guard->findings($question, [$withRows([$stores['10'], $stores['13']])])), $question);
+
+        // Отбор по магазинам есть — этого достаточно, и строки не проверяются.
+        $filtered = new ToolCall('1', 'run_pivot_query', ['table' => 'sales', 'filters' => [['column' => 'warehouse', 'operator' => 'in', 'value' => array_values($stores)]]], ['success' => true, 'data' => [
+            'table' => 'sales', 'measures' => ['revenue'], 'dimensions' => ['warehouse'], 'rows' => [['warehouse' => $stores['3'], 'revenue' => 1.0]],
+        ]]);
+        $this->assertSame([], $storeFindings($guard->findings($question, [$filtered])), $question);
+    }
+
+    public function test_an_excluded_list_of_stores_is_not_a_store_to_look_for(): void
+    {
+        $guard = new QueryMeaningGuard;
+
+        foreach (['выручка по магазинам кроме 3 и 4 за ноябрь', 'выручка по магазинам без магазинов 3 и 4 за ноябрь', 'выручка по магазинам, не считая магазина 3 и 4'] as $question) {
+            $this->assertSame([], $guard->findings($question, [$this->executed('sales', ['warehouse'])]), $question);
+        }
+    }
+
     public function test_numbers_that_are_not_store_numbers_are_left_alone(): void
     {
         $guard = new QueryMeaningGuard;

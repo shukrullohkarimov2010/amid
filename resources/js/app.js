@@ -3,6 +3,7 @@ import './ai-chart';
 import './ai-widgets';
 import './chat-markdown';
 import './chat-voice-input';
+import './chat-panel-state';
 import './page-widgets';
 
 import Alpine from 'alpinejs';
