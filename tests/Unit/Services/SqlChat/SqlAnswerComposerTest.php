@@ -219,8 +219,16 @@ final class SqlAnswerComposerTest extends TestCase
 
         $this->assertSame([], $llm->calls);
         $this->assertSame(AnswerStatus::OkZero, $answer->status);
-        $this->assertStringContainsString('Значения нулевые', $answer->content);
+        $this->assertStringContainsString('Итог нулевой', $answer->content);
+        $this->assertStringNotContainsString('0,00', $answer->content);
         $this->assertStringContainsString('Продаж в окне нет.', $answer->content);
+    }
+
+    public function test_a_zero_result_without_a_diagnosis_shows_the_zero_itself(): void
+    {
+        $answer = $this->compose(new ScriptedLlm(['Выручка нулевая.']), $this->makeRun($this->oneNumber('0')));
+
+        $this->assertStringContainsString('Выручка: 0,00 сомони. Значения нулевые.', $answer->content);
     }
 
     public function test_the_tool_call_carries_what_the_verified_line_and_the_how_obtained_block_need(): void

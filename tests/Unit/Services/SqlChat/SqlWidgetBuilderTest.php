@@ -154,6 +154,25 @@ final class SqlWidgetBuilderTest extends TestCase
         $this->assertStringNotContainsString('Маржа', (string) json_encode($widgets, JSON_UNESCAPED_UNICODE));
     }
 
+    public function test_a_zero_one_flag_column_is_not_drawn_or_listed(): void
+    {
+        $meanings = [
+            'day' => new ColumnMeaning('day', 'День', ColumnMeaning::DATE, null, null),
+            'revenue' => new ColumnMeaning('revenue', 'Выручка', ColumnMeaning::MONEY, 'сомони', null),
+            'complete_day' => new ColumnMeaning('complete_day', 'День загружен', ColumnMeaning::NUMBER, null, null),
+            'whole' => new ColumnMeaning('whole', 'Целиком', ColumnMeaning::NUMBER, null, null),
+        ];
+        $rows = [
+            ['day' => '2026-12-08', 'revenue' => 10, 'complete_day' => 1, 'whole' => 1],
+            ['day' => '2026-12-09', 'revenue' => 20, 'complete_day' => 1, 'whole' => 1],
+            ['day' => '2026-12-10', 'revenue' => 5, 'complete_day' => 0, 'whole' => 0],
+        ];
+        $widgets = (new SqlWidgetBuilder)->build(new SqlResult(array_keys($meanings), ['Date', 'Float64', 'UInt8', 'UInt8'], $rows, 0.1, false), $meanings, null, null);
+
+        $this->assertSame(['revenue'], array_column($widgets[0]['datasets'], 'label'));
+        $this->assertSame(['day', 'revenue'], end($widgets)['columns']);
+    }
+
     public function test_no_more_than_four_widgets_and_every_chart_carries_its_limits(): void
     {
         $widgets = $this->build(['store', 'revenue', 'quantity', 'share'], [['store' => 'А', 'revenue' => 10, 'quantity' => 3, 'share' => 5], ['store' => 'Б', 'revenue' => 20, 'quantity' => 4, 'share' => 7]]);

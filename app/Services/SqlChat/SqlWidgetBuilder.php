@@ -28,7 +28,7 @@ final class SqlWidgetBuilder
     private const TABLE_COLUMNS = 8;
 
     /** Служебные колонки: идентификаторы, номера строк и признаки качества. */
-    private const SERVICE = '/(?:^|_)(?:id|uuid|rank|rownum|row_number|position|cost_known|is_[a-z]+)$|^(?:id|n|rn)$/i';
+    private const SERVICE = '/(?:^|_)(?:id|uuid|rank|rownum|row_number|position|cost_known|is_[a-z]+|flag|complete|day_complete|complete_day)$|^(?:id|n|rn)$/i';
 
     private const TIME_NAMES = '/^(?:date|day|week|month|quarter|year|period|dt)$/i';
 
@@ -67,7 +67,7 @@ final class SqlWidgetBuilder
      */
     private function widgetsFor(SqlResult $result, array $meanings, ?array $period): array
     {
-        $visible = array_filter($meanings, static fn (ColumnMeaning $meaning): bool => preg_match(self::SERVICE, $meaning->name) !== 1);
+        $visible = array_filter($meanings, fn (ColumnMeaning $meaning): bool => preg_match(self::SERVICE, $meaning->name) !== 1 && ! $this->isFlag($meaning, $result));
         $measures = array_filter($visible, static fn (ColumnMeaning $meaning): bool => $meaning->isNumeric());
         $dimensions = array_filter($visible, static fn (ColumnMeaning $meaning): bool => ! $meaning->isNumeric());
         $rows = $result->rows;
@@ -85,6 +85,24 @@ final class SqlWidgetBuilder
         }
 
         return $widgets;
+    }
+
+    /**
+     * Число без единицы, у которого во всех строках 0 или 1, — признак (день загружен целиком), а не показатель: его не рисуют.
+     */
+    private function isFlag(ColumnMeaning $meaning, SqlResult $result): bool
+    {
+        if ($meaning->kind !== ColumnMeaning::NUMBER || count($result->rows) < 2) {
+            return false;
+        }
+
+        foreach ($result->rows as $row) {
+            if (! in_array((string) ($row[$meaning->name] ?? ''), ['0', '1', '0.0', '1.0'], true)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

@@ -130,9 +130,14 @@ final class EntityHints
             return null;
         }
 
-        $conditions = array_map(static fn (string $word): string => 'match(lowerUTF8(product_name), '.SqlEscaper::literal(WordStart::pattern(mb_strtolower($word))).')', $terms);
-        $query = $this->validator->validate('SELECT DISTINCT product_name FROM products WHERE '.implode(' AND ', $conditions).' ORDER BY product_name LIMIT 6');
-        $examples = array_column($this->executor->run($query, AccessScope::active())->rows, 'product_name');
+        // Слова вопроса, которых нет в названиях («продажам», «выручки»), не должны обнулять поиск: выбираются названия с наибольшим числом совпавших слов.
+        $matches = array_map(static fn (string $word): string => 'match(lowerUTF8(product_name), '.SqlEscaper::literal(WordStart::pattern(mb_strtolower($word))).')', array_values($terms));
+        $query = $this->validator->validate(
+            'SELECT DISTINCT product_name, ('.implode(' + ', $matches).') AS matched_words FROM products WHERE ('.implode(' OR ', $matches).') ORDER BY matched_words DESC, product_name LIMIT 40'
+        );
+        $rows = $this->executor->run($query, AccessScope::active())->rows;
+        $top = $rows === [] ? 0 : max(array_map(static fn (array $row): int => (int) $row['matched_words'], $rows));
+        $examples = array_slice(array_column(array_filter($rows, static fn (array $row): bool => (int) $row['matched_words'] === $top), 'product_name'), 0, 6);
 
         return $examples === [] ? null : 'Примеры написания в справочнике (не полный список): '.$this->quoted($examples).'. Используй написание бренда из данных, включая латиницу.';
     }

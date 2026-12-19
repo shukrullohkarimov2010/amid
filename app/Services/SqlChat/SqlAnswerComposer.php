@@ -284,6 +284,11 @@ PROMPT;
             return __('Запрос выполнен: :what. Подходящих строк в данных нет — это ответ витрины, а не ноль.', ['what' => $interpretation], $language);
         }
 
+        // Нулевой итог с найденной причиной («в этом окне данных нет») числом не показывается: «0,00 сомони» читалось бы как факт продаж.
+        if ($zero && $run->diagnostics !== []) {
+            return __('Запрос выполнен: :what. Итог нулевой: подходящих записей в данных нет, причины — ниже.', ['what' => $interpretation], $language);
+        }
+
         $numeric = array_filter($meanings, static fn (ColumnMeaning $meaning): bool => $meaning->isNumeric());
 
         if (count($result->rows) === 1 && $numeric !== []) {
