@@ -256,7 +256,8 @@ final class AlertEvaluator
         try {
             $event->setRelation('rule', $rule);
             Mail::to($owner)->send(new AlertTriggeredMail($event));
-            $event->forceFill(['mail_sent_at' => now(), 'mail_error' => null])->save();
+            // Письмо ушло из приложения; дошло ли оно до ящика — зависит от драйвера: «log» ничего не доставляет.
+            $event->forceFill(MailDelivery::works() ? ['mail_sent_at' => now(), 'mail_error' => null] : ['mail_error' => MailDelivery::NOT_CONFIGURED])->save();
         } catch (\Throwable $e) {
             Log::warning('Alert mail was not sent', ['rule_id' => $rule->getKey(), 'error' => $e->getMessage()]);
             $event->forceFill(['mail_error' => mb_substr($e->getMessage() !== '' ? $e->getMessage() : $e::class, 0, 500)])->save();

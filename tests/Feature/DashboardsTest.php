@@ -8,6 +8,7 @@ use App\Models\Dashboard;
 use App\Models\DashboardShare;
 use App\Models\DashboardVersion;
 use App\Models\User;
+use App\Services\Dashboards\DashboardPresenter;
 use App\Services\Dashboards\DashboardVersioner;
 use Database\Factories\DashboardVersionFactory;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -666,5 +667,148 @@ final class DashboardsTest extends TestCase
     {
         $this->actingAs($this->userWithRole('marketer'))->get(route('dashboards.index'))->assertOk()->assertSee('data-nav-item="Дашборды"', false)->assertSee('data-nav-item="Оповещения"', false);
         $this->actingAs($this->userWithRole('client'))->get(route('dashboards.index'))->assertOk()->assertSee('data-nav-item="Дашборды"', false)->assertDontSee('data-nav-item="Оповещения"', false);
+    }
+
+    // ---------------------------------------------------------------- карточки списка
+
+    public function test_a_card_tells_widgets_version_access_and_has_the_three_buttons(): void
+    {
+        $owner = $this->userWithRole('marketer');
+        $other = $this->userWithRole('admin');
+        $dashboard = $this->dashboardOf($owner, 2);
+        $private = $this->versioner()->create($owner, 'Только для меня');
+        DashboardShare::factory()->create(['dashboard_id' => $dashboard->getKey(), 'user_id' => $other->getKey()]);
+        DashboardShare::factory()->forRole('marketer')->create(['dashboard_id' => $dashboard->getKey()]);
+
+        $html = $this->actingAs($owner)->get(route('dashboards.index'))->assertOk()->getContent();
+
+        $this->assertStringContainsString('2 виджета', $html);
+        $this->assertStringContainsString('версия 3', $html);
+        $this->assertStringContainsString('доступ: 1 чел., 1 роль', $html);
+        $this->assertStringContainsString('только мне', $html);
+        $this->assertStringContainsString('график', $html, 'Типы виджетов названы словами.');
+        $this->assertStringContainsString('data-dx-card-open', $html);
+        $this->assertStringContainsString('href="'.e(route('dashboards.show', ['dashboard' => $dashboard, 'share' => 1])).'"', $html);
+        $this->assertStringContainsString('href="'.route('dashboards.export', $dashboard).'"', $html);
+        $this->assertStringNotContainsString('href="'.route('dashboards.export', $private).'"', $html, 'У дашборда без виджетов выгружать нечего.');
+        $this->assertStringContainsString('Виджетов пока нет', $html, 'Пустой дашборд рисуется заглушкой.');
+    }
+
+    public function test_cards_opened_to_me_name_the_owner_and_offer_neither_share_nor_delete(): void
+    {
+        $owner = $this->userWithRole('admin');
+        $viewer = $this->userWithRole('marketer');
+        $dashboard = $this->dashboardOf($owner);
+        DashboardShare::factory()->create(['dashboard_id' => $dashboard->getKey(), 'user_id' => $viewer->getKey()]);
+
+        $html = $this->actingAs($viewer)->get(route('dashboards.index'))->assertOk()->getContent();
+
+        $this->assertStringContainsString($owner->name, $html);
+        $this->assertStringContainsString('data-scope="shared"', $html);
+        $this->assertStringNotContainsString('data-dx-card-share', $html);
+        $this->assertStringNotContainsString('action="'.route('dashboards.destroy', $dashboard).'"', $html);
+        $this->assertStringNotContainsString('openRename({', $html, 'Переименовать чужой дашборд из списка нельзя.');
+        $this->assertStringContainsString('data-dx-card-excel', $html);
+    }
+
+    public function test_the_tabs_count_all_mine_and_opened_to_me(): void
+    {
+        $owner = $this->userWithRole('admin');
+        $viewer = $this->userWithRole('marketer');
+        $this->versioner()->create($viewer, 'Мой один');
+        $this->versioner()->create($viewer, 'Мой два');
+        $shared = $this->versioner()->create($owner, 'Открыт мне');
+        DashboardShare::factory()->create(['dashboard_id' => $shared->getKey(), 'user_id' => $viewer->getKey()]);
+
+        $html = $this->actingAs($viewer)->get(route('dashboards.index'))->assertOk()->getContent();
+
+        $this->assertMatchesRegularExpression('~data-dx-tab="all">Все <span class="dx-count">3</span>~', $html);
+        $this->assertMatchesRegularExpression('~data-dx-tab="mine">Мои <span class="dx-count">2</span>~', $html);
+        $this->assertMatchesRegularExpression('~data-dx-tab="shared">Доступные мне <span class="dx-count">1</span>~', $html);
+    }
+
+    public function test_renaming_from_the_list_returns_to_the_list(): void
+    {
+        $owner = $this->userWithRole('marketer');
+        $dashboard = $this->dashboardOf($owner);
+
+        $this->actingAs($owner)->patch(route('dashboards.update', $dashboard), ['title' => 'Новое имя', 'description' => 'Для отдела', 'from' => 'index'])
+            ->assertRedirect(route('dashboards.index'))->assertSessionHas('toast', 'Название сохранено.');
+        $this->assertSame('Новое имя', $dashboard->refresh()->title);
+        $this->assertSame('Для отдела', $dashboard->description);
+
+        $this->actingAs($owner)->patch(route('dashboards.update', $dashboard), ['title' => 'Ещё имя'])->assertRedirect(route('dashboards.show', $dashboard));
+        $this->actingAs($owner)->patch(route('dashboards.update', $dashboard), ['title' => '  ', 'from' => 'index'])->assertSessionHasErrors('title');
+        $this->assertSame('Ещё имя', $dashboard->refresh()->title);
+    }
+
+    public function test_the_share_link_from_the_list_opens_the_access_panel_on_the_dashboard(): void
+    {
+        $owner = $this->userWithRole('marketer');
+        $dashboard = $this->dashboardOf($owner);
+
+        $this->actingAs($owner)->get(route('dashboards.show', ['dashboard' => $dashboard, 'share' => 1]))
+            ->assertOk()->assertSee('id="share-email"', false);
+        $opened = $this->get(route('dashboards.show', ['dashboard' => $dashboard, 'share' => 1]))->getContent();
+        $closed = $this->get(route('dashboards.show', $dashboard))->getContent();
+
+        $this->assertMatchesRegularExpression('/<details class="dv-pop"\s+open\s*>\s*<summary[^>]*>\s*<svg[^>]*>.*?Поделиться/s', $opened);
+        $this->assertDoesNotMatchRegularExpression('/<details class="dv-pop"\s+open\s*>\s*<summary[^>]*>\s*<svg[^>]*>.*?Поделиться/s', $closed);
+    }
+
+    public function test_the_chat_marks_the_first_version_of_a_dashboard_it_creates(): void
+    {
+        $user = $this->userWithRole('marketer');
+
+        $response = $this->actingAs($user)->postJson(route('dashboards.widgets.save'), [
+            'new_title' => 'Топ категорий',
+            'widget' => ['title' => 'Топ категорий', 'tool' => 'run_pivot_query', 'arguments' => ['measures' => ['revenue'], 'dimensions' => ['category'], 'period' => 'last_30_days']],
+        ])->assertCreated();
+
+        $version = Dashboard::query()->findOrFail($response->json('dashboard.id'))->currentVersion()->firstOrFail();
+        $this->assertSame(DashboardPresenter::CHAT_NOTE, $version->note);
+        $this->assertTrue(DashboardPresenter::isSingleChatSave($version));
+
+        $this->assertSame('Дашборд создан', $this->versioner()->create($user, 'Вручную')->currentVersion()->firstOrFail()->note, 'Созданный вручную — без пометки чата.');
+    }
+
+    public function test_untouched_single_chat_saves_fold_into_one_stack_only_from_three(): void
+    {
+        $user = $this->userWithRole('marketer');
+        $widget = DashboardVersionFactory::widget('Топ категорий');
+        $save = fn (string $title) => $this->versioner()->create($user, $title, null, [$widget], DashboardPresenter::CHAT_NOTE);
+
+        $save('Из чата 1');
+        $save('Из чата 2');
+        $html = $this->actingAs($user)->get(route('dashboards.index'))->assertOk()->getContent();
+        $this->assertStringNotContainsString('data-dx-stack', $html, 'Двух сохранений мало для стопки.');
+
+        $third = $save('Из чата 3');
+        $html = $this->actingAs($user)->get(route('dashboards.index'))->getContent();
+        $this->assertStringContainsString('data-dx-stack', $html);
+        $this->assertStringContainsString('Из чата — 3 сохранённых', $html);
+        $this->assertStringContainsString('Из чата 1', $html, 'Свёрнутые карточки остаются в странице: поиск их находит.');
+
+        $this->versioner()->addWidget($third, $widget, $user);
+        $html = $this->actingAs($user)->get(route('dashboards.index'))->getContent();
+        $this->assertStringNotContainsString('data-dx-stack', $html, 'Изменённый дашборд — уже обычный, в стопку не входит.');
+
+        $this->versioner()->create($user, 'Ручной');
+        $this->assertStringNotContainsString('Из чата — 4', $this->actingAs($user)->get(route('dashboards.index'))->getContent());
+    }
+
+    public function test_a_chat_save_opened_to_someone_stays_a_normal_card(): void
+    {
+        $user = $this->userWithRole('marketer');
+        $other = $this->userWithRole('admin');
+        $widget = DashboardVersionFactory::widget();
+
+        foreach (['А', 'Б', 'В'] as $title) {
+            $dashboard = $this->versioner()->create($user, $title, null, [$widget], DashboardPresenter::CHAT_NOTE);
+        }
+
+        DashboardShare::factory()->create(['dashboard_id' => $dashboard->getKey(), 'user_id' => $other->getKey()]);
+
+        $this->assertStringNotContainsString('data-dx-stack', $this->actingAs($user)->get(route('dashboards.index'))->getContent(), 'Открытый другим дашборд из стопки выходит: двух оставшихся мало.');
     }
 }

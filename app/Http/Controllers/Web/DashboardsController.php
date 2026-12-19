@@ -54,9 +54,14 @@ final class DashboardsController extends Controller
         $mine = Dashboard::query()
             ->where('user_id', $user->getKey())
             ->with('currentVersion')
-            ->withCount('shares')
+            ->withCount([
+                'shares',
+                'shares as user_shares_count' => fn ($query) => $query->whereNotNull('user_id'),
+                'shares as role_shares_count' => fn ($query) => $query->whereNotNull('role_name'),
+            ])
             ->orderByDesc('updated_at')
-            ->get();
+            ->get()
+            ->each(fn (Dashboard $dashboard) => $dashboard->setAttribute('access_level', 'owner'));
 
         $shared = Dashboard::query()
             ->accessibleTo($user)
@@ -66,7 +71,10 @@ final class DashboardsController extends Controller
             ->get()
             ->each(fn (Dashboard $dashboard) => $dashboard->setAttribute('access_level', $this->sharing->levelFor($dashboard, $user)));
 
-        return view('dashboards.index', ['mine' => $mine, 'shared' => $shared]);
+        // Карточки идут одним списком, новые первыми; вкладки «Мои» и «Доступные мне» только фильтруют его.
+        $items = $mine->concat($shared)->sortByDesc(fn (Dashboard $dashboard): int => (int) $dashboard->updated_at?->getTimestamp())->values();
+
+        return view('dashboards.index', ['mine' => $mine, 'shared' => $shared, 'items' => $items]);
     }
 
     public function store(DashboardStoreRequest $request): RedirectResponse
@@ -204,6 +212,11 @@ final class DashboardsController extends Controller
             'title' => trim((string) $request->validated('title')),
             'description' => is_string($description) && trim($description) !== '' ? trim($description) : null,
         ])->save();
+
+        // Переименование из списка возвращает в список, из самого дашборда — на его страницу.
+        if ($request->input('from') === 'index') {
+            return redirect()->route('dashboards.index')->with('toast', 'Название сохранено.');
+        }
 
         return redirect()->route('dashboards.show', $dashboard)->with('toast', 'Название сохранено.');
     }

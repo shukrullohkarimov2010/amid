@@ -32,6 +32,9 @@ final class ReportRunner
     /** Сколько неудачных попыток отчёта допустимо в одно место расписания. */
     public const MAX_FAILED_ATTEMPTS = 3;
 
+    /** Через сколько минут после неудачной попытки отчёт пробуют снова: планировщик приходит часто, а источник за пять минут не оживает. */
+    public const RETRY_AFTER_MINUTES = 55;
+
     /** Сколько последних запусков отчёта хранится: старые стираются, чтобы таблицы результатов не копились годами. */
     public const KEEP_RUNS = 60;
 
@@ -63,7 +66,8 @@ final class ReportRunner
             }
 
             try {
-                $this->run($report, $now);
+                // По расписанию — со словом на колокольчике; кнопка «выполнить сейчас» его не говорит: человек сам смотрит результат.
+                $this->run($report, $now, notify: true);
                 $counts['ran']++;
             } catch (\Throwable $e) {
                 Log::error('Scheduled report crashed', ['report_id' => $report->getKey(), 'error' => $e->getMessage()]);
@@ -82,19 +86,28 @@ final class ReportRunner
             return false;
         }
 
-        $failed = ScheduledReportRun::query()
+        $attempts = ScheduledReportRun::query()
             ->where('report_id', $report->getKey())
             ->where('ran_at', '>=', $slot)
             ->whereIn('status', [ScheduledReportRun::STATUS_UNVERIFIED, ScheduledReportRun::STATUS_FORBIDDEN])
-            ->count();
+            ->orderByDesc('ran_at')
+            ->get(['ran_at']);
 
-        return $failed < self::MAX_FAILED_ATTEMPTS;
+        if ($attempts->count() >= self::MAX_FAILED_ATTEMPTS) {
+            return false;
+        }
+
+        // Первая попытка — как только место расписания наступило; повтор после сбоя — не раньше чем через час после прошлой.
+        return $attempts->isEmpty() || $attempts->first()->ran_at->lte($now->copy()->subMinutes(self::RETRY_AFTER_MINUTES));
     }
 
     /**
      * Выполнить отчёт один раз (по расписанию или кнопкой «выполнить сейчас»).
+     *
+     * `$notify` — сказать владельцу на колокольчике, если у отчёта включён канал «в приложении». Готовый отчёт и пустой
+     * сообщаются каждый раз; сбой — один раз на место расписания, а не при каждой из трёх попыток.
      */
-    public function run(ScheduledReport $report, ?CarbonInterface $now = null): ScheduledReportRun
+    public function run(ScheduledReport $report, ?CarbonInterface $now = null, bool $notify = false): ScheduledReportRun
     {
         $now ??= now();
         $outcome = $this->runner->run((array) $report->spec, $report->owner);
@@ -130,14 +143,20 @@ final class ReportRunner
             ];
         }
 
-        $run = ScheduledReportRun::query()->create([
+        $attributes = [
             'report_id' => $report->getKey(),
             'ran_at' => $now,
             'status' => $status,
             'rows_count' => $rows,
             'result' => $result,
             'error' => $result === null ? mb_substr($outcome->message, 0, 500) : null,
-        ]);
+        ];
+
+        if ($notify && $report->showsInApp() && Notices::reportNoticesAvailable()) {
+            $attributes['notify'] = $result !== null || ! $this->failedEarlierInSlot($report, $now);
+        }
+
+        $run = ScheduledReportRun::query()->create($attributes);
 
         if ($result !== null) {
             $report->forceFill(['last_run_at' => $now])->save();
@@ -147,6 +166,18 @@ final class ReportRunner
         $this->prune($report);
 
         return $run;
+    }
+
+    /**
+     * Была ли в текущем месте расписания уже неудачная попытка: о сбое колокольчик говорит один раз.
+     */
+    private function failedEarlierInSlot(ScheduledReport $report, CarbonInterface $now): bool
+    {
+        return ScheduledReportRun::query()
+            ->where('report_id', $report->getKey())
+            ->where('ran_at', '>=', ScheduleSlots::latestForReport($report, $now))
+            ->whereIn('status', [ScheduledReportRun::STATUS_UNVERIFIED, ScheduledReportRun::STATUS_FORBIDDEN])
+            ->exists();
     }
 
     /**
@@ -186,7 +217,7 @@ final class ReportRunner
         try {
             $run->setRelation('report', $report);
             Mail::to($owner)->send(new ScheduledReportMail($run));
-            $run->forceFill(['mail_sent_at' => now(), 'mail_error' => null])->save();
+            $run->forceFill(MailDelivery::works() ? ['mail_sent_at' => now(), 'mail_error' => null] : ['mail_error' => MailDelivery::NOT_CONFIGURED])->save();
         } catch (\Throwable $e) {
             Log::warning('Report mail was not sent', ['report_id' => $report->getKey(), 'error' => $e->getMessage()]);
             $run->forceFill(['mail_error' => mb_substr($e->getMessage() !== '' ? $e->getMessage() : $e::class, 0, 500)])->save();

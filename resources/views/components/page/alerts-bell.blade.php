@@ -9,7 +9,7 @@
     Число приходит готовым ($alertsUnreadCount из компоновщика раскладки); ноль — без значка, а не «0».
 --}}
 <a
-    href="{{ route('alerts.index') }}"
+    href="{{ route('alerts.index', $count > 0 ? ['tab' => 'events'] : []) }}"
     data-alerts-bell
     class="btn-ghost btn-icon relative"
     aria-label="Оповещения{{ $count > 0 ? ': непрочитанных '.$count : '' }}"

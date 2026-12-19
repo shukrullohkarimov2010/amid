@@ -312,11 +312,15 @@ Route::middleware(['auth', 'verified'])->prefix('dashboards')->name('dashboards.
 Route::middleware(['auth', 'verified'])->prefix('alerts')->name('alerts.')->group(function (): void {
     Route::get('/', [AlertsController::class, 'index'])->name('index');
     Route::post('/events/read-all', [AlertsController::class, 'readAll'])->name('events.read-all');
+    // Выбранные события разом: повтор из свёрнутой строки или все события одного правила.
+    Route::post('/events/read-many', [AlertsController::class, 'readMany'])->name('events.read-many');
     Route::post('/events/{event}/read', [AlertsController::class, 'read'])->whereNumber('event')->name('events.read');
 
     Route::get('/rules/create', [AlertsRulesController::class, 'create'])->name('rules.create');
     Route::post('/rules', [AlertsRulesController::class, 'store'])->name('rules.store');
     Route::post('/rules/{rule}/toggle', [AlertsRulesController::class, 'toggle'])->whereNumber('rule')->name('rules.toggle');
+    // Включить или выключить письма по правилу: придёт ли оно на почту, с которой человек зарегистрирован.
+    Route::post('/rules/{rule}/mail', [AlertsRulesController::class, 'toggleMail'])->whereNumber('rule')->name('rules.mail');
     // «Проверить сейчас» идёт в витрину и может отправить письмо: предел по пользователю.
     Route::post('/rules/{rule}/check', [AlertsRulesController::class, 'check'])
         ->middleware('throttle:20,1,alert-check')
@@ -326,8 +330,11 @@ Route::middleware(['auth', 'verified'])->prefix('alerts')->name('alerts.')->grou
 
     Route::get('/reports/create', [ScheduledReportsController::class, 'create'])->name('reports.create');
     Route::post('/reports', [ScheduledReportsController::class, 'store'])->name('reports.store');
+    // «Прочитано» у уведомления об отчёте (запуск по расписанию, о котором сказано на колокольчике).
+    Route::post('/reports/runs/{run}/read', [AlertsController::class, 'readReportRun'])->whereNumber('run')->name('reports.runs.read');
     Route::get('/reports/{report}', [ScheduledReportsController::class, 'show'])->whereNumber('report')->name('reports.show');
     Route::post('/reports/{report}/toggle', [ScheduledReportsController::class, 'toggle'])->whereNumber('report')->name('reports.toggle');
+    Route::post('/reports/{report}/mail', [ScheduledReportsController::class, 'toggleMail'])->whereNumber('report')->name('reports.mail');
     Route::post('/reports/{report}/run', [ScheduledReportsController::class, 'run'])
         ->middleware('throttle:10,1,report-run')
         ->whereNumber('report')

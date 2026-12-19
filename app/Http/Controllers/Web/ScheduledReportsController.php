@@ -7,9 +7,11 @@ namespace App\Http\Controllers\Web;
 use App\Exceptions\UnknownFilterNameException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\ScheduledReportStoreRequest;
+use App\Models\AlertRule;
 use App\Models\ScheduledReport;
 use App\Models\ScheduledReportRun;
 use App\Models\User;
+use App\Services\Alerts\Notices;
 use App\Services\Alerts\ReportRunner;
 use App\Services\Alerts\ScheduleSlots;
 use App\Services\Dashboards\MeasureCatalog;
@@ -79,6 +81,9 @@ final class ScheduledReportsController extends Controller
     {
         $this->authorize('manage', $report);
 
+        // Владелец открыл отчёт — уведомления о нём прочитаны.
+        Notices::markReportSeen($report);
+
         $runs = $report->runs()->limit(15)->get();
         $selected = $request->query('run') !== null && ctype_digit((string) $request->query('run'))
             ? $runs->firstWhere('id', (int) $request->query('run'))
@@ -97,7 +102,31 @@ final class ScheduledReportsController extends Controller
 
         $report->forceFill(['is_active' => ! $report->is_active])->save();
 
-        return redirect()->route('alerts.index')->with('toast', $report->is_active ? 'Отчёт включён.' : 'Отчёт выключен.');
+        return redirect()->route('alerts.index')->with('toast', $report->is_active ? 'Отчёт включён.' : 'Отчёт выключен.')->with('tab', 'reports');
+    }
+
+    /**
+     * Присылать ли отчёт на почту владельца. Канал «в приложении» не пропадает: хотя бы один канал остаётся всегда.
+     */
+    public function toggleMail(ScheduledReport $report): RedirectResponse
+    {
+        $this->authorize('manage', $report);
+
+        $channels = array_values((array) $report->channels);
+
+        if ($report->sendsMail()) {
+            $channels = array_values(array_diff($channels, [AlertRule::CHANNEL_MAIL]));
+            $channels = $channels === [] ? [AlertRule::CHANNEL_IN_APP] : $channels;
+            $toast = 'Письма больше не приходят: только в приложении.';
+        } else {
+            $channels = array_values(array_unique([...$channels, AlertRule::CHANNEL_MAIL]));
+            $email = trim((string) $report->owner?->email);
+            $toast = $email === '' ? 'Включено, но в учётной записи не указана почта — письмо отправить некуда.' : 'Теперь уведомления приходят и на почту '.$email.'.';
+        }
+
+        $report->forceFill(['channels' => $channels])->save();
+
+        return redirect()->route('alerts.index')->with('toast', $toast)->with('tab', 'reports');
     }
 
     public function run(ScheduledReport $report): RedirectResponse
@@ -116,6 +145,6 @@ final class ScheduledReportsController extends Controller
 
         $report->delete();
 
-        return redirect()->route('alerts.index')->with('toast', 'Отчёт удалён вместе с историей запусков.');
+        return redirect()->route('alerts.index')->with('toast', 'Отчёт удалён вместе с историей запусков.')->with('tab', 'reports');
     }
 }

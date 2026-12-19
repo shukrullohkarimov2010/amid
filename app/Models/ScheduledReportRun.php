@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Models;
 
 use Database\Factories\ScheduledReportRunFactory;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -22,6 +23,8 @@ use Illuminate\Support\Carbon;
  * @property Carbon|null $mail_sent_at
  * @property string|null $mail_error
  * @property string|null $error
+ * @property bool $notify запуск по расписанию, о котором сказано владельцу на колокольчике
+ * @property Carbon|null $read_at когда владелец увидел уведомление
  */
 final class ScheduledReportRun extends Model
 {
@@ -37,7 +40,7 @@ final class ScheduledReportRun extends Model
     public const STATUS_UNVERIFIED = 'unverified';
 
     /** @var list<string> */
-    protected $fillable = ['report_id', 'ran_at', 'status', 'rows_count', 'result', 'mail_sent_at', 'mail_error', 'error'];
+    protected $fillable = ['report_id', 'ran_at', 'status', 'rows_count', 'result', 'mail_sent_at', 'mail_error', 'error', 'notify', 'read_at'];
 
     /**
      * @return array<string, string>
@@ -49,6 +52,8 @@ final class ScheduledReportRun extends Model
             'rows_count' => 'integer',
             'result' => 'array',
             'mail_sent_at' => 'datetime',
+            'notify' => 'boolean',
+            'read_at' => 'datetime',
         ];
     }
 
@@ -56,6 +61,17 @@ final class ScheduledReportRun extends Model
     public function report(): BelongsTo
     {
         return $this->belongsTo(ScheduledReport::class, 'report_id');
+    }
+
+    /**
+     * Запуски отчётов одного пользователя.
+     *
+     * @param  Builder<ScheduledReportRun>  $query
+     * @return Builder<ScheduledReportRun>
+     */
+    public function scopeOfUser(Builder $query, User $user): Builder
+    {
+        return $query->whereHas('report', fn (Builder $report): Builder => $report->where('user_id', $user->getKey()));
     }
 
     /**

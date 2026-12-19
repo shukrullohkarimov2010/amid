@@ -11,6 +11,7 @@ use App\Http\Requests\DashboardWidgetStoreRequest;
 use App\Models\Dashboard;
 use App\Models\DashboardVersion;
 use App\Models\User;
+use App\Services\Dashboards\DashboardPresenter;
 use App\Services\Dashboards\DashboardVersioner;
 use App\Services\Dashboards\DashboardWidgetRenderer;
 use App\Services\Dashboards\PageFilters;
@@ -158,7 +159,7 @@ final class DashboardsWidgetsController extends Controller
                 $this->authorize('edit', $dashboard);
                 $version = $this->versioner->addWidget($dashboard, $data['widget'], $user);
             } else {
-                $dashboard = $this->versioner->create($user, trim((string) $data['new_title']), null, [$data['widget']]);
+                $dashboard = $this->versioner->create($user, trim((string) $data['new_title']), null, [$data['widget']], DashboardPresenter::CHAT_NOTE);
                 $version = $this->versioner->current($dashboard);
             }
         } catch (\InvalidArgumentException $e) {

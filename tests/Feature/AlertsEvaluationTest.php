@@ -9,6 +9,7 @@ use App\Models\AlertEvent;
 use App\Models\AlertRule;
 use App\Models\User;
 use App\Services\Alerts\AlertEvaluator;
+use App\Services\Alerts\MailDelivery;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Mail;
@@ -34,6 +35,8 @@ final class AlertsEvaluationTest extends TestCase
 
         $this->prepareScriptedPivot(static fn (): array => ScriptedPivotTool::scalar(500.0));
         Mail::fake();
+        // В тестах драйвер почты «array», который письма не доставляет; доставку проверяют отдельные тесты.
+        config(['mail.default' => 'smtp']);
     }
 
     protected function tearDown(): void
@@ -487,5 +490,20 @@ final class AlertsEvaluationTest extends TestCase
         $this->assertNotNull($event);
         $this->assertSame('У владельца правила не указана почта.', $event->refresh()->mail_error);
         Mail::assertNothingSent();
+    }
+
+    public function test_a_mail_that_only_went_to_the_log_is_not_called_sent(): void
+    {
+        config(['mail.default' => 'log']);
+        $owner = $this->userWithRole('marketer');
+        $rule = $this->rule($owner);
+
+        $event = $this->evaluator()->check($rule);
+
+        Mail::assertSent(AlertTriggeredMail::class, 1);
+        $event->refresh();
+        $this->assertNull($event->mail_sent_at, 'Через «log» письмо в ящик не попало — «отправлено» не пишем.');
+        $this->assertSame(MailDelivery::NOT_CONFIGURED, $event->mail_error);
+        $this->assertSame(1, AlertEvent::unreadCountFor($owner), 'Событие в приложении при этом есть.');
     }
 }

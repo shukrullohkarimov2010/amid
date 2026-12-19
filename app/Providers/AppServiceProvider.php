@@ -19,6 +19,7 @@ use App\Policies\ChatAccessPolicy;
 use App\Policies\ConversationExportPolicy;
 use App\Policies\DashboardPolicy;
 use App\Policies\DatabaseAccessRequestPolicy;
+use App\Services\Alerts\Notices;
 use App\Services\Analytics\SourceHealth;
 use App\Services\Data\MysqlReadGrantExecutor;
 use App\Services\Data\OneCMysqlProbe;
@@ -64,12 +65,12 @@ class AppServiceProvider extends ServiceProvider
         // Значок «запросы на подключение базы» в шапке: гость и страницы без входа получают 0.
         View::composer('layouts.*', static function (ViewContract $view): void {
             $view->with('dbAccessBadgeCount', DatabaseAccessRequest::badgeCountFor(request()->user()));
-            // Число непрочитанных событий оповещений — на колокольчике в шапке и у пункта «Оповещения».
+            // Число непрочитанного — события правил и готовые отчёты — на колокольчике в шапке и у пункта «Оповещения».
             // Считается один раз за запрос: компоновщик вызывается для каждого шаблона раскладки.
             $request = request();
 
             if (! $request->attributes->has('alerts_unread_count')) {
-                $request->attributes->set('alerts_unread_count', AlertEvent::unreadCountFor($request->user()));
+                $request->attributes->set('alerts_unread_count', Notices::unreadCountFor($request->user()));
             }
 
             $view->with('alertsUnreadCount', $request->attributes->get('alerts_unread_count'));

@@ -141,7 +141,8 @@
                 @endif
 
                 @if ($isOwner)
-                    <details class="dv-pop">
+                    {{-- ?share=1 — ссылка «Поделиться» из списка дашбордов: окно доступа открывается сразу. --}}
+                    <details class="dv-pop" @if (request()->boolean('share')) open @endif>
                         <summary class="dv-btn"><x-page.icon name="share" class="h-4 w-4" /> Поделиться</summary>
                         <div class="dv-pop-body dv-pop-wide">
                             <p class="text-xs leading-5 text-graphite-600">

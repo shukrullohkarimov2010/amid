@@ -68,6 +68,11 @@ final class ScheduledReport extends Model
         return $this->hasMany(ScheduledReportRun::class, 'report_id')->orderByDesc('ran_at')->orderByDesc('id');
     }
 
+    public function showsInApp(): bool
+    {
+        return in_array(AlertRule::CHANNEL_IN_APP, (array) $this->channels, true);
+    }
+
     public function sendsMail(): bool
     {
         return in_array(AlertRule::CHANNEL_MAIL, (array) $this->channels, true);

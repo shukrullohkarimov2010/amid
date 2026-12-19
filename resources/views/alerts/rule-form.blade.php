@@ -107,9 +107,20 @@
                 <fieldset>
                     <legend class="mb-2 text-sm font-bold text-graphite-950">Куда сообщать</legend>
                     <div class="flex flex-wrap gap-5 text-sm text-graphite-800">
-                        <label class="flex items-center gap-2"><input type="checkbox" name="channels[]" value="in_app" @checked(in_array('in_app', (array) old('channels', ['in_app']), true)) class="rounded border-graphite-300"> В приложении (колокольчик)</label>
-                        <label class="flex items-center gap-2"><input type="checkbox" name="channels[]" value="mail" @checked(in_array('mail', (array) old('channels', ['in_app']), true)) class="rounded border-graphite-300"> На почту</label>
+                        <label class="flex items-center gap-2"><input type="checkbox" name="channels[]" value="in_app" @checked(in_array('in_app', (array) old('channels', ['in_app', 'mail']), true)) class="rounded border-graphite-300"> В приложении (колокольчик)</label>
+                        <label class="flex items-center gap-2"><input type="checkbox" name="channels[]" value="mail" @checked(in_array('mail', (array) old('channels', ['in_app', 'mail']), true)) class="rounded border-graphite-300"> На почту</label>
                     </div>
+                    @php $mailTo = trim((string) auth()->user()?->email); @endphp
+                    <p class="mt-2 text-xs leading-5 text-graphite-600">
+                        @if ($mailTo !== '')
+                            Письмо придёт на почту, с которой вы зарегистрированы: <strong>{{ $mailTo }}</strong>.
+                        @else
+                            В вашей учётной записи не указана почта — письмо отправить некуда.
+                        @endif
+                    </p>
+                    @unless (\App\Services\Alerts\MailDelivery::works())
+                        <p class="mt-1 text-xs leading-5 text-amber-800">Почтовый сервер приложения пока не настроен: письма сохраняются в журнале, а не доставляются. Попросите администратора указать SMTP.</p>
+                    @endunless
                     <x-input-error :messages="$errors->get('channels')" />
                 </fieldset>
 

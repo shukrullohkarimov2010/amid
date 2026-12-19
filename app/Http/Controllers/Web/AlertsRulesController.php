@@ -89,7 +89,7 @@ final class AlertsRulesController extends Controller
         $this->evaluator->check($rule);
         $rule->refresh();
 
-        return redirect()->route('alerts.index')->with('toast', 'Правило создано. Состояние: '.mb_strtolower($rule->stateLabel()).'.');
+        return redirect()->route('alerts.index')->with('toast', 'Правило создано. Состояние: '.mb_strtolower($rule->stateLabel()).'.')->with('tab', 'rules');
     }
 
     public function toggle(AlertRule $rule): RedirectResponse
@@ -98,7 +98,31 @@ final class AlertsRulesController extends Controller
 
         $rule->forceFill(['is_active' => ! $rule->is_active])->save();
 
-        return redirect()->route('alerts.index')->with('toast', $rule->is_active ? 'Правило включено.' : 'Правило выключено.');
+        return redirect()->route('alerts.index')->with('toast', $rule->is_active ? 'Правило включено.' : 'Правило выключено.')->with('tab', 'rules');
+    }
+
+    /**
+     * Присылать ли уведомления по правилу на почту владельца. Канал «в приложении» не пропадает: хотя бы один канал остаётся всегда.
+     */
+    public function toggleMail(AlertRule $rule): RedirectResponse
+    {
+        $this->authorize('manage', $rule);
+
+        $channels = array_values((array) $rule->channels);
+
+        if ($rule->sendsMail()) {
+            $channels = array_values(array_diff($channels, [AlertRule::CHANNEL_MAIL]));
+            $channels = $channels === [] ? [AlertRule::CHANNEL_IN_APP] : $channels;
+            $toast = 'Письма больше не приходят: только в приложении.';
+        } else {
+            $channels = array_values(array_unique([...$channels, AlertRule::CHANNEL_MAIL]));
+            $email = trim((string) $rule->owner?->email);
+            $toast = $email === '' ? 'Включено, но в учётной записи не указана почта — письмо отправить некуда.' : 'Теперь уведомления приходят и на почту '.$email.'.';
+        }
+
+        $rule->forceFill(['channels' => $channels])->save();
+
+        return redirect()->route('alerts.index')->with('toast', $toast)->with('tab', 'rules');
     }
 
     public function check(AlertRule $rule): RedirectResponse
@@ -108,7 +132,7 @@ final class AlertsRulesController extends Controller
         $this->evaluator->check($rule);
         $rule->refresh();
 
-        return redirect()->route('alerts.index')->with('toast', 'Проверено. Состояние: '.mb_strtolower($rule->stateLabel()).'.');
+        return redirect()->route('alerts.index')->with('toast', 'Проверено. Состояние: '.mb_strtolower($rule->stateLabel()).'.')->with('tab', 'rules');
     }
 
     public function destroy(AlertRule $rule): RedirectResponse
@@ -117,6 +141,6 @@ final class AlertsRulesController extends Controller
 
         $rule->delete();
 
-        return redirect()->route('alerts.index')->with('toast', 'Правило удалено вместе с его событиями.');
+        return redirect()->route('alerts.index')->with('toast', 'Правило удалено вместе с его событиями.')->with('tab', 'rules');
     }
 }

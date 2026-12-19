@@ -8,6 +8,8 @@ use App\Mail\ScheduledReportMail;
 use App\Models\ScheduledReport;
 use App\Models\ScheduledReportRun;
 use App\Models\User;
+use App\Services\Alerts\MailDelivery;
+use App\Services\Alerts\Notices;
 use App\Services\Alerts\ReportRunner;
 use App\Services\Alerts\ScheduleSlots;
 use App\Services\Dashboards\DashboardExporter;
@@ -35,6 +37,8 @@ final class ScheduledReportsTest extends TestCase
 
         $this->prepareScriptedPivot();
         Mail::fake();
+        // В тестах драйвер почты «array», который письма не доставляет; доставку проверяют отдельные тесты.
+        config(['mail.default' => 'smtp']);
     }
 
     protected function tearDown(): void
@@ -515,7 +519,7 @@ final class ScheduledReportsTest extends TestCase
         $this->actingAs($owner)->get(route('alerts.index'))
             ->assertOk()
             ->assertSee('Недельный отчёт')
-            ->assertSee('по понедельникам в 08:00')
+            ->assertSee('По понедельникам, 08:00')
             ->assertSee('Готово');
     }
 
@@ -567,5 +571,121 @@ final class ScheduledReportsTest extends TestCase
 
         $this->assertSame(ReportRunner::KEEP_RUNS, ScheduledReportRun::query()->where('report_id', $report->getKey())->count());
         $this->assertTrue(ScheduledReportRun::query()->whereKey($run->getKey())->exists(), 'Только что построенный запуск не стирается.');
+    }
+
+    public function test_a_report_is_built_within_minutes_of_its_time_not_at_the_next_full_hour(): void
+    {
+        $this->useTool(fn (): array => ScriptedPivotTool::byCategory());
+        $report = $this->report($this->userWithRole('marketer'), ['frequency' => 'daily', 'run_time' => '00:14', 'last_run_at' => '2026-12-18 00:14:00']);
+
+        $this->runCommand('2026-12-19 00:10:00');
+        $this->assertSame(0, ScheduledReportRun::query()->count(), 'До 00:14 отчёт не строится.');
+
+        $this->runCommand('2026-12-19 00:15:00');
+        $this->assertSame(1, ScheduledReportRun::query()->where('status', 'ok')->count(), 'Планировщик приходит каждые пять минут: отчёт на 00:14 строится в 00:15, а не в 01:00.');
+        $this->assertSame('2026-12-19 00:15:00', $report->refresh()->last_run_at->format('Y-m-d H:i:s'));
+
+        $this->runCommand('2026-12-19 00:20:00');
+        $this->assertSame(1, ScheduledReportRun::query()->count(), 'Повторный приход планировщика ничего не строит.');
+    }
+
+    public function test_a_failed_attempt_is_not_repeated_on_every_five_minute_visit(): void
+    {
+        $this->useTool(fn (): array => ScriptedPivotTool::outage());
+        $this->report($this->userWithRole('marketer'), ['frequency' => 'daily', 'run_time' => '08:00', 'last_run_at' => '2026-12-17 08:00:00']);
+
+        foreach (['08:00', '08:05', '08:10', '08:30', '08:50'] as $time) {
+            $this->runCommand('2026-12-18 '.$time.':00');
+        }
+
+        $this->assertSame(1, ScheduledReportRun::query()->where('status', 'unverified')->count(), 'Источник за пять минут не оживает: до 08:55 повтор не нужен.');
+
+        $this->runCommand('2026-12-18 09:00:00');
+        $this->assertSame(2, ScheduledReportRun::query()->where('status', 'unverified')->count(), 'Через час после сбоя — повтор.');
+    }
+
+    // ---------------------------------------------------------------- колокольчик
+
+    public function test_a_scheduled_run_is_announced_on_the_bell_and_a_button_run_is_not(): void
+    {
+        $this->useTool(fn (): array => ScriptedPivotTool::byCategory());
+        $owner = $this->userWithRole('marketer');
+        $report = $this->report($owner, ['frequency' => 'daily', 'run_time' => '08:00', 'last_run_at' => '2026-12-17 08:00:00']);
+
+        $byButton = $this->app->make(ReportRunner::class)->run($report, Carbon::parse('2026-12-17 12:00:00'));
+        $this->assertFalse($byButton->refresh()->notify, 'Кнопку «выполнить сейчас» человек нажал сам: результат перед глазами.');
+        $this->assertSame(0, Notices::unreadCountFor($owner));
+
+        $this->runCommand('2026-12-18 08:05:00');
+
+        $notice = ScheduledReportRun::query()->where('notify', true)->sole();
+        $this->assertSame('ok', $notice->status);
+        $this->assertNull($notice->read_at);
+        $this->assertSame(1, Notices::unreadCountFor($owner), 'Готовый отчёт по расписанию — на колокольчике.');
+        $this->assertSame(0, Notices::unreadCountFor($this->userWithRole('marketer')), 'Чужие отчёты чужой колокольчик не считает.');
+    }
+
+    public function test_an_empty_report_is_announced_too_because_emptiness_is_an_answer(): void
+    {
+        $this->useTool(fn (): array => ScriptedPivotTool::byCategory([]));
+        $owner = $this->userWithRole('marketer');
+        $this->report($owner, ['frequency' => 'daily', 'run_time' => '08:00', 'last_run_at' => '2026-12-17 08:00:00']);
+
+        $this->runCommand('2026-12-18 08:05:00');
+
+        $this->assertSame(['empty'], ScheduledReportRun::query()->where('notify', true)->pluck('status')->all());
+    }
+
+    public function test_a_report_that_is_only_mailed_does_not_ring_the_bell(): void
+    {
+        $this->useTool(fn (): array => ScriptedPivotTool::byCategory());
+        $owner = $this->userWithRole('marketer');
+        $this->report($owner, ['frequency' => 'daily', 'run_time' => '08:00', 'last_run_at' => '2026-12-17 08:00:00', 'channels' => ['mail']]);
+
+        $this->runCommand('2026-12-18 08:05:00');
+
+        $this->assertSame(1, ScheduledReportRun::query()->where('status', 'ok')->count());
+        $this->assertSame(0, ScheduledReportRun::query()->where('notify', true)->count(), 'Канала «в приложении» нет — и на колокольчике ничего.');
+    }
+
+    public function test_a_failed_report_is_announced_once_per_slot_not_on_every_attempt(): void
+    {
+        $this->useTool(fn (): array => ScriptedPivotTool::outage());
+        $owner = $this->userWithRole('marketer');
+        $this->report($owner, ['frequency' => 'daily', 'run_time' => '08:00', 'last_run_at' => '2026-12-17 08:00:00']);
+
+        foreach (['08:05', '09:05', '10:05'] as $time) {
+            $this->runCommand('2026-12-18 '.$time.':00');
+        }
+
+        $this->assertSame(3, ScheduledReportRun::query()->where('status', 'unverified')->count());
+        $this->assertSame(1, ScheduledReportRun::query()->where('notify', true)->count(), 'Три попытки — одно уведомление о сбое.');
+    }
+
+    public function test_opening_the_report_marks_its_notices_read(): void
+    {
+        $this->useTool(fn (): array => ScriptedPivotTool::byCategory());
+        $owner = $this->userWithRole('marketer');
+        $report = $this->report($owner, ['frequency' => 'daily', 'run_time' => '08:00', 'last_run_at' => '2026-12-17 08:00:00']);
+        $this->runCommand('2026-12-18 08:05:00');
+        $this->assertSame(1, Notices::unreadCountFor($owner));
+
+        $this->actingAs($owner)->get(route('alerts.reports.show', $report))->assertOk();
+
+        $this->assertSame(0, Notices::unreadCountFor($owner));
+        $this->assertNotNull(ScheduledReportRun::query()->where('notify', true)->sole()->read_at);
+    }
+
+    public function test_a_report_mail_that_only_went_to_the_log_is_not_called_sent(): void
+    {
+        config(['mail.default' => 'log']);
+        $this->useTool(fn (): array => ScriptedPivotTool::byCategory());
+        $report = $this->report($this->userWithRole('marketer'), ['channels' => ['in_app', 'mail']]);
+
+        $run = $this->app->make(ReportRunner::class)->run($report)->refresh();
+
+        Mail::assertSent(ScheduledReportMail::class, 1);
+        $this->assertNull($run->mail_sent_at);
+        $this->assertSame(MailDelivery::NOT_CONFIGURED, $run->mail_error);
     }
 }

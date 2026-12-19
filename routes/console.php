@@ -101,6 +101,9 @@ Schedule::command('analytics:tools-selftest')
 | выполнения наступило новое место расписания, поэтому частый запуск безопасен. Расчёт идёт
 | по правам владельца; сбой источника даёт «не проверено», а не «ок» и не нули.
 | Правило, которое не удалось проверить, перепроверяется через 15 минут.
+|
+| Отчёт запускается каждые пять минут: время в отчёте любое (например, 00:14), и раз в час он пришёл бы
+| до 46 минут позже заданного. Отчёт, который не удалось построить, пробуется заново не чаще раза в час.
 */
 Schedule::command('alerts:run')
     ->everyFifteenMinutes()
@@ -109,7 +112,7 @@ Schedule::command('alerts:run')
     ->sendOutputTo(storage_path('logs/alerts-run.log'));
 
 Schedule::command('reports:run')
-    ->hourly()
+    ->everyFiveMinutes()
     ->withoutOverlapping(30)
     ->runInBackground()
     ->sendOutputTo(storage_path('logs/reports-run.log'));

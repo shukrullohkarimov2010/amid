@@ -406,8 +406,12 @@ final class AgentChatController extends Controller
                         // Подпись под ответом называет модель, которая отвечала, а не слово «llm».
                         if (is_array($payload)) {
                             $metadata['llm'] = $this->llm->selected();
+                            // Кнопке «В дашборд» нужны вопрос и сводный запрос ответа — и только они. Без них кнопка появлялась
+                            // лишь после перезагрузки страницы, когда ответ читается из сохранённого сообщения. Целый кадр
+                            // остаётся служебным: клиенту уходит копия, а в сообщение пишется нетронутый $metadata.
+                            $clientFrame = self::frameForSaveButton($dialogueFrame);
                             $event = 'event: done
-data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
+data: '.json_encode($clientFrame === null ? $metadata : $metadata + ['frame' => $clientFrame], JSON_UNESCAPED_UNICODE).'
 
 ';
                         }
@@ -674,6 +678,23 @@ data: '.json_encode($metadata, JSON_UNESCAPED_UNICODE).'
             'X-Accel-Buffering' => 'no',
             'Connection' => 'keep-alive',
         ]);
+    }
+
+    /**
+     * Часть кадра диалога, которую получает страница: вопрос и сводный запрос для кнопки «В дашборд».
+     * Дашборд повторяет только сводные запросы; у ответа другого устройства кнопки нет, и кадр клиенту не нужен.
+     *
+     * @return array{question: string, plan: array{tool: string, arguments: array<string, mixed>}}|null
+     */
+    private static function frameForSaveButton(mixed $frame): ?array
+    {
+        $plan = is_array($frame) ? ($frame['plan'] ?? null) : null;
+
+        if (! is_array($plan) || ($plan['tool'] ?? null) !== 'run_pivot_query' || ! is_array($plan['arguments'] ?? null)) {
+            return null;
+        }
+
+        return ['question' => (string) ($frame['question'] ?? ''), 'plan' => ['tool' => 'run_pivot_query', 'arguments' => $plan['arguments']]];
     }
 
     private function logQuery(Request $request, AgentResponse $response): void

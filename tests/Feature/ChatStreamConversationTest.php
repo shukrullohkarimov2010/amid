@@ -207,4 +207,59 @@ class ChatStreamConversationTest extends TestCase
         $this->assertCount(1, $messages);
         $this->assertSame('user', $messages[0]->role);
     }
+
+    /**
+     * «В дашборд» живёт на запросе ответа. Раньше кадр целиком не уходил клиенту, и кнопка появлялась только после
+     * перезагрузки страницы: историю она читает из сохранённого сообщения. Теперь поток отдаёт вопрос и сводный запрос,
+     * а сохраняется по-прежнему целый кадр — по нему идут уточнения.
+     */
+    public function test_the_stream_gives_the_page_the_pivot_query_for_the_dashboard_button_and_stores_the_whole_frame(): void
+    {
+        $user = User::factory()->create();
+        $frame = [
+            'version' => 1,
+            'question' => 'выручка за ноябрь',
+            'parsed' => ['tool' => 'run_pivot_query', 'scopeHash' => 'внутреннее'],
+            'plan' => ['tool' => 'run_pivot_query', 'arguments' => ['table' => 'sales', 'measures' => ['revenue'], 'period' => 'last_month'], 'stage' => 'Считаю', 'rationale' => 'служебное', 'period_is_deliberate' => false],
+            'result_digest' => ['служебное' => 1],
+        ];
+
+        $this->mock(AgentService::class)->shouldReceive('streamQuery')->andReturnUsing(function () use ($frame): Generator {
+            yield "event: token\ndata: ".json_encode(['token' => 'Готово'])."\n\n";
+            yield "event: done\ndata: ".json_encode(['source' => 'llm', 'frame' => $frame], JSON_UNESCAPED_UNICODE)."\n\n";
+        });
+
+        $content = $this->actingAs($user)->postJson('/chat/stream', ['query' => 'выручка за ноябрь'])->streamedContent();
+
+        preg_match('/event: done\r?\ndata: (.+?)\r?\n/', $content, $matches);
+        $done = json_decode($matches[1], true);
+
+        $this->assertSame(
+            ['question' => 'выручка за ноябрь', 'plan' => ['tool' => 'run_pivot_query', 'arguments' => $frame['plan']['arguments']]],
+            $done['frame'],
+            'Странице — вопрос и запрос, без служебного.',
+        );
+        $this->assertArrayNotHasKey('parsed', $done['frame']);
+        $this->assertArrayNotHasKey('result_digest', $done['frame']);
+
+        $stored = ChatMessage::query()->where('role', 'assistant')->sole();
+        $this->assertSame($frame, $stored->meta['frame'], 'В сообщение пишется целый кадр: по нему идут уточнения.');
+    }
+
+    public function test_an_answer_that_is_not_a_pivot_query_sends_no_frame_to_the_page(): void
+    {
+        $user = User::factory()->create();
+        $frame = ['version' => 1, 'question' => 'чек 5', 'parsed' => ['tool' => 'show_receipt'], 'plan' => ['tool' => 'show_receipt', 'arguments' => ['order' => 'closest']]];
+
+        $this->mock(AgentService::class)->shouldReceive('streamQuery')->andReturnUsing(function () use ($frame): Generator {
+            yield "event: token\ndata: ".json_encode(['token' => 'Готово'])."\n\n";
+            yield "event: done\ndata: ".json_encode(['source' => 'llm', 'frame' => $frame], JSON_UNESCAPED_UNICODE)."\n\n";
+        });
+
+        $content = $this->actingAs($user)->postJson('/chat/stream', ['query' => 'чек 5'])->streamedContent();
+
+        preg_match('/event: done\r?\ndata: (.+?)\r?\n/', $content, $matches);
+        $this->assertArrayNotHasKey('frame', json_decode($matches[1], true), 'Дашборд такой запрос не повторит — кнопки нет, кадр не нужен.');
+        $this->assertSame($frame, ChatMessage::query()->where('role', 'assistant')->sole()->meta['frame']);
+    }
 }
