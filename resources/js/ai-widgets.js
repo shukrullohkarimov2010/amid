@@ -1169,6 +1169,31 @@ function shiftDay(iso, days) {
 }
 
 /**
+ * Окно, которое можно показать в полях периода: запрошенное, подрезанное к данным.
+ *
+ * Оба края подрезаются вместе: начало, поднятое к первому дню выгрузки, оставалось позже конца, стоявшего в январе
+ * («Начало периода позже конца»). Период целиком вне данных (январь до начала выгрузки, «вчера» после её конца)
+ * подрезать нечем — вместо него берётся ближайшее окно той же длины внутри данных, а `outside` говорит об этом.
+ *
+ * @returns {{outside: boolean, from: string, to: string}}
+ */
+function windowInData(period, first, last) {
+    const outside = Boolean((first && period.end < first) || (last && period.start > last));
+    const clamp = (iso) => (first && iso < first ? first : (last && iso > last ? last : iso));
+    if (!outside) return { outside, from: clamp(period.start), to: clamp(period.end) };
+
+    const span = Math.max(1, Math.round((Date.parse(`${period.end}T00:00:00Z`) - Date.parse(`${period.start}T00:00:00Z`)) / 86400000) + 1);
+    if (last && period.start > last) {
+        const start = shiftDay(last, -(span - 1));
+
+        return { outside, from: first && start < first ? first : start, to: last };
+    }
+    const end = shiftDay(first, span - 1);
+
+    return { outside, from: first, to: last && end > last ? last : end };
+}
+
+/**
  * Полоса «Период» над панелью: за какие даты числа на экране и, если разрешено, выбор других дат.
  *
  * Даты выбираются внутри того, что есть в витрине: за её пределами ответ был бы пустым. Выбор не пересчитывается
@@ -1190,11 +1215,14 @@ function periodBar(period, panel, changeable) {
     title.style.cssText = 'color:var(--ai-ink);font-weight:600;font-size:.8125rem;';
     head.append(title);
 
+    const { outside, from: fromValue, to: toValue } = windowInData(period, first, last);
+
     // Что есть в витрине и чего за выбранный период нет: без этого неполный период читался бы полным.
     const notes = [];
     if (first && last) notes.push(`В данных: ${dmy(first)} – ${dmy(last)}`);
-    if (first && period.start < first) notes.push(`начало периода раньше данных: учтено с ${dmy(first)}`);
-    if (last && period.end > last) notes.push(`конец периода позже данных: учтено по ${dmy(last)}`);
+    if (outside) notes.push('запрошенный период вне данных');
+    if (!outside && first && period.start < first) notes.push(`начало периода раньше данных: учтено с ${dmy(first)}`);
+    if (!outside && last && period.end > last) notes.push(`конец периода позже данных: учтено по ${dmy(last)}`);
     if (notes.length > 0) {
         const note = el('span', 'ai-period-note', notes.join(' · '));
         note.style.cssText = 'color:var(--ai-muted);font-size:.75rem;';
@@ -1220,9 +1248,9 @@ function periodBar(period, panel, changeable) {
         return input;
     };
 
-    // В поле — то, что реально считалось: запрошенное, но не покрытое данными начало подставлять нельзя.
-    const from = dateInput(first && period.start < first ? first : period.start, 'Начало периода');
-    const to = dateInput(last && period.end > last ? last : period.end, 'Конец периода');
+    // В поле — то, что реально считалось: запрошенное, но не покрытое данными подставлять нельзя.
+    const from = dateInput(fromValue, 'Начало периода');
+    const to = dateInput(toValue, 'Конец периода');
 
     const buttonStyle = 'padding:.25rem .625rem;border:1px solid var(--ai-line);border-radius:.5rem;background:var(--ai-surface);'
         + 'color:var(--ai-text);font:inherit;font-size:.75rem;cursor:pointer;';

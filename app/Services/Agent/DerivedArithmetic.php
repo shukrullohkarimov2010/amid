@@ -81,6 +81,13 @@ final class DerivedArithmetic
             return $betweenSources;
         }
 
+        // «Октябрь против ноября, на сколько процентов он изменился»: один показатель за два окна — два результата, разница между ними.
+        $betweenWindows = $this->betweenTwoWindows($q, $toolCalls);
+
+        if ($betweenWindows !== null) {
+            return $betweenWindows;
+        }
+
         $operator = match (true) {
             $this->mentions($q, self::RATIO_PHRASES) => '/',
             $this->mentions($q, self::DIFFERENCE_PHRASES) => '-',
@@ -219,6 +226,78 @@ final class DerivedArithmetic
                 $larger['label'],
                 $smaller['label'],
             ),
+        ];
+    }
+
+    /**
+     * Изменение одного показателя между двумя окнами, посчитанными двумя запросами подряд.
+     *
+     * Окна берутся из результатов, а не из текста: порядок во времени определяют их границы, и изменение всегда читается от
+     * раннего окна к позднему («с октября на ноябрь»), как бы ни был построен вопрос. Проценты — от раннего окна; без слова о
+     * процентах — разность в единицах показателя. Нужны два итога без разрезов, один показатель, два разных окна.
+     *
+     * @param  array<int, ToolCall>  $toolCalls
+     * @return array{expression: string, values: array<string, float>, purpose: string}|null
+     */
+    private function betweenTwoWindows(string $q, array $toolCalls): ?array
+    {
+        if (! $this->mentions($q, self::DIFFERENCE_PHRASES) && ! str_contains($q, 'измен') && ! str_contains($q, 'вырос') && ! str_contains($q, 'упал') && ! str_contains($q, 'снизил')) {
+            return null;
+        }
+
+        $windows = [];
+
+        foreach (array_reverse($toolCalls) as $call) {
+            $data = $call->name === 'run_pivot_query' && is_array($call->result) ? ($call->result['data'] ?? null) : null;
+
+            if (! is_array($data)) {
+                continue;
+            }
+
+            $key = is_array($data['measures'] ?? null) && count($data['measures']) === 1 ? array_key_first($data['measures']) : null;
+            $value = $key === null ? null : ($data['totals'][$key] ?? null);
+            $period = $data['period'] ?? null;
+
+            if (($data['dimensions'] ?? []) !== [] || $key === null || ! is_numeric($value) || ! is_array($period) || ! is_string($period['start'] ?? null) || ! is_string($period['end'] ?? null)) {
+                return null;
+            }
+
+            $description = $data['measures'][$key];
+            $windows[] = [
+                'table' => (string) ($data['table'] ?? ''),
+                'key' => (string) $key,
+                'label' => (string) (is_array($description) ? ($description['label'] ?? $key) : $key),
+                'start' => $period['start'],
+                'end' => $period['end'],
+                'value' => (float) $value,
+            ];
+
+            if (count($windows) === 2) {
+                break;
+            }
+        }
+
+        if (count($windows) !== 2 || $windows[0]['key'] !== $windows[1]['key'] || $windows[0]['table'] !== $windows[1]['table']
+            || ($windows[0]['start'] === $windows[1]['start'] && $windows[0]['end'] === $windows[1]['end'])) {
+            return null;
+        }
+
+        usort($windows, static fn (array $a, array $b): int => $a['start'] <=> $b['start']);
+        [$earlier, $later] = $windows;
+        $span = static fn (array $window): string => date('d.m.Y', (int) strtotime($window['start'])).'–'.date('d.m.Y', (int) strtotime($window['end']));
+
+        if (str_contains($q, 'процент') || str_contains($q, '%')) {
+            return $earlier['value'] === 0.0 ? null : [
+                'expression' => '(b - a) / a * 100',
+                'values' => ['a' => $earlier['value'], 'b' => $later['value']],
+                'purpose' => sprintf('изменение показателя «%s» в процентах: с %s на %s', $earlier['label'], $span($earlier), $span($later)),
+            ];
+        }
+
+        return [
+            'expression' => 'b - a',
+            'values' => ['a' => $earlier['value'], 'b' => $later['value']],
+            'purpose' => sprintf('изменение показателя «%s»: с %s на %s', $earlier['label'], $span($earlier), $span($later)),
         ];
     }
 

@@ -6,6 +6,7 @@ namespace App\Services\Agent;
 
 use App\Contracts\KnowsTheAssortment;
 use App\Contracts\LLMDriver;
+use App\DTO\Agent\QueryPlan;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
@@ -399,6 +400,171 @@ final class ClarificationBuilder
         $options = $this->workable($candidates, $query);
 
         return $options === [] ? null : ['question' => 'Какой магазин вы имеете в виду?', 'options' => $options];
+    }
+
+    /**
+     * Исключение («кроме …», «без …») названо так, что выполнить его точно нельзя: тот же вопрос с вариантами хвоста.
+     *
+     * Вариант строится только из того, что есть в данных: номер магазина, магазины с похожим названием, категории, на которые
+     * слово похоже, то, что из названного опознано. Каждый вариант проходит планировщик и принимается, лишь когда исключение
+     * в нём выполняется целиком: кнопка, ведущая в тот же отказ, не нужна.
+     *
+     * @param  array{phrase?: string, reason?: string, tail?: string, doubtful?: list<string>, leftover?: list<string>, numbers?: list<string>}  $unmet  запись `unmetExclusions()`
+     * @return list<string>
+     */
+    public function exclusionOptions(array $unmet, string $query): array
+    {
+        $tail = trim((string) ($unmet['tail'] ?? ''));
+
+        if ($tail === '') {
+            return [];
+        }
+
+        $replace = static fn (string $with): string => (string) preg_replace('/'.preg_quote($tail, '/').'/iu', $with, $query, 1);
+        $candidates = [];
+
+        switch ($unmet['reason'] ?? ConstraintLedger::UNKNOWN) {
+            case ConstraintLedger::AMBIGUOUS_NUMBER:
+                $numbers = array_values((array) ($unmet['numbers'] ?? []));
+                $candidates[] = $replace(implode(' и ', array_map(static fn (string $number): string => 'магазина '.$number, $numbers)));
+
+                break;
+
+            case ConstraintLedger::UNKNOWN_NUMBER:
+                $number = (string) (($unmet['numbers'] ?? [])[0] ?? '');
+                $unknown = $number === '' ? null : $this->planner->unknownStoreNumber('магазин '.$number);
+
+                if ($unknown !== null) {
+                    foreach ($unknown['similar'] as $store) {
+                        $candidates[] = $replace((string) preg_replace(['/\s*\(.*$/u', '/^(?:магазин|склад)\s+/iu', '/-\s+/u'], ['', '', '-'], $store));
+                    }
+                }
+
+                break;
+
+            case ConstraintLedger::DOUBTFUL:
+                $named = array_slice(array_values((array) ($unmet['doubtful'] ?? [])), 0, 3);
+
+                foreach ($named as $category) {
+                    $candidates[] = $replace("«{$category}»");
+                }
+
+                if (count($named) > 1) {
+                    $candidates[] = $replace(implode(' и ', array_map(static fn (string $category): string => "«{$category}»", $named)));
+                }
+
+                break;
+
+            case ConstraintLedger::PARTIAL:
+                // Только опознанное: из хвоста убираются неопознанные слова вместе с повисшими словом о месте и союзом.
+                $unknownWords = array_map(static fn (string $word): string => preg_quote($word, '/'), array_values((array) ($unmet['leftover'] ?? [])));
+
+                if ($unknownWords !== []) {
+                    $kept = (string) preg_replace('/(?:(?<![\p{L}])(?:магазин|склад|точк|филиал)\p{L}*\s+)?(?<![\p{L}])(?:'.implode('|', $unknownWords).')(?![\p{L}])/iu', ' ', str_replace('ё', 'е', $tail));
+                    $kept = trim((string) preg_replace('/^(?:и|или|а\s+также)\s+|\s+(?:и|или|а\s+также)$|\s*,\s*$/iu', '', trim((string) preg_replace('/\s+/u', ' ', $kept))));
+
+                    if ($kept !== '') {
+                        $candidates[] = $replace($kept);
+                    }
+                }
+
+                // Опознанное по названиям: число без слова «магазин» после такой чистки теряет смысл, а название — нет.
+                $recognized = array_values((array) ($unmet['recognized'] ?? []));
+
+                if ($recognized !== []) {
+                    $candidates[] = $replace(implode(' и ', array_map(static fn (string $name): string => preg_match('/^(?:Магазин|Гипермаркет|Супермаркет|Склад|РЦ)/u', $name) === 1 ? $name : "«{$name}»", $recognized)));
+                }
+
+                break;
+
+            case ConstraintLedger::INAPPLICABLE:
+                // Расчёт без отбора исключать не умеет: тот же вопрос в разрезе, который считается сводной таблицей с отбором.
+                $phrase = trim((string) ($unmet['phrase'] ?? ''));
+
+                foreach (['по магазинам', 'по категориям'] as $axis) {
+                    // Разрез ставится перед условием: в конце вопроса он читался бы частью названия исключаемого.
+                    $candidates[] = $phrase !== '' && preg_match('/'.preg_quote($phrase, '/').'/iu', $query) === 1
+                        ? (string) preg_replace('/'.preg_quote($phrase, '/').'/iu', "{$axis} {$phrase}", $query, 1)
+                        : rtrim($query, " ?!.\t\n").' '.$axis;
+                }
+
+                break;
+
+            default:
+                try {
+                    $all = $this->assortment->categories();
+                    $similar = self::similarCategories($tail, $all);
+                } catch (Throwable) {
+                    $all = [];
+                    $similar = [];
+                }
+
+                // Сначала категории, в которых слово — первое слово названия («мяса» → «Мясо говядина СП»): так спрошенное и называют.
+                $tailWords = preg_split('/[^\p{L}\d]+/u', mb_strtolower($tail), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+                $heads = array_values(array_filter($all, static function (string $category) use ($tailWords): bool {
+                    $first = preg_split('/[^\p{L}\d]+/u', mb_strtolower($category), -1, PREG_SPLIT_NO_EMPTY)[0] ?? '';
+
+                    foreach ($tailWords as $word) {
+                        if (mb_strlen($word) >= 4 && ConstraintLedger::sameStem($first, $word)) {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                }));
+
+                // Ближе к названному слову по длине — раньше: «мяса» ближе к «Мясо говядина СП», чем к «Мясной рулет».
+                $wordLength = mb_strlen((string) (array_values(array_filter($tailWords, static fn (string $word): bool => mb_strlen($word) >= 4))[0] ?? ''));
+                usort($heads, static function (string $left, string $right) use ($wordLength): int {
+                    $length = static fn (string $category): int => mb_strlen(preg_split('/[^\p{L}\d]+/u', mb_strtolower($category), -1, PREG_SPLIT_NO_EMPTY)[0] ?? '');
+
+                    return [abs($length($left) - $wordLength), mb_strlen($left)] <=> [abs($length($right) - $wordLength), mb_strlen($right)];
+                });
+
+                if (count($heads) >= 2 && count($heads) <= 6) {
+                    $candidates[] = $replace(implode(' и ', array_map(static fn (string $category): string => "«{$category}»", $heads)));
+                }
+
+                foreach (array_slice([...$heads, ...$similar], 0, 4) as $category) {
+                    $candidates[] = $replace("«{$category}»");
+                }
+
+                foreach (preg_split('/[^\p{L}\d]+/u', mb_strtolower($tail), -1, PREG_SPLIT_NO_EMPTY) ?: [] as $word) {
+                    foreach (array_slice($this->planner->storesNicknamed($word), 0, 2) as $store) {
+                        $candidates[] = $replace($store);
+                    }
+                }
+        }
+
+        $options = [];
+        $needsFilter = ($unmet['reason'] ?? null) === ConstraintLedger::INAPPLICABLE;
+
+        foreach ($candidates as $candidate) {
+            $plans = in_array($candidate, $options, true) ? [] : $this->planner->planAll($candidate);
+
+            if ($plans === []) {
+                continue;
+            }
+
+            $unresolved = array_filter($this->planner->unmetExclusions($candidate), static fn (array $item): bool => $item['kind'] === 'unresolved');
+
+            // Вариант годится, когда исключение в нём выполняется: отбор «не входит» есть в самом расчёте.
+            $excludes = array_filter($plans, static function (QueryPlan $plan): bool {
+                foreach ((array) ($plan->arguments['filters'] ?? []) as $filter) {
+                    if (is_array($filter) && in_array($filter['operator'] ?? null, ['not_in', 'ne'], true)) {
+                        return true;
+                    }
+                }
+
+                return false;
+            }) !== [];
+
+            if ($unresolved === [] && (! $needsFilter || $excludes)) {
+                $options[] = $candidate;
+            }
+        }
+
+        return array_slice($options, 0, self::LIMIT);
     }
 
     /**

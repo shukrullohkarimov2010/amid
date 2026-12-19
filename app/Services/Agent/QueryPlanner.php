@@ -526,6 +526,11 @@ final class QueryPlanner
      */
     private array $unmetExclusions = [];
 
+    /** Сколько раз запоминались невыполнимые условия и под каким текстом в последний раз: `planAll()` переносит их на исходный текст. */
+    private int $unmetSerial = 0;
+
+    private ?string $unmetLastKey = null;
+
     public function __construct(
         private readonly IntentClassifier $intents,
         private readonly SubjectResolver $subjects,
@@ -575,6 +580,25 @@ final class QueryPlanner
      * @return list<QueryPlan>
      */
     public function planAll(string $query, ?Audience $audience = null, ?string $previousQuery = null, array $earlierQueries = [], bool $allowProductLookup = false): array
+    {
+        $serial = $this->unmetSerial;
+        $plans = $this->planAllRestated($query, $audience, $previousQuery, $earlierQueries, $allowProductLookup);
+
+        // Невыполнимые условия запоминаются под текстом, в котором разбор их нашёл (после исправлений и перестановок слов);
+        // ответ спрашивает их по тексту, который пришёл в planAll.
+        if ($this->unmetSerial !== $serial && $this->unmetLastKey !== null && $this->unmetLastKey !== $query) {
+            $this->unmetExclusions[$query] = $this->unmetExclusions[$this->unmetLastKey] ?? [];
+            $this->unmetExclusions = array_slice($this->unmetExclusions, -16, null, true);
+        }
+
+        return $plans;
+    }
+
+    /**
+     * @param  list<string>  $earlierQueries
+     * @return list<QueryPlan>
+     */
+    private function planAllRestated(string $query, ?Audience $audience, ?string $previousQuery, array $earlierQueries, bool $allowProductLookup): array
     {
         // Сокращения и денежные слова приводятся к словам, которые знает разбор («ср.чек» → «средний чек»); тот же шаг
         // стоит в TypoCorrector и говорит об этом ответом, здесь он повторяется молча — вопрос мог прийти минуя него.
@@ -1154,13 +1178,15 @@ final class QueryPlanner
             }
         }
 
+        $restPlans = $exclusion === null ? [] : $this->planAllIncluding($exclusion['rest'], $audience, $previousQuery, $earlierQueries);
+        $exclusion = $this->finalExclusion($exclusion, $restPlans);
         $this->rememberUnmetExclusions($query, $exclusion);
 
         $plans = $exclusion === null
             ? ($whole ?? $this->planAllIncluding($query, $audience, $previousQuery, $earlierQueries))
             : array_map(
                 fn (QueryPlan $plan): QueryPlan => $this->withoutExcluded($plan, $exclusion),
-                $this->planAllIncluding($exclusion['rest'], $audience, $previousQuery, $earlierQueries),
+                $restPlans,
             );
 
         // Правила плана не дали: показатель, который есть в данных, можно спросить по его названию. Отказы выше («такого магазина
@@ -1550,20 +1576,25 @@ final class QueryPlanner
      * решает `withoutExcluded`. Хвост обрывается сразу за названным понятием: «без возвратов по магазинам» —
      * «по магазинам» остаётся разрезом вопроса.
      *
-     * @return array{rest: string, phrase: string, tail: string, warehouses: list<string>, categories: list<string>, concepts: list<string>, unresolved: bool, tentative: bool}|null
+     * Что в хвосте названо, решает реестр условий (`ConstraintLedger`): группа слов («молочка») — набор категорий целиком,
+     * голое число — номер магазина, слово, которое лишь похоже на часть названия категории, — сомнение (`doubtful`).
+     * Частично опознанный хвост («кроме 5 и Лунатика») исключением не выполняется: вторая половина потерялась бы молча.
+     * Причина невыполнимости лежит в `reason`, а то, что спросить, — в `doubtful`, `leftover` и `numbers`.
+     *
+     * @return array{rest: string, phrase: string, tail: string, warehouses: list<string>, categories: list<string>, concepts: list<string>, unresolved: bool, tentative: bool, reason?: string|null, doubtful?: list<string>, leftover?: list<string>, numbers?: list<string>, pending_numbers?: list<string>, groups?: list<string>}|null
      */
     private function splitExclusion(string $query): ?array
     {
         // Точка перед закрывающей скобкой («Магазин Амид- 2 (31 мкр.)») — часть названия, а не конец фразы.
         $period = '(?:\d|прошл|текущ|последн|этот|эту|январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр|недел|месяц|квартал|год|полугод)';
-        $pattern = '/(?<![\p{L}])(кроме|за\s+исключением|исключая|не\s+считая|не\s+включая|не\s+учитывая|без)\s+(.+?)(?=\s+(?:за|в|во|на|по|с|до)\s+'.$period.'|[?!,;]|\.(?!\))|$)/iu';
+        $pattern = ConstraintLedger::exclusionPattern($period);
 
         if (preg_match($pattern, $query, $match, PREG_OFFSET_CAPTURE) !== 1) {
             return null;
         }
 
         $marker = mb_strtolower(preg_replace('/\s+/u', ' ', $match[1][0]));
-        $tail = trim($match[2][0]);
+        $tail = $this->tailWithListed($query, $match, trim($match[2][0]), $period);
         $concepts = [];
         $lastConceptEnd = null;
 
@@ -1594,12 +1625,41 @@ final class QueryPlanner
             }
         }
 
-        $categories = $this->subjects->categoriesNamed($tail, $this->structuralWords());
-        $warehouses = array_values(array_unique($warehouses));
-        $resolved = $warehouses !== [] || $categories !== [] || ($this->warehouses?->mentionsDistributionCenters($tail) ?? false);
-        $weak = in_array($marker, ['без', 'не учитывая'], true);
+        // Слова групп («молочка», «овощи») называют набор категорий целиком и нечёткому поиску по названиям не отдаются:
+        // он находил «Молочко для купания» и исключал его вместо молочной продукции.
+        [$groupCategories, $groupTitles, $fuzzyTail] = $this->groupsNamedIn($tail);
 
-        if ($weak && ! $resolved && $concepts === []) {
+        $categories = [];
+        $doubtful = [];
+
+        // Названия, стоящие в хвосте дословно («без «Мясо говядина СП» и «Мясо баранина СП»»), точнее любого нечёткого поиска:
+        // он находит одну категорию на слово, и остальные из перечня пропадали бы.
+        try {
+            $exactCategories = ConstraintLedger::categoriesNamedExactly($tail, $this->subjects->categories());
+        } catch (\Throwable) {
+            $exactCategories = [];
+        }
+
+        $fuzzyTail = ConstraintLedger::withoutNames($fuzzyTail, $exactCategories);
+        $fuzzyCategories = preg_match('/\p{L}{3,}/u', $fuzzyTail) === 1 ? $this->subjects->categoriesNamed($fuzzyTail, $this->structuralWords()) : [];
+
+        foreach ($fuzzyCategories as $category) {
+            if (ConstraintLedger::namesWholeCategory($category, $fuzzyTail)) {
+                $categories[] = $category;
+            } else {
+                $doubtful[] = $category;
+            }
+        }
+
+        $categories = array_values(array_unique([...$groupCategories, ...$exactCategories, ...$categories]));
+        $warehouses = array_values(array_unique($warehouses));
+        // «Без 1 и 2 января»: числа рядом с названием месяца — даты, а не номера магазинов.
+        $numbers = ConstraintLedger::namesTime($tail) ? [] : ConstraintLedger::storeNumbersIn($tail);
+        $hasDistributionCenters = $this->warehouses?->mentionsDistributionCenters($tail) ?? false;
+        $resolved = $warehouses !== [] || $categories !== [] || $hasDistributionCenters;
+        $weak = ConstraintLedger::isWeakMarker($marker);
+
+        if ($weak && ! $resolved && $concepts === [] && $numbers === [] && $doubtful === []) {
             return $this->tentativeExclusion($query, $match, $marker, $tail);
         }
 
@@ -1607,7 +1667,7 @@ final class QueryPlanner
         $unnamed = $concepts !== [] && ! $resolved && $this->hasUnnamedWords($tail);
         $rest = $this->withoutPhrase($query, $match, $tail);
 
-        return [
+        $exclusion = [
             'rest' => $rest,
             'phrase' => $marker.' '.$tail,
             'tail' => $tail,
@@ -1616,7 +1676,274 @@ final class QueryPlanner
             'concepts' => $concepts,
             'unresolved' => $concepts === [] ? ! $resolved : $unnamed,
             'tentative' => false,
+            'reason' => null,
+            'doubtful' => $doubtful,
+            'leftover' => [],
+            'numbers' => $numbers,
+            'pending_numbers' => [],
+            'groups' => $groupTitles,
         ];
+
+        if ($concepts !== []) {
+            return $exclusion;
+        }
+
+        // Голые числа — номера магазинов: «кроме 5». Если магазины в вопросе названы, число решается сразу, иначе — по тому,
+        // что считает план (`finalExclusion`).
+        if ($numbers !== []) {
+            if (ConstraintLedger::mentionsStores($query) || $warehouses !== []) {
+                $exclusion = $this->withNumberedStores($exclusion, $numbers);
+            } else {
+                $exclusion['pending_numbers'] = $numbers;
+                $exclusion['unresolved'] = true;
+                $exclusion['reason'] = ConstraintLedger::AMBIGUOUS_NUMBER;
+            }
+        }
+
+        if ($doubtful !== []) {
+            $exclusion['unresolved'] = true;
+            $exclusion['reason'] = ConstraintLedger::DOUBTFUL;
+
+            return $exclusion;
+        }
+
+        if ($exclusion['unresolved']) {
+            $exclusion['reason'] ??= ConstraintLedger::UNKNOWN;
+
+            return $exclusion;
+        }
+
+        // Часть названного опознана, часть нет: исключить опознанное значило бы молча потерять остальное.
+        $leftover = ConstraintLedger::unexplainedWords(
+            $fuzzyTail,
+            [...$exclusion['warehouses'], ...$exclusion['categories']],
+            fn (string $word): bool => QuestionLexicon::conceptOf($word) !== null
+                || $this->warehouses === null
+                || $this->warehouses->isKnownPlaceWord($word)
+                || ($hasDistributionCenters && $this->warehouses->mentionsDistributionCenters($word)),
+        );
+
+        if ($leftover !== []) {
+            $exclusion['unresolved'] = true;
+            $exclusion['reason'] = ConstraintLedger::PARTIAL;
+            $exclusion['leftover'] = $leftover;
+        }
+
+        return $exclusion;
+    }
+
+    /**
+     * Хвост исключения, продолженный перечнем через запятую: «кроме бакалеи, кефира», «кроме магазинов Амид-3, Амид-5».
+     *
+     * Запятая обрывает хвост, и всё после неё разбиралось как часть основного вопроса: «кроме бакалеи, кефира» читалось
+     * как выручка кефира без бакалеи — обратное тому, о чём просили. Часть после запятой присоединяется, только когда она
+     * сама называет то, что есть в данных (магазин, номер, группу, категорию): «, покажи маржу» хвостом не становится.
+     *
+     * @param  array<int, array{0: string, 1: int}>  $match  результат preg_match с PREG_OFFSET_CAPTURE
+     */
+    private function tailWithListed(string $query, array $match, string $tail, string $period): string
+    {
+        $offset = $match[2][1] + strlen($tail);
+
+        for ($step = 0; $step < 8; $step++) {
+            $rest = substr($query, $offset);
+
+            if (preg_match('/^(\s*,\s*)(.+?)(?=\s+(?:за|в|во|на|по|с|до)\s+'.$period.'|[,;?!]|\.(?!\))|$)/u', $rest, $next) !== 1
+                || preg_match('/^(?:по|за|в|во|на|с|со|до|для|а|но|и|или|покажи|скажи|сравни|выведи)(?![\p{L}])/iu', $next[2]) === 1
+                || ! ($this->namesSomethingInData($next[2]) || $this->looksLikeAListedName($next[2]))) {
+                break;
+            }
+
+            $tail .= $next[1].$next[2];
+            $offset += strlen($next[0]);
+        }
+
+        return $tail;
+    }
+
+    /**
+     * Одно слово после запятой, которое не показатель, не разрез и не период: скорее всего, ещё одно название в перечне.
+     *
+     * «Кроме молочки, мяса»: «мяса» в данных не опознано, и если не присоединить его к хвосту, оно осталось бы в основном вопросе
+     * и читалось предметом. Присоединённое, оно остаётся неопознанным и вызывает вопрос («исключать только найденное?»).
+     */
+    private function looksLikeAListedName(string $chunk): bool
+    {
+        $word = mb_strtolower(trim($chunk));
+
+        if (preg_match('/^\p{L}{4,}$/u', $word) !== 1 || $this->period($word) !== null || $this->measure($word) !== null || $this->dimension($word) !== null) {
+            return false;
+        }
+
+        foreach ($this->structuralWords() as $structural) {
+            if ($structural !== '' && str_starts_with($word, $structural)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Называет ли часть фразы магазин, номер магазина, группу или категорию из данных.
+     */
+    private function namesSomethingInData(string $chunk): bool
+    {
+        if (ConstraintLedger::storeNumbersIn($chunk) !== [] || ProductGroups::namedIn($chunk) !== []) {
+            return true;
+        }
+
+        if ($this->warehouses !== null && ($this->warehouses->namedIn($chunk) !== [] || $this->warehouses->mentionsDistributionCenters($chunk))) {
+            return true;
+        }
+
+        try {
+            return ConstraintLedger::categoriesNamedExactly($chunk, $this->subjects->categories()) !== []
+                || $this->subjects->categoriesNamed($chunk, $this->structuralWords()) !== [];
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * Категории групп, названных в хвосте («молочка», «овощи»), названия групп и хвост без слов этих групп.
+     *
+     * Группа берётся, только когда хотя бы одна её категория есть в витрине; слова группы, у которой категорий в витрине
+     * нет, остаются в хвосте и ищутся по названиям, как прежде.
+     *
+     * @return array{0: list<string>, 1: list<string>, 2: string} категории, названия групп, хвост для поиска по названиям
+     */
+    private function groupsNamedIn(string $tail): array
+    {
+        $groups = ProductGroups::namedIn($tail);
+
+        if ($groups === []) {
+            return [[], [], $tail];
+        }
+
+        try {
+            $known = $this->subjects->categories();
+        } catch (\Throwable) {
+            return [[], [], $tail];
+        }
+
+        // Категория, названная ровно так («Молочные продукты» в базе, где такая есть), точнее группы слов.
+        $exactNames = array_map(static fn (string $category): string => mb_strtolower(trim($category)), $known);
+
+        foreach (ConstraintLedger::itemsOf($tail) as $item) {
+            if (in_array(mb_strtolower(trim($item)), $exactNames, true)) {
+                return [[], [], $tail];
+            }
+        }
+
+        $categories = [];
+        $titles = [];
+
+        foreach ($groups as $group) {
+            $inData = array_values(array_intersect($known, $group['categories']));
+
+            if ($inData !== []) {
+                array_push($categories, ...$inData);
+                $titles[] = $group['title'];
+            }
+        }
+
+        if (count($titles) !== count($groups)) {
+            return [[], [], $tail];
+        }
+
+        return [array_values(array_unique($categories)), $titles, ProductGroups::withoutGroupWords($tail)];
+    }
+
+    /**
+     * Исключение, в котором номера названы голыми числами, с магазинами этих номеров.
+     *
+     * Номер, которого в справочнике нет, исключение невыполнимым не «уточняет»: магазин с таким номером не найден, и вопрос
+     * к человеку — какой магазин он имел в виду.
+     *
+     * @param  array<string, mixed>  $exclusion
+     * @param  list<string>  $numbers
+     * @return array<string, mixed>
+     */
+    private function withNumberedStores(array $exclusion, array $numbers): array
+    {
+        $names = [];
+        $unknown = [];
+
+        foreach ($numbers as $number) {
+            $found = $this->warehouses?->namedIn('магазин '.$number) ?? [];
+
+            if (count($found) === 1) {
+                $names[] = $found[0];
+            } else {
+                $unknown[] = $number;
+            }
+        }
+
+        $exclusion['warehouses'] = array_values(array_unique([...$exclusion['warehouses'], ...$names]));
+        $exclusion['pending_numbers'] = [];
+
+        if ($unknown !== []) {
+            $exclusion['unresolved'] = true;
+            $exclusion['reason'] = ConstraintLedger::UNKNOWN_NUMBER;
+            $exclusion['numbers'] = $unknown;
+        } elseif ($exclusion['reason'] === ConstraintLedger::AMBIGUOUS_NUMBER) {
+            $exclusion['reason'] = null;
+            $exclusion['unresolved'] = $exclusion['warehouses'] === [] && $exclusion['categories'] === [];
+        } else {
+            $exclusion['unresolved'] = $exclusion['unresolved'] && $exclusion['warehouses'] === [] && $exclusion['categories'] === [];
+        }
+
+        return $exclusion;
+    }
+
+    /**
+     * Исключение с учётом того, что считает план: число без слова «магазин» в вопросе, где идёт речь о магазинах
+     * (разрез по ним или отбор), — номер магазина.
+     *
+     * Без плана и без слов о магазинах число остаётся неясным, и по нему спрашивается: молча отбросить его нельзя.
+     * Исключение, которое расчёт выполнить не умеет (инструмент без отбора), тоже не остаётся молчаливым: оно невыполнимо
+     * (`ConstraintLedger::INAPPLICABLE`), и вместо числа вместе с исключаемым человеку предлагается расчёт, где условие работает.
+     *
+     * @param  array<string, mixed>|null  $exclusion
+     * @param  list<QueryPlan>  $plans
+     * @return array<string, mixed>|null
+     */
+    private function finalExclusion(?array $exclusion, array $plans): ?array
+    {
+        if ($exclusion === null) {
+            return null;
+        }
+
+        if (($exclusion['pending_numbers'] ?? []) !== []) {
+            foreach ($plans as $plan) {
+                // «Посчитай 900 без 150» — арифметика, а не исключение магазина.
+                if ($plan->tool === 'calculate') {
+                    return null;
+                }
+
+                if (ConstraintLedger::planTouchesStores($plan)) {
+                    $exclusion = $this->withNumberedStores($exclusion, $exclusion['pending_numbers']);
+
+                    break;
+                }
+            }
+        }
+
+        if ($exclusion['unresolved'] || ($exclusion['warehouses'] === [] && $exclusion['categories'] === [])) {
+            return $exclusion;
+        }
+
+        foreach ($plans as $plan) {
+            if (! in_array($plan->tool, self::FILTERING_TOOLS, true) && $plan->tool !== 'calculate') {
+                $exclusion['unresolved'] = true;
+                $exclusion['reason'] = ConstraintLedger::INAPPLICABLE;
+
+                break;
+            }
+        }
+
+        return $exclusion;
     }
 
     /**
@@ -1787,7 +2114,11 @@ final class QueryPlanner
      * Ответ дописывает об этом строку сам: инструкция модели («скажи об этом») её не гарантирует. Решение берётся то,
      * что принято при разборе вопроса, если вопрос уже разбирался, иначе — по самой фразе.
      *
-     * @return list<array{kind: string, phrase: string}> `kind` — ключ понятия (`returns`) или `unresolved`
+     * Невыполнимое исключение (`unresolved`) приходит с причиной (`ConstraintLedger::UNKNOWN`, `DOUBTFUL`, `PARTIAL`,
+     * `AMBIGUOUS_NUMBER`, `UNKNOWN_NUMBER`) и с тем, о чём спрашивать: `tail` — хвост как он назван, `doubtful` — категории,
+     * на которые слово лишь похоже, `leftover` — неопознанные слова, `numbers` — числа, которые не разрешились в магазин.
+     *
+     * @return list<array{kind: string, phrase: string, reason?: string, tail?: string, doubtful?: list<string>, leftover?: list<string>, numbers?: list<string>, recognized?: list<string>}> `kind` — ключ понятия (`returns`) или `unresolved`
      */
     public function unmetExclusions(string $query): array
     {
@@ -1795,34 +2126,47 @@ final class QueryPlanner
             return $this->unmetExclusions[$query];
         }
 
-        $exclusion = $this->splitExclusion($query);
+        $exclusion = $this->finalExclusion($this->splitExclusion($query), []);
 
         return $exclusion === null || $exclusion['tentative'] ? [] : $this->unmetOf($exclusion);
     }
 
     /**
-     * @param  array{rest: string, phrase: string, tail: string, warehouses: list<string>, categories: list<string>, concepts: list<string>, unresolved: bool, tentative: bool}|null  $exclusion
+     * @param  array<string, mixed>|null  $exclusion
      */
     private function rememberUnmetExclusions(string $query, ?array $exclusion): void
     {
         $this->unmetExclusions[$query] = $exclusion === null ? [] : $this->unmetOf($exclusion);
         $this->unmetExclusions = array_slice($this->unmetExclusions, -16, null, true);
+        $this->unmetSerial++;
+        $this->unmetLastKey = $query;
     }
 
     /**
-     * @param  array{rest: string, phrase: string, tail: string, warehouses: list<string>, categories: list<string>, concepts: list<string>, unresolved: bool, tentative: bool}  $exclusion
-     * @return list<array{kind: string, phrase: string}>
+     * @param  array<string, mixed>  $exclusion
+     * @return list<array{kind: string, phrase: string, reason?: string, tail?: string, doubtful?: list<string>, leftover?: list<string>, numbers?: list<string>, recognized?: list<string>}>
      */
     private function unmetOf(array $exclusion): array
     {
         $unmet = [];
+        $recognized = array_values(array_unique([...(array) $exclusion['warehouses'], ...(array) $exclusion['categories']]));
 
         foreach ($exclusion['concepts'] as $concept) {
             $unmet[] = ['kind' => $concept, 'phrase' => $exclusion['phrase']];
         }
 
         if ($exclusion['unresolved']) {
-            $unmet[] = ['kind' => 'unresolved', 'phrase' => $exclusion['phrase']];
+            $unmet[] = [
+                'kind' => 'unresolved',
+                'phrase' => $exclusion['phrase'],
+                'reason' => (string) ($exclusion['reason'] ?? ConstraintLedger::UNKNOWN),
+                'tail' => (string) $exclusion['tail'],
+                'doubtful' => array_values((array) ($exclusion['doubtful'] ?? [])),
+                'leftover' => array_values((array) ($exclusion['leftover'] ?? [])),
+                'numbers' => array_values((array) ($exclusion['pending_numbers'] ?? []) ?: (array) ($exclusion['numbers'] ?? [])),
+                // Что из названного опознано: по этому предлагается «исключить только найденное». Длинный набор группы не перечисляется.
+                'recognized' => count($recognized) <= 6 ? $recognized : [],
+            ];
         }
 
         return $unmet;
@@ -3125,6 +3469,9 @@ final class QueryPlanner
             $arguments['order_by'] = $arguments['order_by'] ?? (string) ($arguments['measures'][0] ?? 'revenue');
             $changes[] = $worst ? 'худший конец рейтинга' : 'лучший конец рейтинга';
         }
+
+        // Смена предмета или магазина снимает участников рейтинга, составленного при прежнем (или переписывает их под новый).
+        $arguments = SubjectSwitch::rebind($previous->arguments, $arguments);
 
         return new QueryPlan(
             tool: $previous->tool === 'run_pivot_query' || $newMeasure !== null ? 'run_pivot_query' : $previous->tool,
@@ -6210,6 +6557,119 @@ final class QueryPlanner
     }
 
     /**
+     * Длина скользящего окна, названная в вопросе числом («за последние 14 дней», «за две недели»); null — не названа.
+     *
+     * Стандартные длины (7, 30, 90 дней, год) имеют имя и несут своё происхождение сами. Остальные уходят в план готовыми
+     * датами, подогнанными под данные, — по ним нельзя узнать, что было запрошено. Это число и позволяет сказать об этом.
+     */
+    public function slidingDaysAsked(string $query): ?int
+    {
+        $days = $this->dayCount($this->normalized($query));
+
+        return $days === null || isset(self::PERIOD_DAY_WINDOWS[$days]) ? null : $days;
+    }
+
+    /**
+     * Участники прошлого рейтинга как выборка `within_top`; null — прошлый расчёт не рейтинг.
+     *
+     * Нужен продолжению диалога: «они», «их», «те же» — это строки прошлого результата, а не слова прошлого вопроса.
+     *
+     * @param  array<string, mixed>  $arguments
+     * @return array<string, mixed>|null
+     */
+    public function participantsOf(array $arguments): ?array
+    {
+        return $this->membersOf($arguments);
+    }
+
+    /**
+     * Как у инструмента меняется магазин: списком отбора (`filters`), одним аргументом (`warehouse`) или никак (null).
+     *
+     * Нужен продолжению диалога: «то же для магазина 4» правит магазин и у остатков, и у среднего чека, а не только
+     * у сводной таблицы.
+     */
+    public function storeArgumentOf(string $tool): ?string
+    {
+        return match (true) {
+            in_array($tool, self::FILTERING_TOOLS, true) => 'filters',
+            in_array($tool, self::WAREHOUSE_PARAM_TOOLS, true) => 'warehouse',
+            default => null,
+        };
+    }
+
+    /**
+     * Показатель прошлого плана за два окна: то, о чём спрашивает «а в октябре и на сколько он изменился».
+     *
+     * Окно «о котором речь» и окно, с которым его сравнивают (без второго — предыдущее равной длины). Выручка и маржа без
+     * разрезов и отбора идут инструментом сравнения (процент готовый), остальное — сводной таблицей по каждому окну:
+     * разницу двух окон приложение досчитывает само. Средний чек и продажи переводятся в сводную таблицу тем же путём,
+     * что и в `comparedWithPreviousWindow`.
+     *
+     * @param  array{start: string, end: string}  $current
+     * @param  array{start: string, end: string}|null  $against
+     * @param  list<string>|null  $measures  показатель, названный в реплике; null — показатель прошлого плана
+     * @return list<QueryPlan>|null null — прошлый план для сравнения двух окон не подходит
+     */
+    public function windowComparison(QueryPlan $base, array $current, ?array $against, ?array $measures = null): ?array
+    {
+        $arguments = $base->arguments;
+
+        if ($base->tool === 'analyze_average_check') {
+            $arguments = [...$this->pivotFromPrevious($arguments), 'measures' => ['average_check']];
+        } elseif ($base->tool === 'get_sales_analytics' && in_array($arguments['metric'] ?? 'total', ['total', 'revenue', 'margin', 'comparison'], true)) {
+            $arguments = [...$this->pivotFromPrevious($arguments), 'measures' => ($arguments['metric'] ?? '') === 'margin' ? ['margin'] : ['revenue']];
+        } elseif ($base->tool !== 'run_pivot_query' || ($arguments['table'] ?? AnalyticsSchema::TABLE_SALES) !== AnalyticsSchema::TABLE_SALES) {
+            return null;
+        }
+
+        if ($measures !== null && $measures !== []) {
+            $arguments['measures'] = $measures;
+
+            if (isset($arguments['order_by']) && ! in_array($arguments['order_by'], $measures, true)) {
+                $arguments['order_by'] = $measures[0];
+            }
+        }
+
+        $against ??= PeriodResolver::previousRange($current['start'], $current['end']);
+
+        if ($against === $current) {
+            return null;
+        }
+
+        unset($arguments['period'], $arguments['period_start'], $arguments['period_end'], $arguments['assumed_period'], $arguments['compare_start'], $arguments['compare_end'], $arguments['offset']);
+        $measuresNow = (array) ($arguments['measures'] ?? []);
+
+        if (((array) ($arguments['filters'] ?? [])) === [] && ((array) ($arguments['dimensions'] ?? [])) === []
+            && $measuresNow !== [] && array_diff($measuresNow, ['revenue', 'margin']) === []) {
+            return [new QueryPlan(
+                tool: 'get_sales_analytics',
+                arguments: [
+                    'metric' => 'comparison',
+                    'period_start' => $current['start'],
+                    'period_end' => $current['end'],
+                    'compare_start' => $against['start'],
+                    'compare_end' => $against['end'],
+                ],
+                stage: 'Сравниваю два периода',
+                rationale: 'продолжение разговора: то же окно и окно сравнения; процент изменения считает инструмент сравнения',
+                focus: 'Процент изменения уже посчитан инструментом и лежит в changes: revenue_pct и margin_pct. Назови его как есть и не считай проценты сам. '
+                    .'Первой строкой скажи, что с чем сравнивается: показатель, оба периода и значение за каждый из них.',
+                periodIsDeliberate: true,
+            )];
+        }
+
+        $note = ' Это сравнение двух окон одного показателя: каждый результат — только за своё окно. Первой строкой скажи, что с чем сравнивается: показатель, оба периода и значение за каждый из них. '
+            .'Разницу между окнами сам не считай — приложение досчитает её отдельным вызовом, если о ней спрошено.';
+        $first = [...$arguments, 'period_start' => $current['start'], 'period_end' => $current['end']];
+        $second = [...$arguments, 'period_start' => $against['start'], 'period_end' => $against['end']];
+
+        return [
+            new QueryPlan('run_pivot_query', $first, $base->stage, 'продолжение разговора: окно, о котором речь', trim(($base->focus ?? '').$note), periodIsDeliberate: true),
+            new QueryPlan('run_pivot_query', $second, $base->stage, 'продолжение разговора: окно, с которым сравнивают', trim(($base->focus ?? '').$note), periodIsDeliberate: true),
+        ];
+    }
+
+    /**
      * Слова вопроса, похожие на название товара, но не найденные ни в одном названии и не учтённые планом.
      *
      * «Майнез кальве»: слово «кальве» нашло товары, а «майнез» (опечатка «майонеза») тихо выпало из отбора, и ответ шёл по
@@ -6341,14 +6801,16 @@ final class QueryPlanner
 
         try {
             if ($named('day_before_yesterday') && ! $named('day_yesterday') && ! $named('day_today')) {
-                $day = (new \DateTimeImmutable($this->periods->resolve('yesterday')['start']))->modify('-1 day')->format('d.m.Y');
+                // День берётся по календарю, а не по загруженным данным: подогнанный под выгрузку «позавчера» стал бы чужим днём без
+                // единого слова об этом. Что этого дня в данных нет, скажет сверка периода (PeriodProvenance).
+                $day = (new \DateTimeImmutable($this->periods->requestedWindow('yesterday')['start'] ?? $this->periods->resolve('yesterday')['start']))->modify('-1 day')->format('d.m.Y');
                 $words = array_map(static fn (string $word): string => preg_quote($word, '/'), QuestionLexicon::group('day_before_yesterday'));
 
                 return (string) preg_replace('/(?<![\p{L}])(?:за\s+)?(?:'.implode('|', $words).')(?![\p{L}])/iu', 'за '.$day, $query);
             }
 
             if (preg_match('/(?<![\p{L}])(?:за\s+)?(\d{1,3})\s+(?:дн\p{L}*|день)\s+назад(?![\p{L}])/iu', $query, $match) === 1 && ! str_contains($lower, 'последн')) {
-                $day = (new \DateTimeImmutable($this->periods->resolve('today')['start']))->modify('-'.(int) $match[1].' days')->format('d.m.Y');
+                $day = (new \DateTimeImmutable($this->periods->requestedWindow('today')['start'] ?? $this->periods->resolve('today')['start']))->modify('-'.(int) $match[1].' days')->format('d.m.Y');
 
                 return (string) preg_replace('/(?<![\p{L}])(?:за\s+)?\d{1,3}\s+(?:дн\p{L}*|день)\s+назад(?![\p{L}])/iu', 'за '.$day, $query, 1);
             }
@@ -6365,7 +6827,7 @@ final class QueryPlanner
     public function withExclusionOf(QueryPlan $plan, string $utterance): QueryPlan
     {
         $q = $this->normalized(QuestionLexicon::expand($utterance)['text']);
-        $exclusion = $this->splitExclusion($q);
+        $exclusion = $this->finalExclusion($this->splitExclusion($q), [$plan]);
         $this->rememberUnmetExclusions($utterance, $exclusion);
 
         return $exclusion === null ? $plan : $this->withoutExcluded($plan, $exclusion);
@@ -9869,6 +10331,12 @@ final class QueryPlanner
         // как раз НЕ интересуются. Прежде все четыре считались спрошенными, предметом разбора становилась «тара»,
         // вызов не проходил проверку слов вопроса (в нём «тары»), и в чате краснела стадия «Измеряю связь…».
         $q = $this->withoutExcludedProperties($q);
+
+        // «Какая розничная цена на майонез Calve 400 мл»: объём здесь часть названия товара, а вопрос — о цене. Слово «какая»
+        // и «400 мл» делали из него вопрос о предпочтениях покупателей, и цена отвечалась выручкой по объёмам.
+        if ($this->asksUnitPrice($q) && ! $this->hasAny($q, ['на что смотр', 'влия', 'предпочит', 'чаще', 'популярн', 'ходов', 'при выборе', 'обращают внимание', 'какие свойства', 'зависит'])) {
+            return null;
+        }
 
         // Слово внутри названия в кавычках («Аромат Ветра») свойства не называет: марка с «ароматом» и «75 мл»
         // принималась за вопрос о двух свойствах, и выручка названного товара не считалась вовсе.

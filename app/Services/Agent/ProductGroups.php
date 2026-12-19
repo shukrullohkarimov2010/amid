@@ -37,6 +37,19 @@ final class ProductGroups
         'Кефир', 'Кефир с добавками', 'Ряженка', 'Тан, айран, дугоб', 'Дугоб.', 'Чургот домашний.', 'Молочные напитки-коктейли',
     ];
 
+    /**
+     * Молочная продукция в обиходном смысле: молоко, кисломолочное, сметана, творог, сливки, сливочное масло, сыры.
+     * Молочные сладости, печенье и «молочко для купания» сюда не входят — они лишь называются похоже.
+     */
+    private const DAIRY = [
+        'Молоко сгущенное', 'Молоко сгущенное вареное', 'Сухое молоко/Сухие сливки',
+        'Сметана домашняя СП', 'Сметана, жирность 15%', 'Сметана, жирность 20%-24%', 'Сметана, жирность 25% и больше',
+        'Творог домашний.', 'Творог жирность до 5,4%', 'Творог от 5,4% до 9%', 'Творожная масса с добавками и без', 'Творожок', 'Десерт творожный',
+        'Сливки', 'Сливки взбитые', 'Каймак домашний.', 'Каймак жирность 25%-20% и ниже', 'Каймак жирность 30%-35%', 'Каймак жирность 45%',
+        'Масло сливочное 72-81%', 'Масло сливочное 82-82,5%', 'Масло сливочное прочие-%', 'Масло сливочное топленое.', 'Масло сливочное.',
+        'Брынза', 'Сыр Голландский.', 'Сыры с добавками', 'Сырки глазированные',
+    ];
+
     private const FRUITS = [
         'Яблоко', 'Банан', 'Мандарин', 'Апельсин', 'Лимон', 'Грейпфрут', 'Виноград', 'Груша', 'Гранат', 'Арбуз', 'Дыня', 'Киви',
         'Хурма', 'Персик', 'Абрикос', 'Слива', 'Черешня', 'Вишня', 'Клубника', 'Малина', 'Айва', 'Инжир', 'Манго', 'Мангостин', 'Ананас',
@@ -126,6 +139,27 @@ final class ProductGroups
     }
 
     /**
+     * Текст без слов, которыми названы группы: остаток ищется по справочнику категорий отдельно.
+     *
+     * Слово группы («молочки») нельзя отдавать ещё и поиску по названиям категорий: он находил «Молочко для купания»
+     * и исключал или отбирал не то, что просили.
+     */
+    public static function withoutGroupWords(string $question): string
+    {
+        $text = str_replace('ё', 'е', mb_strtolower($question));
+
+        foreach (self::groups() as $group) {
+            if (isset($group['unless']) && preg_match('/'.$group['unless'].'/u', $text) === 1) {
+                continue;
+            }
+
+            $text = (string) preg_replace('/(?<![\p{L}])(?:'.$group['words'].')(?![\p{L}])/u', ' ', $text);
+        }
+
+        return trim((string) preg_replace('/\s+/u', ' ', $text));
+    }
+
+    /**
      * Полное название группы или перечисление групп в поиске по справочнику.
      *
      * @return array<string, list<string>>
@@ -136,6 +170,10 @@ final class ProductGroups
         $groups = [];
         foreach ($parts ?: [] as $part) {
             foreach (self::groups() as $definition) {
+                if (($definition['lookup'] ?? true) === false) {
+                    continue;
+                }
+
                 if ($part === str_replace('ё', 'е', mb_strtolower($definition['title']))
                     || preg_match('/^(?:'.$definition['words'].')$/uD', $part) === 1) {
                     $groups[$definition['title']] = $definition['categories'];
@@ -215,7 +253,7 @@ final class ProductGroups
     }
 
     /**
-     * @return array<string, array{title: string, kind: string, words: string, unless?: string, stems: list<string>, categories: list<string>}>
+     * @return array<string, array{title: string, kind: string, words: string, unless?: string, lookup?: bool, stems: list<string>, categories: list<string>}>
      */
     private static function groups(): array
     {
@@ -248,6 +286,15 @@ final class ProductGroups
                 'title' => 'йогурт', 'kind' => 'liquid',
                 'words' => 'йогурт(?:ы|ов|а|у|ом|ам)?',
                 'stems' => ['йогурт'], 'categories' => self::YOGURT,
+            ],
+            'dairy' => [
+                'title' => 'молочная продукция', 'kind' => 'mixed',
+                'words' => 'молочк\p{L}*|молочн\p{L}*\s+(?:продукц\p{L}*|продукт\p{L}*|гастроном\p{L}*|изделия|изделий)|молочн\p{L}*\s+и\s+кисломолочн\p{L}*\s+продукт\p{L}*',
+                // «Молочко для купания» и «молочко для тела» — косметика, а не молочная продукция.
+                'unless' => 'купан|для\s+(?:ванн|тела|лица|рук|волос|снятия)|косметич|демакияж|очищающ',
+                // В поиске по справочнику группа не участвует: «Молочные продукты» в другой базе может быть настоящей категорией.
+                'lookup' => false,
+                'stems' => ['молочк', 'молочн'], 'categories' => array_merge(self::MILK, self::YOGURT, self::OTHER_LIQUIDS, self::DAIRY),
             ],
             'drinks' => [
                 'title' => 'безалкогольные напитки', 'kind' => 'liquid',

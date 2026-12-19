@@ -9,6 +9,7 @@ use App\Services\Authorization\AccessControlService;
 use App\Services\RAG\RAGService;
 use App\Services\Tools\BaseTool;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
 
 uses(RefreshDatabase::class);
 
@@ -220,6 +221,9 @@ test('a period the dictionary does not know is asked about, not replaced by a de
 ]);
 
 test('a recognised period is not asked about', function (string $text) {
+    // Витрина свежая: здесь проверяется узнавание периода, а не отставание данных (его проверяет StaleDataChatTest).
+    Cache::put('analytics:table-range:sales', ['first' => '2026-01-01', 'last' => now()->toDateString()], 300);
+
     agentThatRecordsLanguage()->processQuery($text, languageUser());
 
     expect(RecordedLanguageCalls::$pivotArguments)->not->toBe([]);

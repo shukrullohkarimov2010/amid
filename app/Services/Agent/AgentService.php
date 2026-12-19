@@ -588,6 +588,9 @@ class AgentService
     /** Кадр удавшегося запроса текущего вопроса (`meta.frame` ответа); null — состояние диалога выключено или плана нет */
     private ?DialogueFrame $frameForAnswer = null;
 
+    /** Длина скользящего окна, названная в текущем вопросе числом («за последние 14 дней»); нужна, чтобы сказать, что было запрошено */
+    private ?int $slidingDaysAsked = null;
+
     /** Язык вопроса (ru, tg, en): на нём пишется ответ; задаётся в начале каждого вопроса */
     private string $answerLanguage = LanguageDetector::RUSSIAN;
 
@@ -858,7 +861,13 @@ class AgentService
             return null;
         }
 
-        return (string) (int) $count;
+        // Голое число без периода читается как относящееся к спрошенному дню: если окно сдвинуто к данным, первой строкой — какое.
+        $period = $data['period'] ?? null;
+        $headline = is_array($period)
+            ? (new PeriodProvenance(app(PeriodResolver::class), $this->answerLanguage))->headline($period, $this->loadedLastDate($toolCalls), ! empty($call->arguments['assumed_period']))
+            : null;
+
+        return $headline === null ? (string) (int) $count : $headline."\n\n".(int) $count;
     }
 
     /**
@@ -1472,6 +1481,21 @@ class AgentService
             );
         }
 
+        // Условие «кроме …» / «без …», которое нельзя выполнить точно: число с потерянным условием не считается, человеку — вопрос.
+        $unmetAsk = $this->unmetConditionAsk($sanitizedQuery, $plans, $onDataset, $followUp?->kind === FollowUpResolution::PLANS);
+
+        if ($unmetAsk !== null) {
+            return $this->buildResponse(
+                content: $unmetAsk['question'],
+                source: 'clarification',
+                status: AnswerStatus::NeedsClarification,
+                user: $user,
+                query: $query,
+                startTime: $startTime,
+                metadata: ['tool_calls' => [], 'total_tool_calls' => 0, 'is_data_query' => $isDataQuery, 'clarification' => $unmetAsk],
+            );
+        }
+
         // Просьба без содержания («создай виджет»): что показать, из неё не узнать, и любой план был бы догадкой.
         if (! $onDataset && $followUp?->kind !== FollowUpResolution::PLANS && $this->planner->isBareRequest($sanitizedQuery) && ! ($plans !== [] && $this->planner->repeatsPreviousInAnotherView($sanitizedQuery))) {
             [$askText, $clarification] = $this->bareRequestAnswer($sanitizedQuery, $this->lastUserQuestion($context), $user);
@@ -1500,6 +1524,21 @@ class AgentService
                 query: $query,
                 startTime: $startTime,
                 metadata: ['tool_calls' => [], 'total_tool_calls' => 0, 'is_data_query' => $isDataQuery],
+            );
+        }
+
+        // Запрошенного окна в данных нет совсем: число за другой день не подставляется молча, а предлагается.
+        $beyondData = $onDataset ? null : $this->periodBeyondData($plans, $sanitizedQuery);
+
+        if ($beyondData !== null) {
+            return $this->buildResponse(
+                content: $beyondData['text'],
+                source: 'clarification',
+                status: AnswerStatus::NoData,
+                user: $user,
+                query: $query,
+                startTime: $startTime,
+                metadata: ['tool_calls' => [], 'total_tool_calls' => 0, 'is_data_query' => $isDataQuery, 'clarification' => $beyondData['clarification']],
             );
         }
 
@@ -2485,6 +2524,17 @@ class AgentService
             return;
         }
 
+        // Условие «кроме …» / «без …», которое нельзя выполнить точно: число с потерянным условием не считается, человеку — вопрос.
+        $unmetAsk = $this->unmetConditionAsk($sanitizedQuery, $plans, $onDataset, $followUp?->kind === FollowUpResolution::PLANS);
+
+        if ($unmetAsk !== null) {
+            foreach ($this->clarificationEvents($unmetAsk['question'], $unmetAsk, $isDataQuery, $startTime, false, AnswerStatus::NeedsClarification) as $event) {
+                yield $event;
+            }
+
+            return;
+        }
+
         // Назван товар, которого в данных нет: ни один инструмент по нему
         // ничего не найдёт, а свободный выбор модели кончится подстановкой
         // похожего названия — ответом про другой товар. Этот же поиск
@@ -2505,6 +2555,17 @@ class AgentService
 
         if ($absent !== null) {
             foreach ($this->clarificationEvents($absent, null, $isDataQuery, $startTime, false, AnswerStatus::NoData) as $event) {
+                yield $event;
+            }
+
+            return;
+        }
+
+        // Запрошенного окна в данных нет совсем: число за другой день не подставляется молча, а предлагается.
+        $beyondData = $onDataset ? null : $this->periodBeyondData($plans, $sanitizedQuery);
+
+        if ($beyondData !== null) {
+            foreach ($this->clarificationEvents($beyondData['text'], $beyondData['clarification'], $isDataQuery, $startTime, false, AnswerStatus::NoData) as $event) {
                 yield $event;
             }
 
@@ -2698,7 +2759,11 @@ class AgentService
         // выключало буферизацию ровно там, где данные уже получены, — то есть
         // на самых содержательных ответах. Выдуманная цифра снова уходила
         // на экран до проверки.
-        $bufferedMode = $isDataQuery && $toolsWereAvailable;
+        //
+        // Данными вопрос считается и тогда, когда к ним уже обратился план и получил данные: короткая реплика-продолжение («а за ноябрь?») слов-
+        // признаков данных не содержит, а ответ на неё — те же проверяемые числа. Без этого сырой черновик модели («значения для
+        // магазина 5 не предоставлены») стримился на экран, а потом заменялся верным текстом.
+        $bufferedMode = ($isDataQuery || $this->anyCallCarriesData($toolCallHistory)) && $toolsWereAvailable;
 
         // Что реально ушло на экран. В буферизованном режиме остаётся пустым.
         $streamedToClient = '';
@@ -6236,6 +6301,74 @@ class AgentService
     }
 
     /**
+     * Исключение, которое нельзя выполнить точно, превращается в вопрос человеку с вариантами, а не в число.
+     *
+     * Условие названо («кроме 5», «без молочки», «кроме Лунатика»), но не разрешилось в то, что есть в данных, либо
+     * разрешилось лишь отчасти, либо слово лишь похоже на название категории. Любой посчитанный итог был бы итогом
+     * вместе с тем, что просили убрать, поэтому до расчёта спрашивается, что именно исключить (`ConstraintLedger`).
+     *
+     * @param  list<QueryPlan>  $plans
+     * @param  bool  $fromFollowUp  планы получены из продолжения разговора
+     * @return array{question: string, options: list<string>}|null
+     */
+    private function unmetConditionAsk(string $query, array $plans, bool $onDataset, bool $fromFollowUp = false): ?array
+    {
+        if ($onDataset || $plans === [] || ! config('chat.planner_enabled', true)) {
+            return null;
+        }
+
+        foreach ($this->planner->unmetExclusions($query) as $unmet) {
+            if ($unmet['kind'] !== 'unresolved') {
+                continue;
+            }
+
+            // Продолжение берёт разрез и магазины у прошлого вопроса: число в нём («а без 5?») решает план, а не слова реплики.
+            if ($fromFollowUp && ($unmet['reason'] ?? null) === ConstraintLedger::AMBIGUOUS_NUMBER) {
+                continue;
+            }
+
+            $text = $this->exclusionAskText($unmet);
+
+            try {
+                $options = (new ClarificationBuilder($this->planner, $this->assortment, $this->llm))->exclusionOptions($unmet, $query);
+            } catch (\Throwable $e) {
+                Log::warning('Не удалось составить варианты к исключению', ['error' => mb_substr($e->getMessage(), 0, 160)]);
+                $options = [];
+            }
+
+            return ['question' => $text, 'options' => $options];
+        }
+
+        return null;
+    }
+
+    /**
+     * Текст вопроса об исключении по причине, по которой оно не выполнено.
+     *
+     * @param  array{phrase: string, reason?: string, tail?: string, doubtful?: list<string>, leftover?: list<string>, numbers?: list<string>}  $unmet
+     */
+    private function exclusionAskText(array $unmet): string
+    {
+        $tail = trim((string) ($unmet['tail'] ?? ''));
+        $numbers = implode(', ', array_map(static fn (string $number): string => '«'.$number.'»', (array) ($unmet['numbers'] ?? [])));
+
+        return match ($unmet['reason'] ?? ConstraintLedger::UNKNOWN) {
+            ConstraintLedger::AMBIGUOUS_NUMBER => $this->say('Не понял, что исключить: :numbers — это номер магазина? Выберите вариант или напишите, что именно нужно исключить.', ['numbers' => $numbers]),
+            ConstraintLedger::UNKNOWN_NUMBER => $this->say('Магазина с номером :numbers в справочнике нет, поэтому исключить его не могу. Какой магазин исключить?', ['numbers' => $numbers]),
+            ConstraintLedger::DOUBTFUL => $this->say('Слово «:tail» не называет категорию точно: оно похоже на «:candidates». Выбирать за вас не буду — что именно исключить?', [
+                'tail' => $tail,
+                'candidates' => implode('», «', array_slice((array) ($unmet['doubtful'] ?? []), 0, 3)),
+            ]),
+            ConstraintLedger::PARTIAL => $this->say('Не нашёл «:words» среди магазинов и категорий, а остальное в условии «:phrase» нашлось. Исключать только найденное или назвать иначе?', [
+                'words' => implode('», «', (array) ($unmet['leftover'] ?? [])),
+                'phrase' => $unmet['phrase'],
+            ]),
+            ConstraintLedger::INAPPLICABLE => $this->say('Этот расчёт не умеет исключать («:phrase»): итог получился бы вместе с тем, что вы просили убрать. Могу посчитать то же в разрезе, где условие работает.', ['phrase' => $unmet['phrase']]),
+            default => $this->say('Не нашёл «:tail» среди магазинов и категорий, а исключать отдельные товары по названию я не умею, поэтому условие не выполнить: число было бы посчитано вместе с этим. Что именно исключить?', ['tail' => $tail]),
+        };
+    }
+
+    /**
      * Дописать, чего в числе нет, хотя просили исключить: «выручка без возвратов», «кроме Лунатика».
      *
      * Возвраты лежат в своей таблице и из выручки не вычитаются, а названное, которого нет в данных, исключить
@@ -7994,6 +8127,7 @@ class AgentService
         }
 
         $shifted = null;
+        $assumed = false;
 
         foreach ($toolCalls as $call) {
             $period = is_array($call->result) ? ($call->result['data']['period'] ?? null) : null;
@@ -8007,32 +8141,85 @@ class AgentService
             if (is_array($period) && ($period['shifted'] ?? false) === true
                 && ((int) ($period['shift_days'] ?? 0) >= self::MATERIAL_PERIOD_SHIFT_DAYS || ! empty($period['partial_days_excluded']))) {
                 $shifted = $period;
+                $assumed = ! empty($call->arguments['assumed_period']);
 
                 break;
             }
         }
 
         if ($shifted === null) {
+            // Скользящее окно нестандартной длины пришло готовыми датами: его подгонка под данные в результате не видна.
+            $provenance = new PeriodProvenance(app(PeriodResolver::class), $this->answerLanguage, $this->slidingDaysAsked);
+
+            foreach ($toolCalls as $call) {
+                $period = is_array($call->result) ? ($call->result['data']['period'] ?? null) : null;
+                $headline = is_array($period) ? $provenance->headlineForSliding($period, $this->loadedLastDate($toolCalls)) : null;
+
+                if ($headline !== null) {
+                    return $headline."\n\n".$this->stripPeriodNote($content);
+                }
+            }
+
             return $this->withExplicitWindowNote($content, $toolCalls);
         }
 
-        $from = $this->humanDate((string) $shifted['start']);
-        $to = $this->humanDate((string) $shifted['end']);
+        // Что запрошено и что показано, говорится ПЕРВОЙ строкой: подмена окна под данные не должна читаться как ответ на заданный
+        // период (приписка внизу пропускалась глазами, а число уже было принято за вчерашнее).
+        $loadedLast = $this->loadedLastDate($toolCalls);
+        $headline = (new PeriodProvenance(app(PeriodResolver::class), $this->answerLanguage))->headline($shifted, $loadedLast, $assumed);
 
-        $excluded = array_filter((array) ($shifted['partial_days_excluded'] ?? []), 'is_string');
-        $template = $excluded === []
-            ? '*Период:* данные загружены по :to, поэтому «:label» здесь означает :range.'
-            : '*Период:* :range. Даты с неполной загрузкой исключены из расчёта (:dates).';
-        $note = "\n\n".$this->say($template, [
-            'dates' => implode(', ', array_map(fn (string $date): string => $this->humanDate($date), $excluded)),
-            'to' => $to,
-            'label' => $shifted['requested_label'] ?? $this->say('запрошенный период'),
-            // Один день называется днём, а не отрезком из двух одинаковых
-            // дат: «за 13 августа — 13 августа» читается как опечатка.
-            'range' => $from === $to ? $from : $from.' — '.$to,
-        ]);
+        return $headline === null
+            ? $this->stripPeriodNote($content)
+            : $headline."\n\n".$this->stripPeriodNote($content);
+    }
 
-        return $this->stripPeriodNote($content).$note;
+    /**
+     * Последняя загруженная дата продаж по результатам инструментов; null — ни один не назвал её.
+     *
+     * @param  array<int, ToolCall>  $toolCalls
+     */
+    private function loadedLastDate(array $toolCalls): ?string
+    {
+        foreach ($toolCalls as $call) {
+            $date = is_array($call->result) ? ($call->result['data']['data_last_available_date'] ?? null) : null;
+
+            if (is_string($date) && preg_match('/^\d{4}-\d{2}-\d{2}/', $date) === 1) {
+                return substr($date, 0, 10);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Окно вопроса целиком за пределами загруженных данных: расчёта нет, есть ответ о том, что запрошено, что есть и что показать.
+     *
+     * Скользящее окно («вчера», «последние 7 дней») при отставании выгрузки сдвигалось к последнему загруженному дню, и число
+     * за 10 декабря читалось как вчерашнее. Теперь подмена предлагается, а не делается молча.
+     *
+     * @param  list<QueryPlan>  $plans
+     * @return array{text: string, clarification: array{question: string, options: list<string>}|null}|null
+     */
+    private function periodBeyondData(array $plans, string $sanitizedQuery): ?array
+    {
+        $this->slidingDaysAsked = $plans === [] ? null : $this->planner->slidingDaysAsked($sanitizedQuery);
+
+        if ($plans === []) {
+            return null;
+        }
+
+        try {
+            $answer = (new PeriodProvenance(app(PeriodResolver::class), $this->answerLanguage, $this->slidingDaysAsked))->answerIfNothingToShow($plans, $sanitizedQuery);
+        } catch (\Throwable $e) {
+            Log::warning('Не удалось сверить окно вопроса с загруженными данными', ['error' => $e->getMessage()]);
+
+            return null;
+        }
+
+        return $answer === null ? null : [
+            'text' => $answer['text'],
+            'clarification' => $answer['options'] === [] ? null : ['question' => $answer['text'], 'options' => $answer['options']],
+        ];
     }
 
     /**

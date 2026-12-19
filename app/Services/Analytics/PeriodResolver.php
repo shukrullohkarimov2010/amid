@@ -142,6 +142,31 @@ final class PeriodResolver
     }
 
     /**
+     * Окно ровно таким, каким его назвал спрашивающий, без подгонки под загруженные данные.
+     *
+     * Нужно, чтобы сказать «запрошено вот это, а в данных вот это» и не подменять одно другим молча: `resolve()` сдвигает
+     * скользящие окна к последнему загруженному дню, а о том, что запрошенного дня в данных нет, узнать после этого нельзя.
+     *
+     * @return array{start: string, end: string, label: string, days: int}|null null — период не читается
+     */
+    public function requestedWindow(?string $period, ?string $start = null, ?string $end = null): ?array
+    {
+        try {
+            if ($period !== null && $period !== '') {
+                return $this->named($period);
+            }
+
+            if ($start !== null && $start !== '' && $end !== null && $end !== '') {
+                return $this->explicit($start, $end);
+            }
+        } catch (\Throwable) {
+            return null;
+        }
+
+        return null;
+    }
+
+    /**
      * Названия месяцев — основами, чтобы падеж не имел значения.
      */
     private const MONTH_STEMS = [
@@ -1010,6 +1035,7 @@ final class PeriodResolver
                 ),
                 $range['label'],
                 $range['end'],
+                $range['start'],
             ), $skipped);
         }
 
@@ -1038,6 +1064,7 @@ final class PeriodResolver
             ),
             $range['label'],
             $range['end'],
+            $range['start'],
         ), $skipped);
     }
 
@@ -1369,7 +1396,7 @@ final class PeriodResolver
      * @param  array{start: string, end: string, label: string, days: int, shifted?: bool}  $range
      * @return array{start: string, end: string, label: string, days: int, shifted: bool, requested_label: string}
      */
-    private function markShifted(array $range, string $requestedLabel, string $requestedEnd): array
+    private function markShifted(array $range, string $requestedLabel, string $requestedEnd, ?string $requestedStart = null): array
     {
         $asked = new DateTimeImmutable($requestedEnd);
         $given = new DateTimeImmutable($range['end']);
@@ -1378,6 +1405,9 @@ final class PeriodResolver
             ...$range,
             'shifted' => true,
             'requested_label' => $requestedLabel,
+            // Окно, как его назвал спрашивающий, до подгонки под данные: по нему ответ говорит, что запрошено, а что показано.
+            'requested_start' => $requestedStart,
+            'requested_end' => $requestedEnd,
             // На сколько дней окно разошлось с запрошенным. Отставание
             // в один день есть всегда — витрина наполняется ночью, — и
             // оговаривать его в каждом ответе значит приучить пропускать

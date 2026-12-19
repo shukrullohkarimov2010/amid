@@ -1,4 +1,10 @@
 {
+    "Не понял, что исключить: :numbers — это номер магазина? Выберите вариант или напишите, что именно нужно исключить.": "I did not understand what to exclude: :numbers — is that a store number? Pick an option or write what exactly should be excluded.",
+    "Магазина с номером :numbers в справочнике нет, поэтому исключить его не могу. Какой магазин исключить?": "There is no store with number :numbers in the directory, so I cannot exclude it. Which store should be excluded?",
+    "Слово «:tail» не называет категорию точно: оно похоже на «:candidates». Выбирать за вас не буду — что именно исключить?": "The word “:tail” does not name a category exactly: it looks like “:candidates”. I will not choose for you — what exactly should be excluded?",
+    "Не нашёл «:words» среди магазинов и категорий, а остальное в условии «:phrase» нашлось. Исключать только найденное или назвать иначе?": "I could not find “:words” among stores and categories, while the rest of the condition “:phrase” was found. Exclude only what was found, or name it differently?",
+    "Этот расчёт не умеет исключать («:phrase»): итог получился бы вместе с тем, что вы просили убрать. Могу посчитать то же в разрезе, где условие работает.": "This calculation cannot exclude (“:phrase”): the total would include what you asked to remove. I can calculate the same in a breakdown where the condition works.",
+    "Не нашёл «:tail» среди магазинов и категорий, а исключать отдельные товары по названию я не умею, поэтому условие не выполнить: число было бы посчитано вместе с этим. Что именно исключить?": "I could not find “:tail” among stores and categories, and I cannot exclude single products by name, so the condition cannot be met: the number would be calculated together with it. What exactly should be excluded?",
     "Здравствуйте. Спрашивайте о продажах, остатках, ассортименте или чеках — отвечу числами из подключённой базы.\n\nНапример: «выручка за прошлый месяц», «топ 10 товаров по количеству», «чего не хватает на складах».": "Hello. Ask me about sales, stock, assortment or receipts — I answer with numbers from the connected database.\n\nFor example: \"revenue for last month\", \"top 10 products by quantity\", \"what is running short in the warehouses\".",
     "Пожалуйста. Если понадобится ещё что-то посчитать — спрашивайте.": "You are welcome. If you need anything else calculated, just ask.",
     "Я помощник по данным подключённой базы. Отвечаю числами из витрины: продажи, остатки, номенклатура и заказы.\n\nСчитаю сам, ничего не выдумываю: каждое число в ответе взято из данных и проверено перед показом. Записывать и менять что-либо в 1С не могу — только читаю.": "I am an assistant for the connected database. I answer with numbers from the data mart: sales, stock, nomenclature and orders.\n\nI calculate everything myself and invent nothing: every number in an answer comes from the data and is checked before it is shown. I cannot write to or change anything in 1C — I only read.",
@@ -204,5 +210,16 @@
     "Хорошо, дальше отвечаю по-английски. Вернуться к языку вопроса можно просьбой «отвечай на языке вопроса».": "Understood, from now on I will answer in English. To return to the language of the question, ask me to \"answer in the language of my question\".",
     "Хорошо, дальше отвечаю по-таджикски. Вернуться к языку вопроса можно просьбой «отвечай на языке вопроса».": "Understood, from now on I will answer in Tajik. To return to the language of the question, ask me to \"answer in the language of my question\".",
     "Хорошо, дальше отвечаю по-русски. Вернуться к языку вопроса можно просьбой «отвечай на языке вопроса».": "Understood, from now on I will answer in Russian. To return to the language of the question, ask me to \"answer in the language of my question\".",
-    "Хорошо, дальше отвечаю на языке вашего вопроса.": "Understood, from now on I will answer in the language of your question."
+    "Хорошо, дальше отвечаю на языке вашего вопроса.": "Understood, from now on I will answer in the language of your question.",
+    "Долю чего посчитать? В прошлом запросе («:question») нет ни рейтинга, ни отбора, от которого можно считать долю. Назовите, что считать, например: «долю категории Молоко в выручке сети».": "Share of what should I count? The previous request (\":question\") has neither a ranking nor a filter to take a share of. Say what to count, for example: \"the share of the Milk category in network revenue\".",
+    "Прогнозов я не строю: :label — период, которого ещё нет, и данных за него нет. Данные загружены с :first по :last. Могу показать то, что уже есть в данных.": "I do not make forecasts: :label is a period that has not come yet, and there is no data for it. Data is loaded from :first to :last. I can show what is already in the data.",
+    "За :label данных нет: последние данные — за :last. Показать :offer?": "There is no data for :label: the latest data is for :last. Show :offer?",
+    "*Запрошено:* :asked:dates. :reason, поэтому показан период :shown.": "*Requested:* :asked:dates. :reason, so the period shown is :shown.",
+    "Даты с неполной загрузкой (:dates) в расчёт не вошли": "Dates with incomplete data (:dates) are left out of the calculation",
+    "Данные загружены по :last": "Data is loaded up to :last",
+    "*Период не назван.* :reason, поэтому взят период :shown.": "*No period named.* :reason, so the period taken is :shown.",
+    "последние :count :days": "the last :count :days",
+    "день": "day",
+    "дня": "days",
+    "дней": "days"
 }

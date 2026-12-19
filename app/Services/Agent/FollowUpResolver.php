@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Services\Agent;
 
 use App\DTO\Agent\QueryPlan;
+use App\Services\Analytics\AnalyticsSchema;
+use App\Services\Analytics\SemanticLayer;
 
 /**
  * Реплика-продолжение поверх кадра прошлого запроса: меняет ровно названное, остальное наследует.
@@ -13,6 +15,11 @@ use App\DTO\Agent\QueryPlan;
  * отбор, «а без молочки» — исключение, «и по остальным» — отбор наоборот, «топ 5» — лимит, «покажи таблицей» — вид.
  * Что менять, решает словарь триггеров (`lang/<язык>/lexicon.php`, группы `followup_*`) и существующие разборщики
  * планировщика (`QueryPlanner::followUpDelta`); распознанное накладывается на план кадра.
+ *
+ * Ссылки («он», «они», «то же», «вместе») привязываются к полям прошлого результата, а не к словам прошлого вопроса
+ * (`ReplyReferences`): «он» — показатель и окно («на сколько он изменился» — тот же показатель за два окна), «они» — строки прошлого
+ * рейтинга («какую долю они вместе дают», «какая у них маржа» — те же строки, а не новый топ). Смена предмета снимает всё, что привязано
+ * к прежнему (`SubjectSwitch`), а период, магазин и показатель остаются.
  *
  * Правила:
  * - Непонятно, что менять («а теперь иначе», «и по остальным» без отбора, который можно перевернуть) — один
@@ -30,12 +37,17 @@ final class FollowUpResolver
     /** Без слова-связки продолжением считается только короткая реплика из одной правки. */
     private const BARE_MAX_WORDS = 4;
 
+    /** Реплика со ссылкой на прошлый ответ («он», «они») и просьбой поверх него («на сколько изменился») длиннее обычной правки. */
+    private const MAX_REFERENCE_WORDS = 16;
+
     /** Уточняющие вопросы: тексты переводятся через `lang/<язык>.json` по этим ключам. */
     public const ASK_WHAT_REST = 'Остальные — это кто? В прошлом запросе («:question») не было отбора, который можно перевернуть. Скажите, что считать: все магазины или категории, кроме названных, или следующие строки списка.';
 
     public const ASK_WHAT_TO_CHANGE = 'Что изменить в прошлом запросе («:question»): период, показатель, разрез (по магазинам, категориям, дням) или отбор (магазин, категория, товар)? Назовите одно — остальное я оставлю прежним.';
 
     public const ASK_BASE_PERIOD = 'От какого периода отсчитывать? В прошлом запросе («:question») период не был назван. Назовите период, например: «за последние 7 дней» или «за ноябрь».';
+
+    public const ASK_WHAT_SHARE = 'Долю чего посчитать? В прошлом запросе («:question») нет ни рейтинга, ни отбора, от которого можно считать долю. Назовите, что считать, например: «долю категории Молоко в выручке сети».';
 
     public const ASK_UNKNOWN_WORD = 'Не нашёл в названиях товаров слова «:word» и не понял его как период, показатель или разрез. Что изменить в прошлом запросе («:question»)? Например: другой период, показатель, разрез или отбор.';
 
@@ -62,8 +74,12 @@ final class FollowUpResolver
 
         $lower = mb_strtolower($text);
         $words = preg_split('/[^\p{L}\p{N}\-]+/u', $lower, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $hasLead = $this->startsWithLead($lower);
+        $operation = ReplyReferences::operationIn($lower);
+        $referring = ReplyReferences::refersBack($lower);
+        $overResult = $operation !== null && ($referring || $hasLead || ReplyReferences::namesTheBase($lower));
 
-        if ($words === [] || count($words) > self::MAX_WORDS) {
+        if ($words === [] || count($words) > ($overResult ? self::MAX_REFERENCE_WORDS : self::MAX_WORDS)) {
             return FollowUpResolution::none();
         }
 
@@ -93,6 +109,21 @@ final class FollowUpResolver
             return FollowUpResolution::none();
         }
 
+        // «А в октябре и на сколько он изменился», «какую долю они вместе дают»: просьба поверх прошлого ответа со ссылкой на его
+        // поля (показатель, окно, строки рейтинга). Не продолжение с новым предметом, а действие над тем, что человек видел.
+        if ($overResult) {
+            $reply = $this->replyOverResult($frame, $text, $lower, (string) $operation, $referring);
+
+            if ($reply !== null) {
+                return $reply;
+            }
+
+            // Длинная реплика допускалась только как просьба поверх ответа; не вышло — это самостоятельный вопрос, а не правка.
+            if (count($words) > self::MAX_WORDS) {
+                return FollowUpResolution::none();
+            }
+        }
+
         $selection = CatalogMatcher::request($text);
         $previous = $frame->toPlan();
         if ($selection !== null && $previous->tool === 'run_pivot_query' && isset($previous->arguments['catalog_request'])
@@ -117,7 +148,6 @@ final class FollowUpResolver
             return $this->editReport($frame, $report);
         }
 
-        $hasLead = $this->startsWithLead($lower);
         $asksForRest = $this->mentionsAny($lower, 'followup_rest');
         $isVague = $this->mentionsAny($lower, 'followup_vague');
         // Сдвиг периода («предыдущие 7», «неделю назад», «год к году») считается от окна прошлого ответа; его слова из реплики
@@ -182,7 +212,10 @@ final class FollowUpResolver
         // Без связки правкой считается короткая реплика без собственного показателя и без вопросительного слова.
         $isBareEdit = $delta['measure'] === null && count($words) <= self::BARE_MAX_WORDS && ! $this->mentionsAny($lower, 'question_words');
 
-        if (! $hasLead && ! $isBareEdit) {
+        // Ссылка на строки прошлого результата («покажи их маржу») связывает реплику с ним не хуже слова «а».
+        $refersToRows = ReplyReferences::refersToRows($lower) && ! $this->mentionsAny($lower, 'question_words');
+
+        if (! $hasLead && ! $refersToRows && ! $isBareEdit) {
             return FollowUpResolution::none();
         }
 
@@ -361,9 +394,28 @@ final class FollowUpResolver
         $isPivot = $previous->tool === 'run_pivot_query';
         $hasWindow = isset($arguments['period']) || isset($arguments['period_start']);
 
-        // Показатель, разрез, лимит и отбор правятся только у сводной выборки; у прочих инструментов — период.
-        if (! $isPivot && ($delta['measure'] !== null || $delta['dimension'] !== null || $delta['direction'] !== null || $delta['limit'] !== null || $delta['filters'] !== [] || $delta['exclusion'] || $asksForRest)) {
+        // Показатель, разрез и лимит правятся только у сводной выборки; у прочих инструментов — период и магазин.
+        if (! $isPivot && ($delta['measure'] !== null || $delta['dimension'] !== null || $delta['direction'] !== null || $delta['limit'] !== null || $delta['exclusion'] || $asksForRest)) {
             return FollowUpResolution::none();
+        }
+
+        if (! $isPivot && $delta['filters'] !== []) {
+            $stores = $this->storesOf($previous, $arguments, $delta['filters']);
+
+            if ($stores === null) {
+                return FollowUpResolution::none();
+            }
+
+            $arguments = $stores;
+            $changes[] = 'магазин';
+        }
+
+        // «Они», «их», «те же»: строки прошлого рейтинга. Участники фиксируются до остальных правок, иначе смена показателя
+        // пересобрала бы рейтинг («а какая у них маржа» стало бы топом по марже, а не маржой тех же строк).
+        if ($isPivot && $delta['filters'] === [] && ReplyReferences::refersToRows(mb_strtolower($utterance))
+            && ($members = $this->planner->participantsOf($arguments)) !== null) {
+            $arguments['within_top'] = $members;
+            $changes[] = 'участники прошлого рейтинга';
         }
 
         if ($delta['period'] !== null) {
@@ -433,7 +485,7 @@ final class FollowUpResolver
             }
         }
 
-        if ($delta['filters'] !== []) {
+        if ($isPivot && $delta['filters'] !== []) {
             $columns = array_column($delta['filters'], 'column');
             $selection = $arguments['catalog_request']['kind'] ?? null;
             if (($selection === 'product' && array_intersect($columns, ['product_name', 'sku']))
@@ -466,6 +518,9 @@ final class FollowUpResolver
             $changes[] = 'вид ответа';
         }
 
+        // Смена предмета или магазина снимает всё, что было привязано к прежнему: участников рейтинга, составленного при нём.
+        $arguments = SubjectSwitch::rebind($previous->arguments, $arguments);
+
         $plan = new QueryPlan(
             tool: $previous->tool,
             arguments: $arguments,
@@ -489,6 +544,213 @@ final class FollowUpResolver
         }
 
         return FollowUpResolution::plans([$plan], $changes);
+    }
+
+    /**
+     * Магазин в аргументах инструмента, который не сводная таблица: «то же для магазина 4» после остатков или среднего чека.
+     *
+     * @param  array<string, mixed>  $arguments
+     * @param  list<array<string, mixed>>  $filters  отбор, названный в реплике
+     * @return array<string, mixed>|null null — реплика называет не только магазин либо инструмент магазин не принимает
+     */
+    private function storesOf(QueryPlan $previous, array $arguments, array $filters): ?array
+    {
+        $names = [];
+
+        foreach ($filters as $filter) {
+            if (($filter['column'] ?? null) !== 'warehouse' || ! in_array($filter['operator'] ?? 'eq', ['eq', 'in'], true)) {
+                return null;
+            }
+
+            array_push($names, ...array_values(array_filter(array_map('strval', (array) ($filter['value'] ?? [])), static fn (string $name): bool => $name !== '')));
+        }
+
+        $names = array_values(array_unique($names));
+        $mode = $this->planner->storeArgumentOf($previous->tool);
+
+        if ($names === [] || $mode === null) {
+            return null;
+        }
+
+        if ($mode === 'filters') {
+            $kept = array_values(array_filter((array) ($arguments['filters'] ?? []), static fn (mixed $filter): bool => is_array($filter) && ($filter['column'] ?? null) !== 'warehouse'));
+            $arguments['filters'] = [...$kept, ['column' => 'warehouse', 'operator' => count($names) > 1 ? 'in' : 'eq', 'value' => count($names) > 1 ? $names : $names[0]]];
+
+            return $arguments;
+        }
+
+        unset($arguments['warehouse'], $arguments['warehouses']);
+
+        if (count($names) === 1) {
+            $arguments['warehouse'] = $names[0];
+        } elseif (isset($previous->arguments['warehouses'])) {
+            $arguments['warehouses'] = $names;
+        } else {
+            return null;
+        }
+
+        return $arguments;
+    }
+
+    /**
+     * Прошлый результат — одно названное значение: разреза нет либо каждый разрез сужен отбором по нему же («магазин 5» по магазинам).
+     *
+     * @param  list<mixed>  $dimensions
+     * @param  list<array<string, mixed>>  $filters
+     */
+    private function dimensionsAreNamedByFilters(array $dimensions, array $filters): bool
+    {
+        $named = [];
+
+        foreach ($filters as $filter) {
+            if (in_array($filter['operator'] ?? 'eq', ['eq', 'in'], true) && is_string($filter['column'] ?? null)) {
+                $named[] = $filter['column'];
+            }
+        }
+
+        foreach ($dimensions as $dimension) {
+            if (! in_array($dimension, $named, true) && ! in_array($dimension, self::TIME_DIMENSIONS, true)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Просьба поверх прошлого ответа: сравнить окно с другим или посчитать долю строк прошлого результата в целом.
+     *
+     * Ссылка привязывается к полям прошлого результата: «он» — показатель и окно, «они» — участники рейтинга. Не привязалась
+     * (нет окна, нет рейтинга, названо что-то новое) — реплика не такого рода, и разбор идёт дальше обычным путём; если же на
+     * прошлый результат сослались явно, а считать нечего, вопрос уточняется, а не отвечается чужим числом.
+     */
+    private function replyOverResult(DialogueFrame $frame, string $text, string $lower, string $operation, bool $referring): ?FollowUpResolution
+    {
+        $shift = PeriodShift::in($lower);
+        $delta = $this->planner->followUpDelta($shift?->without($text) ?? $text);
+
+        // Названа новая сущность (магазин, категория, товар) или разрез: это новый предмет, а не действие над прежним ответом.
+        if ($delta['filters'] !== [] || $delta['dimension'] !== null || $delta['limit'] !== null || $delta['exclusion']) {
+            return null;
+        }
+
+        return $operation === ReplyReferences::COMPARE
+            ? $this->comparisonReply($frame, $delta, $lower, $shift, $referring)
+            : $this->shareReply($frame, $delta, $lower, $referring);
+    }
+
+    /**
+     * «А в октябре и на сколько процентов он изменился»: показатель прошлого ответа за названное окно и за окно прошлого ответа.
+     *
+     * Окно, названное словами «по сравнению с …», — точка отсчёта; без таких слов названное окно — то, о чём спрашивают, а
+     * окно прошлого ответа — база. Окна не названо — база это предыдущее окно той же длины.
+     *
+     * @param  array<string, mixed>  $delta
+     */
+    private function comparisonReply(DialogueFrame $frame, array $delta, string $lower, ?PeriodShift $shift, bool $referring): ?FollowUpResolution
+    {
+        $namesBase = ReplyReferences::namesTheBase($lower);
+
+        // Без ссылки на прошлый ответ «а на сколько изменилась выручка в октябре» — самостоятельный вопрос о росте.
+        if (! $referring && ! $namesBase) {
+            return null;
+        }
+
+        $previous = $frame->toPlan();
+        $window = $this->planner->windowOf($previous->arguments);
+
+        if ($window === null) {
+            return FollowUpResolution::clarify(__(self::ASK_BASE_PERIOD, ['question' => $frame->question]));
+        }
+
+        $named = match (true) {
+            $shift !== null => $shift->applyTo($window),
+            $delta['period'] !== null => $this->planner->windowOf($delta['period']),
+            default => null,
+        };
+
+        [$current, $against] = match (true) {
+            $named === null => [$window, null],
+            $namesBase => [$window, $named],
+            default => [$named, $window],
+        };
+
+        if ($against !== null && $current === $against) {
+            return FollowUpResolution::clarify('Какие два периода сравнить?');
+        }
+
+        $plans = $this->planner->windowComparison($previous, $current, $against, $delta['measure'] !== null ? [$delta['measure']] : null);
+
+        return $plans === null ? null : FollowUpResolution::plans($plans, ['период', 'сравнение']);
+    }
+
+    /**
+     * «Какую долю от всей выручки сети они вместе дают»: доля участников прошлого рейтинга (или прошлого отбора) в целом.
+     *
+     * Участники — строки результата, который человек видел (разрез, отбор и период прошлого рейтинга), а не новый топ.
+     * Целое — тот же показатель без отбора за то же окно; долю считает инструмент.
+     *
+     * @param  array<string, mixed>  $delta
+     */
+    private function shareReply(DialogueFrame $frame, array $delta, string $lower, bool $referring): ?FollowUpResolution
+    {
+        $togetherWord = ReplyReferences::asksForTotal($lower);
+
+        if (! $referring && ! $togetherWord) {
+            return null;
+        }
+
+        $previous = $frame->toPlan();
+        $arguments = $previous->arguments;
+        $table = (string) ($arguments['table'] ?? AnalyticsSchema::TABLE_SALES);
+        $measures = array_values((array) ($arguments['measures'] ?? []));
+        $measure = $delta['measure'] ?? (in_array($arguments['order_by'] ?? null, $measures, true) ? $arguments['order_by'] : ($measures[0] ?? null));
+
+        if ($previous->tool !== 'run_pivot_query' || ! is_string($measure) || ! (new SemanticLayer(new AnalyticsSchema))->isAdditive($table, $measure)) {
+            return $referring ? FollowUpResolution::clarify(__(self::ASK_WHAT_SHARE, ['question' => $frame->question])) : null;
+        }
+
+        $members = ReplyReferences::refersToRows($lower) || $togetherWord ? $this->planner->participantsOf($arguments) : null;
+        $filters = array_values(array_filter((array) ($arguments['filters'] ?? []), 'is_array'));
+        $single = $filters !== [] && $this->dimensionsAreNamedByFilters((array) ($arguments['dimensions'] ?? []), $filters);
+
+        if ($members === null && ! $single) {
+            return FollowUpResolution::clarify(__(self::ASK_WHAT_SHARE, ['question' => $frame->question]));
+        }
+
+        // Строки результата складываются в одно число: разреза, порядка и предела у такого расчёта нет.
+        unset($arguments['dimensions'], $arguments['order_by'], $arguments['order_direction'], $arguments['limit'], $arguments['offset'],
+            $arguments['list_measures'], $arguments['list_page'], $arguments['summary_measures'], $arguments['ratio_in_order'],
+            $arguments['rank_among'], $arguments['order_by_share'], $arguments['product_ranking'], $arguments['daily_mean']);
+        $arguments['measures'] = [$measure];
+        $arguments['share_of_whole'] = true;
+
+        if ($members !== null) {
+            $arguments['within_top'] = $members;
+        }
+
+        $changes = ['доля в целом'];
+
+        if ($delta['period'] !== null) {
+            unset($arguments['period'], $arguments['period_start'], $arguments['period_end'], $arguments['assumed_period']);
+            $arguments = [...$arguments, ...$delta['period']];
+            $changes[] = 'период';
+        }
+
+        $plan = new QueryPlan(
+            tool: 'run_pivot_query',
+            arguments: $arguments,
+            stage: 'Считаю долю в общем итоге',
+            rationale: $previous->rationale.', продолжение диалога: доля '.($members !== null ? 'участников прошлого рейтинга' : 'прошлого отбора').' в общем итоге',
+            focus: 'Это продолжение прошлого вопроса «'.$frame->question.'»: спрошена ДОЛЯ '.($members !== null ? 'всех участников прошлого рейтинга вместе' : 'прошлого отбора')
+                .' в общем итоге того же периода. Готовая доля — share_of_whole_percent (общий итог без отбора — whole_totals). Назови её как есть и первой строкой скажи, '
+                .'чья это доля и от какого целого; долю сам не считай и не заменяй долей строк без себестоимости или другой.',
+            periodIsDeliberate: $previous->periodIsDeliberate || $delta['period'] !== null,
+        );
+
+        return $this->planner->validPivotEdit($plan)
+            ? FollowUpResolution::plans([$plan], $changes)
+            : FollowUpResolution::clarify(__(self::ASK_WHAT_SHARE, ['question' => $frame->question]));
     }
 
     /** @param list<string> $changes */

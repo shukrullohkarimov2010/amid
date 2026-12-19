@@ -285,6 +285,18 @@ final class QueryMeaningGuard
             }
         }
 
+        // «У каждого поставщика», «в каждой категории»: единица счёта, названная словом «каждый», обязана быть разрезом расчёта.
+        foreach (ConstraintLedger::eachBreakdownsIn($clean) as $each) {
+            $already = array_filter($found, static fn (MeaningFinding $finding): bool => $finding->kind === MeaningMismatch::Breakdown
+                && array_intersect((array) ($finding->expected['dimensions'] ?? []), $each['dimensions']) !== []);
+
+            if ($already !== [] || array_intersect($each['dimensions'], $dimensions) !== [] || array_intersect($each['dimensions'], $siblingDimensions) !== []) {
+                continue;
+            }
+
+            $found[] = new MeaningFinding(MeaningMismatch::Breakdown, 'разбивку '.$each['label'], ['dimensions' => $each['dimensions']]);
+        }
+
         if (preg_match('/\b(?:топ|top|первы[ех])[\s-]*(\d{1,3})\b/u', $clean, $top)
             && ! isset($args['within_top']) && ! preg_match('/\b(?:из|в)\s+топ|дол[яию]/u', $clean)
             && ($data['truncated'] ?? false) && (int) ($args['limit'] ?? 0) < (int) $top[1]) {
@@ -320,7 +332,7 @@ final class QueryMeaningGuard
 
         // Магазин назван словами без кавычек («в магазине Ф1 Исфара2»), а в выполненном запросе отбора по магазину нет: название
         // пропало молча, и вопрос о магазине отвечен итогом по всей сети. Проверка не зависит от того, нашёл ли поиск магазин.
-        $store = $this->storeNamedWithoutFilter($clean, $args, $dimensions);
+        $store = $this->storeNamedWithoutFilter($clean, $args, $dimensions) ?? $this->storeNumberWithoutFilter($clean, $args);
         if ($store !== null) {
             $found[] = new MeaningFinding(MeaningMismatch::StoreName, 'название магазина для отбора', ['store_phrase' => $store]);
         }
@@ -392,6 +404,31 @@ final class QueryMeaningGuard
             && $this->periods->monthsNamedIn($name) === [];
 
         return $isName ? $name : null;
+    }
+
+    /**
+     * Номер магазина в вопросе («магазин 3», «точка №7»), а отбора по магазину в выполненном запросе нет.
+     *
+     * В отличие от названия, номер условием остаётся и при разрезе по магазинам: итог по всем магазинам не отвечает на вопрос
+     * об одном. Исключение («кроме магазина 5») условием-отбором не является и разбирается отдельно.
+     *
+     * @param  array<string, mixed>  $args
+     * @return string|null номер как он стоит в вопросе
+     */
+    private function storeNumberWithoutFilter(string $clean, array $args): ?string
+    {
+        if (isset($args['warehouse']) || isset($args['warehouses'])
+            || array_filter((array) ($args['filters'] ?? []), static fn (mixed $filter): bool => is_array($filter) && ($filter['column'] ?? null) === 'warehouse') !== []) {
+            return null;
+        }
+
+        $withoutExclusions = (string) preg_replace(ConstraintLedger::exclusionPattern('(?:\d|[\p{L}]+)'), ' ', $clean);
+
+        if (preg_match('/(?<![\p{L}])(?:магазин|точк|филиал)\p{L}*\s+(?:№\s*|номер\s+)?(\d{1,3})(?![\d\p{L}])(?!\s*(?:дн|недел|месяц|год|лет|час|шт|тыс|млн|процент|раз|позиц|товар|числ))/u', $withoutExclusions, $match) !== 1) {
+            return null;
+        }
+
+        return $match[1];
     }
 
     /** @param list<array<string, mixed>> $filters */

@@ -81,11 +81,24 @@ return [
         ['pattern' => '(?<![\p{L}\d])why(?![\p{L}])', 'to' => 'почему', 'silent' => true],
         ['pattern' => '(?<![\p{L}\d])previous\s+period(?![\p{L}])', 'to' => 'предыдущий период', 'silent' => true],
 
-        // Объекты.
+        // Объекты. Один магазин — «магазин», а не «магазины»: «store 3», «shop #3», «branch no. 3» называют номер, и во
+        // множественном числе он читался разрезом по всем магазинам, а условие молча пропадало.
+        ['pattern' => '(?<![\p{L}\d])(?:store|shop|branch|outlet)\s*(?:no\.?|number|num\.?|#|№)?\s*(\d{1,3})(?![\p{L}\d])', 'to' => 'магазин $1', 'silent' => true],
+        ['pattern' => '(?<![\p{L}\d])(?:store|shop|branch|outlet)(?![\p{L}])', 'to' => 'магазин', 'silent' => true],
         ['pattern' => '(?<![\p{L}\d])(?:stores?|shops?|branch(?:es)?|outlets?)(?![\p{L}])', 'to' => 'магазины', 'silent' => true],
         ['pattern' => '(?<![\p{L}\d])categor(?:y|ies)(?![\p{L}])', 'to' => 'категории', 'silent' => true],
         ['pattern' => '(?<![\p{L}\d])(?:products?|items|goods)(?![\p{L}])', 'to' => 'товары', 'silent' => true],
         ['pattern' => '(?<![\p{L}\d])warehouses?(?![\p{L}])', 'to' => 'склады', 'silent' => true],
+
+        // Группы товаров обычными словами («dairy», «vegetables»): это не названия товаров, а те же группы, что в русском вопросе
+        // («молочка», «овощи»), и разбор находит их по `ProductGroups`. Без перевода «without dairy» не называло ничего, и условие терялось.
+        ['pattern' => '(?<![\p{L}\d])dairy(?:\s+products?)?(?![\p{L}])', 'to' => 'молочка', 'silent' => true],
+        ['pattern' => '(?<![\p{L}\d])(?:soft\s+drinks|drinks|beverages)(?![\p{L}])', 'to' => 'напитки', 'silent' => true],
+        ['pattern' => '(?<![\p{L}\d])vegetables?(?![\p{L}])', 'to' => 'овощи', 'silent' => true],
+        ['pattern' => '(?<![\p{L}\d])fruits?(?![\p{L}])', 'to' => 'фрукты', 'silent' => true],
+        ['pattern' => '(?<![\p{L}\d])juices?(?![\p{L}])', 'to' => 'соки', 'silent' => true],
+        ['pattern' => '(?<![\p{L}\d])bread(?![\p{L}])', 'to' => 'хлеб', 'silent' => true],
+        ['pattern' => '(?<![\p{L}\d])eggs?(?![\p{L}])', 'to' => 'яйца', 'silent' => true],
         ['pattern' => '(?<![\p{L}\d])(?:stock|inventory|remaining(?:\s+stock)?|balances?)(?![\p{L}])', 'to' => 'остатки', 'silent' => true],
 
         // Вид ответа.
@@ -166,6 +179,12 @@ return [
         'followup_lead' => ['and now', 'what about', 'how about', 'and what about', 'and', 'now', 'then', 'same', 'the same', 'again'],
         'followup_rest' => ['rest', 'others', 'other', 'remaining'],
         'followup_vague' => ['differently', 'another way', 'in another way', 'otherwise'],
+        'followup_ref_one' => ['it', 'this', 'that'],
+        'followup_ref_many' => ['they', 'them', 'their', 'these', 'those', 'the same ones'],
+        'followup_together' => ['together', 'combined', 'in total', 'altogether'],
+        'followup_op_compare' => ['by how much', 'how much did', 'changed', 'change', 'grew', 'dropped', 'fell', 'increased', 'decreased', 'difference', 'compared to', 'compared with'],
+        'followup_op_share' => ['share', 'what percent', 'what percentage', 'percent of', 'percentage of'],
+        'followup_base_marker' => ['compared to', 'compared with', 'relative to', 'versus', 'vs'],
         'question_words' => ['how', 'what', 'which', 'who', 'where', 'when', 'why'],
         // Слова периода: остались в вопросе после перевода — значит, период назван так, как словарь не знает.
         'period_words' => ['day', 'days', 'week', 'weeks', 'weekend', 'fortnight', 'month', 'months', 'quarter', 'quarters', 'year', 'years', 'season', 'yesterday', 'today', 'tomorrow'],

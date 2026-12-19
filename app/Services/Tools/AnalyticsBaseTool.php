@@ -337,6 +337,8 @@ abstract class AnalyticsBaseTool extends BaseTool implements RequiresDataSource
                 // (по 2026-08-13)» просто как «вчера».
                 'shifted' => (bool) ($period['shifted'] ?? false),
                 'requested_label' => $period['requested_label'] ?? null,
+                'requested_start' => $period['requested_start'] ?? null,
+                'requested_end' => $period['requested_end'] ?? null,
                 'shift_days' => (int) ($period['shift_days'] ?? 0),
                 'partial_days_excluded' => array_values((array) ($period['partial_days_excluded'] ?? [])),
             ];

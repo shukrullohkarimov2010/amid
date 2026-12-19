@@ -265,7 +265,9 @@ class HallucinationGuardrailsTest extends TestCase
             ],
         ]));
 
-        $this->assertStringStartsWith($answer, $result);
+        // Что запрошено и что показано, говорится первой строкой, а не припиской внизу.
+        $this->assertStringEndsWith($answer, $result);
+        $this->assertStringStartsWith('*Запрошено:* вчера', $result);
         $this->assertStringContainsString('13 августа 2026', $result);
         $this->assertStringContainsString('вчера', $result);
     }
