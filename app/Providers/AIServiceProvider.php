@@ -41,6 +41,14 @@ use App\Services\RAG\RAGService;
 use App\Services\Security\DataLeakPreventionLayer;
 use App\Services\Security\LeakDetector;
 use App\Services\Security\LeakLogger;
+use App\Services\SqlChat\Catalog\AmidSemanticCatalog;
+use App\Services\SqlChat\Contracts\SemanticCatalog;
+use App\Services\SqlChat\Contracts\SqlExecutor;
+use App\Services\SqlChat\Contracts\SqlValidator;
+use App\Services\SqlChat\DiagnosesEmptyResults;
+use App\Services\SqlChat\Diagnostics\EmptyResultDiagnostics;
+use App\Services\SqlChat\Safety\ClickHouseSqlExecutor;
+use App\Services\SqlChat\Safety\ClickHouseSqlValidator;
 use App\Services\Tools\AbcXyzAnalysisTool;
 use App\Services\Tools\AnomalyDetectionTool;
 use App\Services\Tools\AttributeAnalysisTool;
@@ -85,6 +93,11 @@ final class AIServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
+        $this->app->scoped(SemanticCatalog::class, AmidSemanticCatalog::class);
+        $this->app->bind(SqlValidator::class, ClickHouseSqlValidator::class);
+        $this->app->bind(SqlExecutor::class, ClickHouseSqlExecutor::class);
+        $this->app->bind(DiagnosesEmptyResults::class, EmptyResultDiagnostics::class);
+
         // Bind LLM Driver
         // Какая модель отвечает: по умолчанию LLM_DRIVER (ollama, anthropic или openai), а в чате пользователь
         // может выбрать другую из доступных на этот запрос — это делает LlmRouter.

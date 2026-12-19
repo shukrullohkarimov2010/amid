@@ -399,6 +399,34 @@ class ClickHouseService
      */
     private function sendRead(string $url, string $user, string $safeQuery): array
     {
+        return $this->parseJsonEachRow($this->readBody($url, $user, $safeQuery));
+    }
+
+    /**
+     * Для представлений SQL-чата условия доступа уже включены в каждое определение.
+     * Нужны типы полей даже при пустом результате, поэтому запрашиваем JSON с meta.
+     *
+     * @return array{meta:list<array{name:string,type:string}>,data:list<array<string,mixed>>,statistics?:array<string,mixed>,rows_before_limit_at_least?:int}
+     */
+    public function readChatResult(string $query): array
+    {
+        $safeQuery = $this->guard->assertReadOnly($query).' FORMAT JSON';
+        $url = "http://{$this->host}:{$this->port}?".http_build_query([
+            'database' => config('sqlchat.query_database'),
+            'readonly' => 1,
+            'max_result_rows' => max(1, min(1000, (int) config('sqlchat.row_limit'))),
+            'max_result_bytes' => 8388608,
+            'result_overflow_mode' => 'throw',
+            'output_format_json_quote_64bit_integers' => 0,
+            'prefer_column_name_to_alias' => 1,
+            ...config('sqlchat.limits'),
+        ]);
+
+        return json_decode($this->readBody($url, $this->readonlyUsername(), $safeQuery), true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+    }
+
+    private function readBody(string $url, string $user, string $safeQuery): string
+    {
         try {
             $response = Http::withBasicAuth($user, $this->readonlyPassword())
                 ->connectTimeout(self::CONNECT_TIMEOUT_SECONDS)
@@ -440,7 +468,7 @@ class ClickHouseService
             );
         }
 
-        return $this->parseJsonEachRow($response->body());
+        return $response->body();
     }
 
     /**
