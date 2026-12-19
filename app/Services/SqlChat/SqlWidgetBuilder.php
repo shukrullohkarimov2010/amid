@@ -88,11 +88,11 @@ final class SqlWidgetBuilder
     }
 
     /**
-     * Число без единицы, у которого во всех строках 0 или 1, — признак (день загружен целиком), а не показатель: его не рисуют.
+     * Число без единицы (или текст «0»/«1»), у которого во всех строках 0 или 1, — признак (день загружен целиком), а не показатель: его не рисуют.
      */
     private function isFlag(ColumnMeaning $meaning, SqlResult $result): bool
     {
-        if ($meaning->kind !== ColumnMeaning::NUMBER || count($result->rows) < 2) {
+        if (! in_array($meaning->kind, [ColumnMeaning::NUMBER, ColumnMeaning::LABEL], true) || count($result->rows) < 2) {
             return false;
         }
 

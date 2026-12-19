@@ -173,6 +173,20 @@ final class SqlWidgetBuilderTest extends TestCase
         $this->assertSame(['day', 'revenue'], end($widgets)['columns']);
     }
 
+    public function test_a_text_zero_one_flag_does_not_stop_the_time_chart(): void
+    {
+        $meanings = [
+            'day' => new ColumnMeaning('day', 'День', ColumnMeaning::DATE, null, null),
+            'revenue' => new ColumnMeaning('revenue', 'Выручка', ColumnMeaning::MONEY, 'сомони', null),
+            'day_status' => new ColumnMeaning('day_status', 'Статус', ColumnMeaning::LABEL, null, null),
+        ];
+        $rows = [['day' => '2026-12-08', 'revenue' => 10, 'day_status' => '1'], ['day' => '2026-12-09', 'revenue' => 20, 'day_status' => '1'], ['day' => '2026-12-10', 'revenue' => 5, 'day_status' => '0']];
+        $widgets = (new SqlWidgetBuilder)->build(new SqlResult(array_keys($meanings), ['Date', 'Float64', 'String'], $rows, 0.1, false), $meanings, null, null);
+
+        $this->assertSame('line', $widgets[0]['type']);
+        $this->assertSame(['day', 'revenue'], end($widgets)['columns']);
+    }
+
     public function test_no_more_than_four_widgets_and_every_chart_carries_its_limits(): void
     {
         $widgets = $this->build(['store', 'revenue', 'quantity', 'share'], [['store' => 'А', 'revenue' => 10, 'quantity' => 3, 'share' => 5], ['store' => 'Б', 'revenue' => 20, 'quantity' => 4, 'share' => 7]]);
