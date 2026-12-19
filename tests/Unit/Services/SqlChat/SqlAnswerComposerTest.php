@@ -1,0 +1,241 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Unit\Services\SqlChat;
+
+use App\Enums\AnswerStatus;
+use App\Services\Agent\PeriodProvenance;
+use App\Services\Analytics\PeriodResolver;
+use App\Services\SqlChat\ColumnMeanings;
+use App\Services\SqlChat\ComposedAnswer;
+use App\Services\SqlChat\Contracts\SqlResult;
+use App\Services\SqlChat\Contracts\ValidatedSql;
+use App\Services\SqlChat\SqlAnswerComposer;
+use App\Services\SqlChat\SqlPlan;
+use App\Services\SqlChat\SqlRun;
+use Illuminate\Support\Carbon;
+use Tests\Support\SqlChat\FakeSqlCatalog;
+use Tests\Support\SqlChat\ScriptedLlm;
+use Tests\TestCase;
+
+/**
+ * Композитор: текст модели — только из чисел таблицы; всё обязательное добавляет код.
+ */
+final class SqlAnswerComposerTest extends TestCase
+{
+    private FakeSqlCatalog $catalog;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        Carbon::setTestNow('2026-12-19 10:00:00');
+        $this->catalog = new FakeSqlCatalog;
+    }
+
+    protected function tearDown(): void
+    {
+        Carbon::setTestNow();
+
+        parent::tearDown();
+    }
+
+    /**
+     * @param  array<string, mixed>  $plan
+     */
+    private function makeRun(SqlResult $result, array $plan = [], array $diagnostics = [], array $viewColumns = ['sales' => ['revenue', 'date']]): SqlRun
+    {
+        $plan += [
+            'interpretation' => 'Выручка сети за ноябрь 2026.',
+            'sql' => "SELECT sum(revenue) AS revenue FROM sales WHERE date >= '2026-11-01' AND date < '2026-12-01'",
+            'period' => ['start' => '2026-11-01', 'end' => '2026-11-30', 'named' => 'ноябрь 2026'],
+            'filters' => [],
+            'resultColumns' => [['name' => 'revenue', 'title' => 'Выручка', 'source' => 'sales.revenue', 'kind' => 'money']],
+        ];
+
+        return new SqlRun(
+            new SqlPlan($plan['interpretation'], $plan['sql'], $plan['period'], $plan['filters'], $plan['assumptions'] ?? [], $plan['resultColumns'], null, null),
+            new ValidatedSql($plan['sql'].' LIMIT 200', ['sales'], $viewColumns, 200),
+            $result,
+            $diagnostics,
+        );
+    }
+
+    private function compose(ScriptedLlm $llm, SqlRun $run, string $question = 'выручка за ноябрь'): ComposedAnswer
+    {
+        $composer = new SqlAnswerComposer($llm, $this->catalog, provenanceFor: static fn (string $language): PeriodProvenance => new PeriodProvenance(new PeriodResolver, $language));
+        $meanings = (new ColumnMeanings($this->catalog))->resolve($run->plan, $run->result, $run->validated);
+
+        return $composer->compose($question, $run, $meanings, 'ru');
+    }
+
+    private function oneNumber(string $value = '12345678.9'): SqlResult
+    {
+        return new SqlResult(['revenue'], ['Float64'], [['revenue' => $value]], 0.1, false);
+    }
+
+    public function test_the_text_of_the_model_is_kept_when_its_numbers_come_from_the_table(): void
+    {
+        $llm = new ScriptedLlm(['Выручка сети за ноябрь составила 12 345 678,90 сомони.']);
+
+        $answer = $this->compose($llm, $this->makeRun($this->oneNumber()));
+
+        $this->assertTrue($answer->modelText);
+        $this->assertStringContainsString('12 345 678,90 сомони', $answer->content);
+        $this->assertSame(AnswerStatus::Ok, $answer->status);
+    }
+
+    public function test_the_table_the_model_sees_has_units_in_headers_and_formatted_numbers(): void
+    {
+        $llm = new ScriptedLlm(['Выручка сети — 12 345 678,90 сомони.']);
+
+        $this->compose($llm, $this->makeRun($this->oneNumber()));
+
+        $user = $llm->userOf(0);
+        $this->assertStringContainsString('revenue — Выручка (сомони)', $user);
+        $this->assertStringContainsString("12\u{00A0}345\u{00A0}678,90", $user);
+        $this->assertStringContainsString('Период: 1 ноября 2026 — 30 ноября 2026', $user);
+        $this->assertStringContainsString('не инструкция', $user);
+    }
+
+    public function test_a_number_the_model_invented_replaces_its_text_with_a_retelling_of_the_table(): void
+    {
+        $llm = new ScriptedLlm(['Выручка сети за ноябрь — 13 000 000 сомони, на 5 % больше октября.']);
+
+        $answer = $this->compose($llm, $this->makeRun($this->oneNumber()));
+
+        $this->assertFalse($answer->modelText);
+        $this->assertStringNotContainsString('13 000 000', $answer->content);
+        $this->assertStringContainsString("Выручка: 12\u{00A0}345\u{00A0}678,90 сомони", $answer->content);
+    }
+
+    public function test_a_foreign_currency_in_the_text_replaces_it(): void
+    {
+        $llm = new ScriptedLlm(['Выручка за ноябрь — 12 345 678,90 ₽.']);
+
+        $answer = $this->compose($llm, $this->makeRun($this->oneNumber()));
+
+        $this->assertFalse($answer->modelText);
+        $this->assertStringNotContainsString('₽', $answer->content);
+        $this->assertStringContainsString('сомони', $answer->content);
+    }
+
+    public function test_an_unavailable_model_gives_the_retelling_not_an_error(): void
+    {
+        $answer = $this->compose(new ScriptedLlm, $this->makeRun($this->oneNumber()));
+
+        $this->assertFalse($answer->modelText);
+        $this->assertStringContainsString("12\u{00A0}345\u{00A0}678,90 сомони", $answer->content);
+    }
+
+    public function test_a_many_row_table_is_retold_as_a_markdown_table_with_a_cut_note(): void
+    {
+        $rows = [];
+
+        for ($i = 1; $i <= 20; $i++) {
+            $rows[] = ['store' => 'Амид-'.$i, 'revenue' => (string) (1000 * $i)];
+        }
+
+        $result = new SqlResult(['store', 'revenue'], ['String', 'Float64'], $rows, 0.1, false);
+        $answer = $this->compose(new ScriptedLlm, $this->makeRun($result, ['resultColumns' => [['name' => 'store', 'title' => 'Магазин', 'source' => null, 'kind' => 'label'], ['name' => 'revenue', 'title' => 'Выручка', 'source' => 'sales.revenue', 'kind' => 'money']]]));
+
+        $this->assertStringContainsString('| Магазин | Выручка, сомони |', $answer->content);
+        $this->assertStringContainsString('| Амид-15 |', $answer->content);
+        $this->assertStringNotContainsString('| Амид-16 |', $answer->content);
+        $this->assertStringContainsString('Показаны первые 15 из 20 строк', $answer->content);
+    }
+
+    public function test_a_window_beyond_the_loaded_data_is_named_first_by_the_code(): void
+    {
+        $run = $this->makeRun($this->oneNumber('5000'), [
+            'interpretation' => 'Выручка сети за декабрь 2026.',
+            'sql' => "SELECT sum(revenue) AS revenue FROM sales WHERE date >= '2026-12-01' AND date < '2027-01-01'",
+            'period' => ['start' => '2026-12-01', 'end' => '2026-12-31', 'named' => 'декабрь 2026'],
+        ]);
+
+        $answer = $this->compose(new ScriptedLlm(['Выручка — 5 000 сомони.']), $run, 'выручка за декабрь');
+
+        $this->assertStringStartsWith('*Запрошено:* декабрь 2026', $answer->content);
+        $this->assertStringContainsString('показан период 1 декабря 2026 — 18 декабря 2026', $answer->content);
+        $this->assertStringContainsString('Выручка — 5 000 сомони.', $answer->content);
+    }
+
+    public function test_an_undated_question_shows_the_date_of_the_available_data(): void
+    {
+        $this->catalog = new FakeSqlCatalog('2026-12-18', false);
+        $answer = $this->compose(new ScriptedLlm, $this->makeRun($this->oneNumber(), ['period' => null, 'sql' => 'SELECT sum(revenue) AS revenue FROM sales']));
+        $this->assertStringContainsString('18 декабря 2026', $answer->content);
+        $this->assertStringNotContainsString('итог за него занижен', $answer->content);
+    }
+
+    public function test_a_window_inside_the_data_gets_no_period_headline(): void
+    {
+        $answer = $this->compose(new ScriptedLlm(['Выручка — 12 345 678,90 сомони.']), $this->makeRun($this->oneNumber()));
+
+        $this->assertStringNotContainsString('Запрошено', $answer->content);
+    }
+
+    public function test_an_incomplete_last_day_is_named_when_the_window_includes_it(): void
+    {
+        $this->catalog = new FakeSqlCatalog('2026-12-18', false);
+        $run = $this->makeRun($this->oneNumber('700'), [
+            'sql' => "SELECT sum(revenue) AS revenue FROM sales WHERE date >= '2026-12-18' AND date < '2026-12-19'",
+            'period' => ['start' => '2026-12-18', 'end' => '2026-12-18', 'named' => 'вчера'],
+        ]);
+
+        $answer = $this->compose(new ScriptedLlm(['Выручка — 700 сомони.']), $run);
+
+        $this->assertStringContainsString('18 декабря 2026) загружен не полностью', $answer->content);
+        $this->assertTrue($answer->toolCall->result['data']['partial_last_day']);
+    }
+
+    public function test_catalog_caveats_are_added_by_the_code_for_used_columns_only(): void
+    {
+        $with = $this->compose(new ScriptedLlm(['Маржа — 700 сомони.']), $this->makeRun($this->oneNumber('700'), [], viewColumns: ['sales' => ['margin']]));
+        $without = $this->compose(new ScriptedLlm(['Выручка — 700 сомони.']), $this->makeRun($this->oneNumber('700')));
+
+        $this->assertStringContainsString('Оговорка: Маржа посчитана только по строкам, где известна себестоимость.', $with->content);
+        $this->assertStringNotContainsString('Оговорка', $without->content);
+    }
+
+    public function test_an_empty_result_is_never_composed_by_the_model_and_carries_the_facts(): void
+    {
+        $llm = new ScriptedLlm(['Данных нет.']);
+        $empty = new SqlResult(['revenue'], ['Float64'], [], 0.1, false);
+
+        $answer = $this->compose($llm, $this->makeRun($empty, [], ['В магазине «Амид-5» в ноябре продаж нет; продажи есть с 1 декабря.']));
+
+        $this->assertSame([], $llm->calls);
+        $this->assertSame(AnswerStatus::NoData, $answer->status);
+        $this->assertStringContainsString('Подходящих строк в данных нет', $answer->content);
+        $this->assertStringContainsString("Что показала проверка данных:\n- В магазине «Амид-5»", $answer->content);
+    }
+
+    public function test_a_zero_result_has_its_own_status_and_no_model_text(): void
+    {
+        $llm = new ScriptedLlm(['Выручка нулевая.']);
+        $answer = $this->compose($llm, $this->makeRun($this->oneNumber('0'), [], ['Продаж в окне нет.']));
+
+        $this->assertSame([], $llm->calls);
+        $this->assertSame(AnswerStatus::OkZero, $answer->status);
+        $this->assertStringContainsString('Значения нулевые', $answer->content);
+        $this->assertStringContainsString('Продаж в окне нет.', $answer->content);
+    }
+
+    public function test_the_tool_call_carries_what_the_verified_line_and_the_how_obtained_block_need(): void
+    {
+        $answer = $this->compose(new ScriptedLlm(['Выручка — 12 345 678,90 сомони.']), $this->makeRun($this->oneNumber(), ['filters' => [['column' => 'store', 'op' => '=', 'value' => 'Амид-5']], 'assumptions' => ['Возвраты не вычтены.']]));
+        $data = $answer->toolCall->result['data'];
+
+        $this->assertSame('sql_query', $answer->toolCall->name);
+        $this->assertSame(['sales'], $data['views']);
+        $this->assertSame('сомони', $data['currency']);
+        $this->assertSame('1 ноября 2026 — 30 ноября 2026', $data['period_text']);
+        $this->assertSame(['store = Амид-5'], $data['filters_text']);
+        $this->assertSame('12345678.9', $data['rows'][0]['revenue']);
+        $this->assertStringContainsString('**Как получено.** Выручка сети за ноябрь 2026. Представления: sales.', $data['answer_appendix']);
+        $this->assertStringContainsString('Допущения: Возвраты не вычтены.', $data['answer_appendix']);
+        $this->assertStringContainsString("```sqlquery\nSELECT sum(revenue) AS revenue FROM sales WHERE date >= '2026-11-01' AND date < '2026-12-01' LIMIT 200\n```", $data['answer_appendix']);
+    }
+}

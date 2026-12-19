@@ -1,0 +1,113 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\SqlChat;
+
+/**
+ * Сверка периода, который назвала модель, с датами в её запросе.
+ *
+ * Период в ответе — обещание человеку: «посчитано за ноябрь». Модель могла назвать ноябрь, а написать октябрь, и
+ * это не проверить, не сверив даты запроса с названным периодом. Сверяются литералы дат в кавычках.
+ */
+final class SqlPeriod
+{
+    /**
+     * Даты ГГГГ-ММ-ДД в кавычках запроса, по возрастанию, без повторов.
+     *
+     * @return list<string>
+     */
+    public static function datesIn(string $sql): array
+    {
+        preg_match_all("/'(\d{4}-\d{2}-\d{2})'/", $sql, $found);
+        $dates = [];
+
+        foreach ($found[1] ?? [] as $date) {
+            $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $date);
+
+            if ($parsed !== false && $parsed->format('Y-m-d') === $date) {
+                $dates[$date] = $date;
+            }
+        }
+
+        sort($dates);
+
+        return array_values($dates);
+    }
+
+    /**
+     * Период, который запрос реально покрывает по своим датам: от самой ранней до самой поздней (без правой границы,
+     * если она записана строгим «<»).
+     *
+     * @return array{start: string, end: string, named: null}|null
+     */
+    public static function derivedFrom(string $sql): ?array
+    {
+        $dates = self::datesIn($sql);
+
+        if ($dates === []) {
+            return null;
+        }
+
+        $first = $dates[0];
+        $last = $dates[count($dates) - 1];
+
+        if (preg_match("/<\s*'".preg_quote($last, '/')."'/", $sql) === 1 && $last > $first) {
+            $last = self::shift($last, -1);
+        }
+
+        return ['start' => $first, 'end' => max($first, $last), 'named' => null];
+    }
+
+    /**
+     * Что не так с периодом плана; null — всё сходится.
+     *
+     * `hard` — расхождение с периодом, выбранным человеком на панели: его нельзя смягчить. Иначе расхождение мягкое:
+     * после исчерпания исправлений ответ строится по датам самого запроса, и период в нём называется по ним.
+     *
+     * @param  array{start: string, end: string}|null  $override
+     * @return array{message: string, hard: bool}|null
+     */
+    public static function mismatch(SqlPlan $plan, ?array $override): ?array
+    {
+        $sql = (string) $plan->sql;
+        $dates = self::datesIn($sql);
+
+        if ($override !== null) {
+            $period = $plan->period;
+
+            if ($period === null || $period['start'] !== $override['start'] || $period['end'] !== $override['end']) {
+                return ['message' => "Человек выбрал на панели период {$override['start']} — {$override['end']}. Поставь period.start и period.end ровно такими и считай за этот период.", 'hard' => true];
+            }
+        }
+
+        $period = $plan->period;
+
+        if ($period === null) {
+            return $dates === []
+                ? null
+                : ['message' => 'В SQL есть даты ('.implode(', ', $dates).'), а period=null. Укажи period с теми же датами (или убери условие по дате, если нужно «за всё время»).', 'hard' => $override !== null];
+        }
+
+        if ($dates === []) {
+            return ['message' => "Период задан ({$period['start']} — {$period['end']}), а в SQL нет явных дат. Запиши условие по колонке даты литералами: date >= '{$period['start']}' AND date < '".self::shift($period['end'], 1)."'.", 'hard' => $override !== null];
+        }
+
+        $first = $dates[0];
+        $last = $dates[count($dates) - 1];
+        $endInclusive = $period['end'];
+        $endExclusive = self::shift($period['end'], 1);
+
+        $exclusive = preg_match("/<\s*'".preg_quote($last, '/')."'/", $sql) === 1;
+        if ($first !== $period['start'] || $last !== ($exclusive ? $endExclusive : $endInclusive)) {
+            return ['message' => 'Даты в SQL ('.implode(', ', $dates)."), а period = {$period['start']} — {$period['end']}. Они должны совпадать: начало — {$period['start']}, конец — {$period['end']} включительно (или {$endExclusive} при строгом «<»).", 'hard' => $override !== null];
+        }
+
+        return null;
+    }
+
+    public static function shift(string $date, int $days): string
+    {
+        return (new \DateTimeImmutable($date))->modify(($days >= 0 ? '+' : '').$days.' days')->format('Y-m-d');
+    }
+}
