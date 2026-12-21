@@ -41,13 +41,14 @@ final class EmptyResultDiagnostics implements DiagnosesEmptyResults
         $tokens = SqlTokens::split($sql->sql);
         $words = array_map('strtolower', $tokens);
         $where = array_search('where', $words, true);
-        if ($where === false || count($sql->views) !== 1 || count(array_keys($words, 'select')) !== 1) {
+        $hasHaving = in_array('having', $words, true);
+        if (count($sql->views) !== 1 || count(array_keys($words, 'select')) !== 1 || ($where === false && ! $hasHaving)) {
             return $fallback;
         }
 
-        $conditions = $this->conditions(array_slice($tokens, $where + 1));
+        $conditions = $where === false ? [] : $this->conditions(array_slice($tokens, $where + 1));
         if ($conditions === []) {
-            return $fallback;
+            return $hasHaving && $result->isEmpty() ? ($this->havingFacts($sql, $scope) ?: $fallback) : $fallback;
         }
         $tests = ['count() AS base_count'];
         $prefix = [];
@@ -78,11 +79,55 @@ final class EmptyResultDiagnostics implements DiagnosesEmptyResults
             }
         }
 
-        if ($result->isEmpty() && in_array('having', $words, true)) {
-            return ['Исходные строки есть, но после отбора по итогам не осталось ни одной группы.'];
+        if ($result->isEmpty() && $hasHaving) {
+            return $this->havingFacts($sql, $scope) ?: ['Исходные строки есть, но после отбора по итогам не осталось ни одной группы.'];
         }
 
         return $result->isEmpty() ? $fallback : ['Нулевой итог получен по существующим записям.'];
+    }
+
+    /**
+     * Пустой отбор по итогам (HAVING): сколько групп было до него и в каких пределах лежит проверяемая величина.
+     * Так вместо «ничего нет» видно «0 из 20 групп проходят условие, наибольшее значение — …».
+     *
+     * @return list<string>
+     */
+    private function havingFacts(ValidatedSql $sql, ?AccessScope $scope): array
+    {
+        $probe = SqlClauses::havingProbe($sql->sql);
+
+        if ($probe === null) {
+            return [];
+        }
+
+        try {
+            $row = $this->executor->run($this->validator->validate($probe['sql']), $scope)->rows[0] ?? [];
+        } catch (UnsafeSqlException|SqlExecutionException) {
+            return [];
+        }
+
+        if (! isset($row['group_count']) || ! is_numeric($row['group_count'])) {
+            return [];
+        }
+
+        $groups = (int) $row['group_count'];
+
+        if ($groups === 0) {
+            return ['До отбора по итогам не нашлось ни одной группы: по условиям выборки данных нет.'];
+        }
+
+        $fact = 'До отбора по итогам групп '.$groups.'; условию «'.$probe['condition'].'» не удовлетворяет ни одна из них (0 из '.$groups.').';
+
+        if (is_numeric($row['lowest'] ?? null) && is_numeric($row['highest'] ?? null)) {
+            $fact .= ' Значение этой величины у групп — от '.$this->plain((float) $row['lowest']).' до '.$this->plain((float) $row['highest']).'.';
+        }
+
+        return [$fact];
+    }
+
+    private function plain(float $value): string
+    {
+        return number_format($value, floor($value) === $value ? 0 : 2, ',', ' ');
     }
 
     /**
