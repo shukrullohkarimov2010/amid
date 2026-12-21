@@ -48,7 +48,7 @@ final class ColumnMeanings
             $kind = $this->kindOf($plain['kind'] ?? null, $numeric, $date, $info, $result, (int) $index);
 
             $currency = $kind === ColumnMeaning::MONEY ? ($info['currency'] ?? (string) config('chat.sql.currency', 'сомони')) : null;
-            $unit = $kind === ColumnMeaning::QUANTITY || $kind === ColumnMeaning::COUNT ? ($info['unit'] ?? null) : null;
+            $unit = $kind === ColumnMeaning::QUANTITY ? ($info['unit'] ?? null) : null;
 
             // Количество без единицы показывается итогом, только если результат разложен по единицам (есть колонка unit).
             $mixed = $numeric && ($info['mixed_units'] ?? false) === true && array_filter($result->columns, static fn (string $column): bool => preg_match('/(?:^|_)unit(?:_|$)/i', $column) === 1) === [];

@@ -22,6 +22,7 @@ use App\Services\SqlChat\SqlPlanner;
 use App\Services\SqlChat\SqlPlanRequest;
 use App\Services\SqlChat\SqlRun;
 use App\Services\SqlChat\SqlRunLoop;
+use App\Services\SqlChat\UnsafeSqlException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
@@ -260,3 +261,21 @@ it('refuses a join with a view the limited role may not see before anything is s
         ->toThrow(SqlAccessDeniedException::class, 'не делятся по магазинам');
     Http::assertNothingSent();
 });
+
+it('sends back an alias that repeats a column name of another source before the warehouse reads it as the column', function (string $sql): void {
+    expect(fn () => app(SqlValidator::class)->validate($sql))->toThrow(UnsafeSqlException::class, 'совпадает с именем колонки источника');
+})->with([
+    'dimension column grouped by its own name' => "SELECT p.supplier AS supplier, pr.category AS category, sum(p.amount) AS total FROM purchases AS p INNER JOIN products AS pr ON p.sku = pr.sku WHERE p.date >= '2026-11-01' GROUP BY supplier, category",
+    'dimension name grouped by its own name' => "SELECT pr.product_name AS product_name, sum(p.amount) AS total FROM purchases AS p INNER JOIN products AS pr ON p.sku = pr.sku WHERE p.date >= '2026-11-01' GROUP BY product_name",
+    'ordered by the repeated name in a grouped query' => "SELECT pr.category AS category, sum(p.amount) AS total FROM purchases AS p INNER JOIN products AS pr ON p.sku = pr.sku WHERE p.date >= '2026-11-01' GROUP BY pr.category ORDER BY category",
+    'computed value named like a source column' => 'SELECT a.store_number AS store_number, round(a.revenue_total, 2) AS revenue_total FROM (SELECT store_number, sum(revenue) AS revenue_total FROM sales GROUP BY store_number) AS a INNER JOIN (SELECT store_number, sum(amount) AS purchase_total FROM purchases GROUP BY store_number) AS b ON a.store_number = b.store_number GROUP BY a.store_number, revenue_total',
+]);
+
+it('lets through the aliases the warehouse resolves to the same thing', function (string $sql): void {
+    expect(app(SqlValidator::class)->validate($sql)->joins)->toBe(1);
+})->with([
+    'qualified group by' => "SELECT p.supplier AS supplier, pr.category AS category, sum(p.amount) AS total FROM purchases AS p INNER JOIN products AS pr ON p.sku = pr.sku WHERE p.date >= '2026-11-01' GROUP BY p.supplier, pr.category",
+    'alias of the first source column' => "SELECT p.supplier AS supplier, sum(p.amount) AS total FROM purchases AS p INNER JOIN suppliers AS s ON p.supplier = s.supplier WHERE p.date >= '2026-11-01' GROUP BY supplier ORDER BY supplier",
+    'alias with another name' => "SELECT pr.category AS product_category, sum(p.amount) AS total FROM purchases AS p INNER JOIN products AS pr ON p.sku = pr.sku WHERE p.date >= '2026-11-01' GROUP BY product_category ORDER BY total DESC",
+    'repeated name without grouping' => 'SELECT a.month AS month, b.return_amount AS return_amount FROM (SELECT toStartOfMonth(date) AS month, sum(amount) AS purchase_amount FROM purchases GROUP BY month) AS a LEFT JOIN (SELECT toStartOfMonth(date) AS month, sum(amount) AS return_amount FROM supplier_returns GROUP BY month) AS b ON a.month = b.month ORDER BY month',
+]);

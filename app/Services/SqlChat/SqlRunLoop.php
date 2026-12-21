@@ -88,7 +88,7 @@ final class SqlRunLoop
             try {
                 $validated = $this->validator->validate((string) $plan->sql);
             } catch (UnsafeSqlException $e) {
-                $errors[] = ['kind' => 'validation', 'error' => $e->getMessage()];
+                $errors[] = ['kind' => 'validation', 'error' => $e->getMessage(), 'sql' => mb_substr((string) $plan->sql, 0, 900)];
             }
 
             $periodError = SqlPeriod::mismatch($plan, $request->periodOverride);
@@ -163,7 +163,7 @@ final class SqlRunLoop
                     $result = $this->executor->run($validated, $scope);
                 } catch (SqlExecutionException $e) {
                     yield ['id' => 'fetch', 'title' => 'Запрос не выполнился', 'status' => 'failed'];
-                    $errors[] = ['kind' => 'execution', 'error' => $e->getMessage()];
+                    $errors[] = ['kind' => 'execution', 'error' => $e->getMessage(), 'sql' => mb_substr($validated->sql, 0, 900)];
                     $result = null;
                 }
 

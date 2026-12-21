@@ -58,3 +58,9 @@ it('reports that there were no groups before the threshold and falls back when t
     expect($none[0])->toContain('не нашлось ни одной группы')
         ->and($broken[0])->toContain('после отбора по итогам не осталось ни одной группы');
 });
+
+it('writes the failed condition the way a person would, without token spacing', function (): void {
+    [$facts] = diagnoseWith("SELECT store, sum(revenue) AS total FROM sales WHERE date >= '2026-11-01' AND date < '2026-12-01' GROUP BY store HAVING sum(revenue) >= 3000000", [FakeSqlExecutor::result(['base_count', 'matched_1'], ['UInt64', 'UInt64'], [['base_count' => 900, 'matched_1' => 900]]), havingProbeResult(20, '1', '2')]);
+
+    expect($facts[0])->toContain('«sum(revenue) >= 3000000»')->not->toContain('sum (');
+});

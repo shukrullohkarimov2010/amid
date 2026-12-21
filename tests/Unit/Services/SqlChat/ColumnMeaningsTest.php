@@ -84,4 +84,18 @@ final class ColumnMeaningsTest extends TestCase
         $this->assertSame(ColumnMeaning::DATE, $meanings['day']->kind);
         $this->assertSame(ColumnMeaning::DATE, $meanings['month']->kind);
     }
+
+    public function test_a_count_of_objects_never_takes_the_unit_of_the_quantity_column_it_was_taken_from(): void
+    {
+        $result = new SqlResult(['products_total', 'stock_quantity'], ['UInt64', 'Float64'], [['products_total' => 58, 'stock_quantity' => 884]], 0.1, false);
+
+        $meanings = $this->resolve([
+            ['name' => 'products_total', 'source' => 'sales.quantity', 'kind' => 'count', 'title' => 'Товаров в расчёте'],
+            ['name' => 'stock_quantity', 'source' => 'sales.quantity', 'kind' => 'quantity', 'title' => 'Остаток'],
+        ], $result);
+
+        $this->assertSame(ColumnMeaning::COUNT, $meanings['products_total']->kind);
+        $this->assertNull($meanings['products_total']->unit, '58 товаров — не 58 штук');
+        $this->assertSame('шт', $meanings['stock_quantity']->unit);
+    }
 }

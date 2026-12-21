@@ -15,7 +15,7 @@ final readonly class SqlRun
     /**
      * @param  list<string>  $diagnostics  факты о пустом или нулевом результате
      * @param  array{start: string, end: string, last: string}|null  $absent  запрошенное окно целиком за последним загруженным днём
-     * @param  list<array{kind: string, error: string}>  $problems  что возвращалось модели на исправление
+     * @param  list<array{kind: string, error: string, sql?: string}>  $problems  что возвращалось модели на исправление (и, для журнала, сам запрос)
      * @param  list<string>  $dropped  условия, которые код снял с запроса (слово формы, незаземлённое слово), с причиной — первой строкой ответа
      * @param  list<string>  $probes  оговорки, посчитанные кодом вторым запросом (доля выручки без себестоимости и т. п.)
      * @param  list<string>  $unresolved  слова отбора по названию, которые не подтверждены, а исправить запрос не удалось

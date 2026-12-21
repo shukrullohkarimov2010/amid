@@ -120,6 +120,7 @@ final class JoinGraph
         $lines[] = '- перемещения: store_number ↔ from_store_number и to_store_number.';
         $lines[] = 'КРАТНОСТЬ: справочники products (1 строка на sku), stores (на store_number) и suppliers (на supplier; у части поставщиков несколько кодов под одним названием — если важны суммы, сначала своди его подзапросом GROUP BY supplier) соединяются с фактами по своему ключу напрямую. '
             .'Все остальные представления — факты (много строк на ключ): факт с фактом соединяй, только сведя КАЖДУЮ сторону подзапросом с GROUP BY ровно по ключам соединения; иначе строки размножатся и запрос будет отклонён. '
+            .'В запросе с JOIN псевдоним столбца не должен повторять имя колонки источника (pr.category AS product_category, а не AS category) либо в GROUP BY/ORDER BY пиши выражение целиком (GROUP BY p.supplier, pr.category). '
             .'Не больше 3 JOIN и 6 подзапросов; только INNER и LEFT JOIN.';
 
         return implode("\n", $lines);

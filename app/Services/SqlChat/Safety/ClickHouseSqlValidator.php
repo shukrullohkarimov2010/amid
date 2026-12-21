@@ -222,6 +222,8 @@ final class ClickHouseSqlValidator implements SqlValidator
         $aggregateQuantity = false;
         $insideGroup = false;
         $aggregates = [];
+        $aliasExpression = [];
+        $itemStart = ($words[1] ?? '') === 'distinct' ? 2 : 1;
         for ($i = 1; $i < count($tokens); $i++) {
             $word = $words[$i];
             if ($word === '(' && ($words[$i + 1] ?? '') === 'select') {
@@ -253,8 +255,12 @@ final class ClickHouseSqlValidator implements SqlValidator
                 }
                 $from = $i;
             }
+            if ($word === ',' && $from === null) {
+                $itemStart = $i + 1;
+            }
             if ($word === 'as' && $from === null) {
                 $aliases[] = $this->alias($tokens[$i + 1] ?? '');
+                $aliasExpression[$tokens[$i + 1]] = array_slice($tokens, $itemStart, $i - $itemStart);
             }
             if ($word === 'limit' && ($i !== count($tokens) - 2 || ! ctype_digit($tokens[$i + 1]) || (int) $tokens[$i + 1] < 1)) {
                 throw new UnsafeSqlException('LIMIT должен быть последним и содержать одно положительное целое.');
@@ -394,6 +400,7 @@ final class ClickHouseSqlValidator implements SqlValidator
 
         if (count($sources) > 1) {
             $this->assertGrain($sources, $onColumns, $using);
+            $this->assertAliasResolution($tokens, $words, $from, $skip, $sources, $aliasExpression);
         }
 
         $output = $aliases;
@@ -598,6 +605,71 @@ final class ClickHouseSqlValidator implements SqlValidator
         }
 
         return $pairs;
+    }
+
+    /**
+     * Псевдоним столбца в GROUP BY, HAVING и ORDER BY при соединении.
+     *
+     * Витрина читает голое имя как колонку источника, а не как псевдоним (prefer_column_name_to_alias). Если псевдоним повторяет имя колонки,
+     * а определён иначе (другой источник, вычисление), ClickHouse группирует по колонке и отвечает «не под агрегатом». Такой запрос
+     * возвращается модели сразу, с готовым исправлением, а не после отказа витрины.
+     *
+     * @param  list<string>  $tokens
+     * @param  list<string>  $words
+     * @param  array<int, int>  $skip
+     * @param  list<array<string, mixed>>  $sources
+     * @param  array<string, list<string>>  $aliasExpression
+     */
+    private function assertAliasResolution(array $tokens, array $words, int $from, array $skip, array $sources, array $aliasExpression): void
+    {
+        $grouped = false;
+        $clause = null;
+
+        for ($i = $from + 1; $i < count($tokens); $i++) {
+            if (isset($skip[$i])) {
+                $i = $skip[$i];
+
+                continue;
+            }
+
+            if (($words[$i] === 'group' || $words[$i] === 'order') && ($words[$i + 1] ?? '') === 'by') {
+                $clause = $words[$i];
+                $grouped = $grouped || $clause === 'group';
+            } elseif ($words[$i] === 'having') {
+                $clause = 'having';
+            } elseif (in_array($words[$i], ['limit', 'qualify', 'window'], true)) {
+                $clause = null;
+            }
+
+            if ($clause === null || ! isset($aliasExpression[$tokens[$i]]) || ($tokens[$i + 1] ?? '') === '(' || ($tokens[$i - 1] ?? '') === '.') {
+                continue;
+            }
+
+            $owners = array_values(array_filter($sources, static fn (array $source): bool => in_array($tokens[$i], $source['cols'], true)));
+
+            if ($owners === [] || ($clause !== 'group' && ! $this->hasGroupBy($words, $from))) {
+                continue;
+            }
+
+            if ($aliasExpression[$tokens[$i]] !== [$owners[0]['alias'].'.'.$tokens[$i]]) {
+                throw new UnsafeSqlException("Псевдоним {$tokens[$i]} совпадает с именем колонки источника: в ".strtoupper($clause)." BY витрина читает голое имя как колонку {$owners[0]['alias']}.{$tokens[$i]}, а не как псевдоним, и ответит ошибкой. "
+                    ."Дай псевдониму другое имя (например product_{$tokens[$i]}) либо напиши в ".strtoupper($clause).' BY выражение целиком: '.implode(' ', $aliasExpression[$tokens[$i]]).'.');
+            }
+        }
+    }
+
+    /**
+     * @param  list<string>  $words
+     */
+    private function hasGroupBy(array $words, int $from): bool
+    {
+        foreach ($words as $index => $word) {
+            if ($index > $from && $word === 'group' && ($words[$index + 1] ?? '') === 'by') {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

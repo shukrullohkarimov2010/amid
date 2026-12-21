@@ -73,7 +73,7 @@ final class EmptyResultDiagnostics implements DiagnosesEmptyResults
         foreach ($conditions as $index => $condition) {
             if (($counts['matched_'.($index + 1)] ?? null) === 0) {
                 return [
-                    'После применения условия «'.$condition.'» с учётом предыдущих фильтров подходящих строк не осталось.',
+                    'После применения условия «'.self::readable($condition).'» с учётом предыдущих фильтров подходящих строк не осталось.',
                     ...$this->explain($sql->views[0], $condition, array_slice($conditions, 0, $index), $scope),
                 ];
             }
@@ -116,13 +116,21 @@ final class EmptyResultDiagnostics implements DiagnosesEmptyResults
             return ['До отбора по итогам не нашлось ни одной группы: по условиям выборки данных нет.'];
         }
 
-        $fact = 'До отбора по итогам групп '.$groups.'; условию «'.$probe['condition'].'» не удовлетворяет ни одна из них (0 из '.$groups.').';
+        $fact = 'До отбора по итогам групп '.$groups.'; условию «'.self::readable($probe['condition']).'» не удовлетворяет ни одна из них (0 из '.$groups.').';
 
         if (is_numeric($row['lowest'] ?? null) && is_numeric($row['highest'] ?? null)) {
             $fact .= ' Значение этой величины у групп — от '.$this->plain((float) $row['lowest']).' до '.$this->plain((float) $row['highest']).'.';
         }
 
         return [$fact];
+    }
+
+    /**
+     * Условие из разобранных токенов без лишних пробелов у скобок и запятых: sum(revenue) > 1000, а не sum ( revenue ) > 1000.
+     */
+    private static function readable(string $condition): string
+    {
+        return (string) preg_replace(['/(\w) \( /u', '/ \)/', '/ ,/'], ['$1(', ')', ','], $condition);
     }
 
     private function plain(float $value): string
