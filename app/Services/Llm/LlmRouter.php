@@ -85,14 +85,21 @@ final class LlmRouter implements LLMDriver
         ]];
 
         if ((string) config('services.anthropic.api_key', '') !== '') {
-            $choices[] = [
-                'id' => self::ANTHROPIC,
-                'kind' => 'cloud',
-                'model' => (string) config('services.anthropic.model'),
-                'label' => 'Облачная',
-                'hint' => $this->hint('cloud', (string) config('services.anthropic.model')),
-                'web' => false,
-            ];
+            $primary = (string) config('services.anthropic.model', 'claude-sonnet-5-5');
+            $models = array_unique([$primary, ...(array) config('services.anthropic.models', [])]);
+            foreach ($models as $model) {
+                if (! is_string($model) || $model === '') {
+                    continue;
+                }
+                $choices[] = [
+                    'id' => $model === $primary ? self::ANTHROPIC : self::ANTHROPIC.':'.$model,
+                    'kind' => 'cloud',
+                    'model' => $model,
+                    'label' => 'Облачная',
+                    'hint' => $this->hint('cloud', $model),
+                    'web' => false,
+                ];
+            }
         }
 
         if ((string) config('services.openai.api_key', '') !== '') {
@@ -242,14 +249,7 @@ final class LlmRouter implements LLMDriver
         config($limits);
 
         try {
-            $ollama = new OllamaDriver;
-            $id = $this->selectedId();
-
-            return match (true) {
-                $id === self::ANTHROPIC => $this->masked(new AnthropicDriver($ollama)),
-                str_starts_with($id, self::OPENAI) => $this->masked($this->openAiDriver($id, $ollama)),
-                default => $ollama,
-            };
+            return $this->makeDriver($this->selectedId(), new OllamaDriver);
         } finally {
             config($before);
         }
@@ -259,11 +259,17 @@ final class LlmRouter implements LLMDriver
     {
         $id = $this->selectedId();
 
-        return $this->drivers[$id] ??= match (true) {
+        return $this->drivers[$id] ??= $this->makeDriver($id, $this->ollama);
+    }
+
+    private function makeDriver(string $id, OllamaDriver $ollama): LLMDriver
+    {
+        return match (true) {
             // Облачные модели получают данные магазина за маской: имена покупателей уходят номерами.
-            $id === self::ANTHROPIC => $this->masked(new AnthropicDriver($this->ollama)),
-            str_starts_with($id, self::OPENAI) => $this->masked($this->openAiDriver($id)),
-            default => $this->ollama,
+            $id === self::ANTHROPIC => $this->masked(new AnthropicDriver($ollama)),
+            str_starts_with($id, self::ANTHROPIC.':') => $this->masked(new AnthropicDriver($ollama, substr($id, strlen(self::ANTHROPIC) + 1))),
+            str_starts_with($id, self::OPENAI) => $this->masked($this->openAiDriver($id, $ollama)),
+            default => $ollama,
         };
     }
 }

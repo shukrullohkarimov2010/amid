@@ -24,6 +24,8 @@
         <env name="AGENT_PRODUCT_PHRASE_AUDIT" value="false"/>
         <env name="CHAT_AI_FALLBACK" value="false"/>
         <env name="LLM_MASK_CUSTOMER_NAMES" value="false"/>
+        <env name="ANTHROPIC_API_KEY" value=""/>
+        <env name="ANTHROPIC_MODELS" value=""/>
         <env name="OPENAI_MODELS" value="gpt-6-luna"/>
         <env name="APP_ENV" value="testing"/>
         <env name="APP_MAINTENANCE_DRIVER" value="file"/>

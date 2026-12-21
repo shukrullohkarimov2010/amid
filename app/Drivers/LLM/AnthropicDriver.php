@@ -66,11 +66,11 @@ final class AnthropicDriver implements LLMDriver
 
     private int $retries;
 
-    public function __construct(private readonly OllamaDriver $embeddings)
+    public function __construct(private readonly OllamaDriver $embeddings, ?string $model = null)
     {
         $this->apiKey = (string) config('services.anthropic.api_key', '');
         $this->baseUrl = rtrim((string) config('services.anthropic.base_url', 'https://api.anthropic.com'), '/');
-        $this->model = (string) config('services.anthropic.model', 'claude-sonnet-5-5');
+        $this->model = $model ?? (string) config('services.anthropic.model', 'claude-sonnet-5-5');
         $this->maxTokens = (int) config('services.anthropic.max_tokens', 4096);
         $this->timeout = (int) config('services.anthropic.timeout', 120);
         $this->retries = max(0, (int) config('services.anthropic.retries', 2));

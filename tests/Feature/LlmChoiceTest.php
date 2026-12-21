@@ -11,6 +11,7 @@ use App\Models\User;
 use App\Services\Agent\AgentService;
 use App\Services\Llm\LlmRouter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
 /**
@@ -35,6 +36,7 @@ class LlmChoiceTest extends TestCase
             'services.openai.api_key' => '',
             'services.openai.model' => 'gpt-6-luna',
             'services.anthropic.model' => 'claude-sonnet-5-5',
+            'services.anthropic.models' => [],
         ]);
     }
 
@@ -86,6 +88,38 @@ class LlmChoiceTest extends TestCase
         $this->assertSame('cloud', $choices[2]['kind']);
     }
 
+    public function test_sonnet_and_haiku_are_separate_choices_and_switch_without_reusing_the_other_model(): void
+    {
+        config([
+            'services.llm.driver' => 'anthropic',
+            'services.anthropic.api_key' => 'test-key',
+            'services.anthropic.models' => ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-haiku-5-5'],
+        ]);
+        $router = $this->router();
+        $haiku = 'anthropic:claude-haiku-5-5';
+        $this->assertSame(['local', 'anthropic', $haiku], array_column($router->choices(), 'id'));
+        $this->assertFalse($router->isAvailable('anthropic:unknown'));
+        Http::fake(['*' => Http::response([
+            'content' => [['type' => 'text', 'text' => 'Готово']],
+            'stop_reason' => 'end_turn',
+        ])]);
+        $messages = [['role' => 'user', 'content' => 'Проверка']];
+        $router->chat($messages);
+        $router->select($haiku);
+        $this->assertSame('claude-haiku-5-5', $router->selected()['model']);
+        $router->chat($messages);
+        $router->withShortTimeout(5)->chat($messages);
+        $router->select('anthropic');
+        $router->chat($messages);
+        $requests = Http::recorded()->map(static fn (array $pair): array => $pair[0]->data())->all();
+        $this->assertSame(['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-haiku-5-5', 'claude-sonnet-5-5'], array_column($requests, 'model'));
+        $this->assertSame(['between_tools', 'disabled', 'disabled', 'between_tools'], array_column(array_column($requests, 'thinking'), 'type'));
+        config(['services.llm.allow_switch' => false]);
+        $this->assertSame(['anthropic'], array_column($router->choices(), 'id'));
+        config(['services.anthropic.api_key' => '']);
+        $this->assertSame(['local'], array_column($router->choices(), 'id'));
+    }
+
     public function test_the_default_follows_the_configuration_and_falls_back_to_local_without_a_key(): void
     {
         config(['services.llm.driver' => 'openai']);
@@ -131,13 +165,20 @@ class LlmChoiceTest extends TestCase
 
     public function test_the_list_endpoint_names_the_models_and_hides_the_keys(): void
     {
-        config(['services.openai.api_key' => 'sk-secret-value']);
+        config([
+            'services.openai.api_key' => 'sk-secret-value',
+            'services.anthropic.api_key' => 'anthropic-test-secret',
+            'services.anthropic.models' => ['claude-sonnet-5-5', 'claude-haiku-5-5'],
+        ]);
         $user = User::factory()->create();
 
         $response = $this->actingAs($user)->getJson('/chat/models');
 
-        $response->assertOk()->assertJsonPath('default', 'local')->assertJsonCount(2, 'choices');
+        $response->assertOk()->assertJsonPath('default', 'local')->assertJsonCount(4, 'choices')
+            ->assertJsonFragment(['id' => 'anthropic', 'model' => 'claude-sonnet-5-5'])
+            ->assertJsonFragment(['id' => 'anthropic:claude-haiku-5-5', 'model' => 'claude-haiku-5-5']);
         $this->assertStringNotContainsString('sk-secret-value', $response->getContent());
+        $this->assertStringNotContainsString('anthropic-test-secret', $response->getContent());
         $this->assertStringContainsString('gpt-6-luna', $response->getContent());
     }
 
