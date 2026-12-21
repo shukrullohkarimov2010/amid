@@ -43,6 +43,7 @@ use App\Services\Security\LeakDetector;
 use App\Services\Security\LeakLogger;
 use App\Services\SqlChat\AttributeCoverage;
 use App\Services\SqlChat\Catalog\AmidSemanticCatalog;
+use App\Services\SqlChat\ClarificationReview;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\Contracts\SqlExecutor;
 use App\Services\SqlChat\Contracts\SqlValidator;
@@ -51,6 +52,7 @@ use App\Services\SqlChat\DiagnosesEmptyResults;
 use App\Services\SqlChat\Diagnostics\EmptyResultDiagnostics;
 use App\Services\SqlChat\FilterProbes;
 use App\Services\SqlChat\JoinCheck;
+use App\Services\SqlChat\RefusalReview;
 use App\Services\SqlChat\Safety\ClickHouseSqlExecutor;
 use App\Services\SqlChat\Safety\ClickHouseSqlValidator;
 use App\Services\SqlChat\SqlPlanner;
@@ -114,6 +116,8 @@ final class AIServiceProvider extends ServiceProvider
             $app->make(FilterProbes::class),
             $app->make(JoinCheck::class),
             $app->make(AttributeCoverage::class),
+            $app->make(RefusalReview::class),
+            $app->make(ClarificationReview::class),
         ));
 
         // Bind LLM Driver

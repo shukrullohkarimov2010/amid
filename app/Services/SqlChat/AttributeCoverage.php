@@ -96,6 +96,29 @@ final class AttributeCoverage
     }
 
     /**
+     * Запрос без условий модели по самим признакам из названия («p.brand_known = 1», «p.volume_l IS NOT NULL»): охват считается по тому,
+     * что было бы без отбора по признаку, иначе он всегда выходил бы сто процентов.
+     */
+    private function withoutAttributeConditions(string $sql): string
+    {
+        $parsed = SqlClauses::parse($sql);
+
+        if ($parsed === null || ! $parsed['splittable']) {
+            return $sql;
+        }
+
+        $columns = implode('|', array_map('preg_quote', ProductNameParts::COLUMNS));
+
+        for ($index = count($parsed['conditions']) - 1; $index >= 0; $index--) {
+            if (preg_match('/(?:^|[\s(.])(?:'.$columns.')(?:[\s)=!<>]|$)/u', $parsed['conditions'][$index]['text']) === 1) {
+                $sql = SqlClauses::withoutCondition($sql, $index) ?? $sql;
+            }
+        }
+
+        return $sql;
+    }
+
+    /**
      * Подпись признака для оговорки.
      */
     public static function label(string $attribute, string $language): string
@@ -119,7 +142,7 @@ final class AttributeCoverage
     private function query(ValidatedSql $validated, array $attributes): ?array
     {
         $from = SqlClauses::fromClause($validated->sql);
-        $where = SqlClauses::whereText($validated->sql);
+        $where = SqlClauses::whereText($this->withoutAttributeConditions($validated->sql));
         $filter = $where === null ? '' : ' WHERE '.$where;
 
         if ($from === null) {

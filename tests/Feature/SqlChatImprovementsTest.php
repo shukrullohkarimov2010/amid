@@ -123,4 +123,25 @@ final class SqlChatImprovementsTest extends TestCase
         $this->assertSame(0, $answer['executor']->runs);
         $this->assertStringContainsString('INNER JOIN и LEFT JOIN', (string) ($answer['llm']->calls[1][3]['content'] ?? ''));
     }
+
+    public function test_a_refusal_that_survives_the_check_shows_what_the_data_has_and_ready_questions_and_is_journaled(): void
+    {
+        $path = sys_get_temp_dir().'/sqlchat-gaps-'.bin2hex(random_bytes(4)).'.jsonl';
+        config(['sqlchat.gaps' => ['enabled' => true, 'path' => $path, 'max_bytes' => 1048576, 'keep' => 2]]);
+        $refusal = (string) json_encode(['interpretation' => 'Выручка по часам.', 'sql' => null, 'refusal' => ['kind' => 'no_data', 'reason' => 'В продажах есть только дата, часа продажи нет.']], JSON_UNESCAPED_UNICODE);
+
+        $answer = $this->ask('Покажи выручку по часам суток', [$refusal, $refusal], []);
+
+        $this->assertSame('data_gap', $answer['done']['status']);
+        $this->assertCount(2, $answer['llm']->calls, 'отказ проверен одним повторным вызовом');
+        $this->assertSame(0, $answer['executor']->runs);
+        $this->assertStringContainsString('В продажах есть только дата, часа продажи нет.', $answer['events']);
+        $this->assertStringContainsString('В данных есть:', $answer['events']);
+        $this->assertStringContainsString('Покажи выручку по магазинам за', $answer['events']);
+        $line = json_decode((string) file($path)[0], true);
+        $this->assertSame('refusal_after_check', $line['class']);
+        $this->assertTrue($line['checked']['reviewed']);
+        $this->assertSame('Покажи выручку по часам суток', $line['question']);
+        unlink($path);
+    }
 }

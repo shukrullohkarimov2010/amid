@@ -34,6 +34,11 @@ final class FakeSqlCatalog implements SemanticCatalog
         return ['sales' => 'Продажи', 'stock' => 'Остатки'][$view] ?? $view;
     }
 
+    public function viewDescription(string $view): string
+    {
+        return ['sales' => 'Продажи по строкам чеков: выручка, количество, маржа.', 'stock' => 'Остатки товаров по магазинам.'][$view] ?? '';
+    }
+
     public function columnsOf(string $view): array
     {
         return match ($view) {

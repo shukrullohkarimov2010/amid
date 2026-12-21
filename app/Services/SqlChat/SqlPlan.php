@@ -23,7 +23,7 @@ final readonly class SqlPlan
      * @param  list<array{column: string, op: string, value: mixed}>  $filters  отборы, как их назвала модель
      * @param  list<string>  $assumptions  допущения, которые модель сделала сама
      * @param  list<array{name: string, source: string|null, kind: string|null, title: string|null}>  $resultColumns  что означает каждая колонка результата
-     * @param  array{question: string, options: list<string>}|null  $clarification
+     * @param  array{question: string, options: list<string>, sql?: list<string>}|null  $clarification
      * @param  array{kind: string, reason: string}|null  $refusal
      * @param  list<string>  $followups  вопросы «что спросить дальше»
      * @param  bool  $periodAssumed  период в вопросе не назван, и модель взяла окно по умолчанию (последние 30 дней данных)
@@ -63,6 +63,19 @@ final readonly class SqlPlan
     public function withSql(string $sql): self
     {
         return $this->copy(['sql' => $sql]);
+    }
+
+    /**
+     * Уточнение снято: варианты дали почти одинаковые числа, ответ идёт по первому из них.
+     */
+    public function answeringFirstOption(string $sql, string $lead): self
+    {
+        return $this->copy([
+            'sql' => $sql,
+            'clarification' => null,
+            'lead' => $lead,
+            'period' => $this->period ?? SqlPeriod::derivedFrom($sql),
+        ]);
     }
 
     public function withLead(?string $lead): self

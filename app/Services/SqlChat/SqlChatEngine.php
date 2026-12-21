@@ -29,6 +29,7 @@ final class SqlChatEngine
         private readonly EntityHints $hints,
         private readonly SalesConsultation $consultant,
         private readonly SupplierOverview $suppliers,
+        private readonly RefusalReview $refusals,
     ) {}
 
     /**
@@ -108,6 +109,8 @@ final class SqlChatEngine
 
         $run = yield from $this->loop->run($request, $scope);
 
+        $this->journal($run, $question);
+
         if ($run->joinFailure !== null) {
             Log::warning('SQL-чат: соединение размножает строки', ['question' => mb_substr($question->text, 0, 200), 'problems' => $run->problems]);
 
@@ -164,7 +167,7 @@ final class SqlChatEngine
                 SqlOutcome::DIALOGUE,
                 $plan->clarification['question'],
                 AnswerStatus::NeedsClarification,
-                clarification: $plan->clarification,
+                clarification: ['question' => $plan->clarification['question'], 'options' => $plan->clarification['options']],
                 extra: ['engine' => 'sql', 'interpretation' => $plan->interpretation],
             );
         }
@@ -297,6 +300,41 @@ final class SqlChatEngine
         return implode(', ', array_map(static fn (string $name): string => '«'.$name.'»', $shown)).(count($names) > 15 ? ' и ещё '.(count($names) - 15) : '');
     }
 
+    /**
+     * Журнал пробелов: что не удалось ответить по существу (отказ, уточнение, исчерпанные исправления, пустой результат).
+     */
+    private function journal(SqlRun $run, SqlQuestion $question): void
+    {
+        $plan = $run->plan;
+        $interpretation = $plan->interpretation;
+        $problems = array_map(static fn (array $problem): array => array_filter(['kind' => $problem['kind'], 'error' => $problem['error'], 'sql' => $problem['sql'] ?? null]), array_slice($run->problems, 0, 4));
+
+        [$class, $checked] = match (true) {
+            $run->joinFailure !== null => [GapLog::JOIN_FAILED, ['problems' => $problems]],
+            $run->missingDimensions !== [] => [GapLog::MISSING_DIMENSION, ['dimensions' => array_column($run->missingDimensions, 'column')]],
+            $run->unresolved !== [] => [GapLog::UNRESOLVED_WORD, ['words' => $run->unresolved]],
+            $run->failure !== null => [GapLog::FIX_BUDGET_EXHAUSTED, ['problems' => $problems, 'failure' => $run->failure]],
+            $plan->refusal !== null && $plan->refusal['kind'] !== SqlPlan::REFUSAL_FORECAST => [GapLog::REFUSAL_AFTER_CHECK, [
+                'kind' => $plan->refusal['kind'],
+                'reason' => $plan->refusal['reason'],
+                'reviewed' => in_array('refusal', $run->reviews, true),
+                'topic_views' => $this->refusals->topicViews($question->text),
+                'name_attributes' => array_keys($this->refusals->attributesIn($question->text)),
+            ]],
+            $plan->clarification !== null => [GapLog::CLARIFICATION, ['question' => $plan->clarification['question'], 'options' => $plan->clarification['options'], 'reviews' => $run->reviews]],
+            $run->result !== null && ($run->result->isEmpty() || SqlRunLoop::isZero($run->result)) => [GapLog::EMPTY_AFTER_DIAGNOSTICS, [
+                'views' => $run->validated?->views ?? [],
+                'diagnostics' => array_slice($run->diagnostics, 0, 4),
+                'sql' => mb_substr((string) $plan->sql, 0, 600),
+            ]],
+            default => [null, []],
+        };
+
+        if ($class !== null) {
+            GapLog::record($class, $question->text, $interpretation, $checked);
+        }
+    }
+
     private function refusal(SqlPlan $plan, SqlQuestion $question): SqlOutcome
     {
         $refusal = $plan->refusal ?? ['kind' => SqlPlan::REFUSAL_OUT_OF_SCOPE, 'reason' => ''];
@@ -313,10 +351,17 @@ final class SqlChatEngine
             default => $reason === '' ? __('Этот вопрос не про данные сети, поэтому ответить на него я не могу. Спросите про продажи, остатки, закупки или поставщиков.', [], $question->language) : $reason,
         };
 
+        // Отказ «нет данных» показывается вместе с тем, что в данных есть, и готовыми вопросами, которые чат выполнит.
+        if ($refusal['kind'] === SqlPlan::REFUSAL_NO_DATA) {
+            $text .= "\n\n".$this->refusals->dataFacts($question->text, $question->language);
+            $options = $this->refusals->readyQuestions($question->text, $question->language);
+        }
+
         return new SqlOutcome(
             SqlOutcome::DIALOGUE,
             $text,
             $refusal['kind'] === SqlPlan::REFUSAL_NO_DATA ? AnswerStatus::DataGap : AnswerStatus::OutOfScope,
+            clarification: ($options ?? []) === [] ? null : ['question' => $text, 'options' => $options],
             extra: ['engine' => 'sql', 'interpretation' => $plan->interpretation],
         );
     }

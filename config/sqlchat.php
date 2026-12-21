@@ -33,6 +33,17 @@ return [
     'query_database' => env('SQLCHAT_QUERY_DATABASE', 'default'),
 
     // Лимиты исполнения (ClickHouse): время, память, строки результата, строки правой части соединения.
+    // Журнал пробелов: отказы, уточнения, исчерпанные исправления и пустые результаты — одна строка JSON на случай, с ротацией по размеру.
+    'gaps' => [
+        'enabled' => (bool) env('SQLCHAT_GAPS_LOG', true),
+        'path' => storage_path('logs/sqlchat-gaps.jsonl'),
+        'max_bytes' => 2 * 1024 * 1024,
+        'keep' => 2,
+    ],
+
+    // Уточнение не показывается, если варианты дают числа, различающиеся не больше чем на эту долю.
+    'clarify_tolerance' => (float) env('SQLCHAT_CLARIFY_TOLERANCE', 0.02),
+
     'limits' => [
         'max_execution_time' => (int) env('SQLCHAT_MAX_EXECUTION_TIME', 30),
         'max_memory_usage' => (int) env('SQLCHAT_MAX_MEMORY_USAGE', 4294967296),

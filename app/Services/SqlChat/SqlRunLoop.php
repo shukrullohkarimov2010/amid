@@ -32,7 +32,55 @@ final class SqlRunLoop
         private readonly ?FilterProbes $probes = null,
         private readonly ?JoinCheck $joinCheck = null,
         private readonly ?AttributeCoverage $attributes = null,
+        private readonly ?RefusalReview $refusals = null,
+        private readonly ?ClarificationReview $clarifications = null,
     ) {}
+
+    /**
+     * Проверка отказа и уточнения. Замечание модели — когда нужен повторный вызов; иначе итоговый план (возможно, уточнение снято).
+     *
+     * @param  list<string>  $reviews
+     * @return array{plan: SqlPlan, correction: string|null}
+     */
+    private function review(SqlPlan $plan, SqlPlanRequest $request, ?AccessScope $scope, array &$reviews, bool $final): array
+    {
+        if ($plan->refusal !== null && ($plan->refusal['kind'] ?? null) === SqlPlan::REFUSAL_NO_DATA && $this->refusals !== null && ! in_array('refusal', $reviews, true) && ! $final) {
+            $reviews[] = 'refusal';
+
+            return ['plan' => $plan, 'correction' => $this->refusals->correction($request, $plan)];
+        }
+
+        if ($plan->clarification === null || $plan->refusal !== null || $this->clarifications === null) {
+            return ['plan' => $plan, 'correction' => null];
+        }
+
+        $correction = $this->clarifications->correction($plan);
+
+        if ($correction !== null) {
+            if (in_array('clarification', $reviews, true) || $final) {
+                return ['plan' => $plan, 'correction' => null];
+            }
+
+            $reviews[] = 'clarification';
+
+            return ['plan' => $plan, 'correction' => $correction];
+        }
+
+        $compared = $this->clarifications->compare($plan, $scope);
+
+        if ($compared !== null && ! $compared['significant']) {
+            $reviews[] = 'clarification_dropped';
+
+            return ['plan' => $plan->answeringFirstOption(
+                $plan->clarification['sql'][0],
+                __('Вопрос допускал несколько вариантов, они дают почти одинаковые числа: показан первый — «:option».', ['option' => $plan->clarification['options'][0]], $request->language),
+            ), 'correction' => null];
+        }
+
+        $reviews[] = $compared === null ? 'clarification_unproven' : 'clarification_confirmed';
+
+        return ['plan' => $plan, 'correction' => null];
+    }
 
     /**
      * @return Generator<int, array{id: string, title: string, status: string}, mixed, SqlRun>
@@ -45,6 +93,7 @@ final class SqlRunLoop
         $plan = null;
         $lastError = null;
         $pendingFilters = [];
+        $reviews = [];
         $savedPlan = SalesSelection::quantityPlan($request);
         if ($savedPlan !== null) {
             $maxFixes = 0;
@@ -79,8 +128,21 @@ final class SqlRunLoop
 
             yield ['id' => 'plan', 'title' => 'Запрос составлен', 'status' => 'done'];
 
+            // Отказ «нет данных» и уточнение принимаются на веру не сразу: код проверяет их и один раз возвращает модели с доказательствами.
+            if (! $plan->hasQuery() && $plan->consultation === null && $plan->forecast === null) {
+                $review = $this->review($plan, $request, $scope, $reviews, $final);
+
+                if ($review['correction'] !== null) {
+                    $corrections[] = ['raw' => $raw, 'error' => $review['correction']];
+
+                    continue;
+                }
+
+                $plan = $review['plan'];
+            }
+
             if (! $plan->hasQuery()) {
-                return new SqlRun($plan, problems: $problems);
+                return new SqlRun($plan, problems: $problems, reviews: $reviews);
             }
 
             $errors = [];

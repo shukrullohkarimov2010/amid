@@ -29,6 +29,11 @@ interface SemanticCatalog
     public function viewTitle(string $view): string;
 
     /**
+     * Описание представления для человека и для проверки отказов: о чём оно и какие признаки в нём есть.
+     */
+    public function viewDescription(string $view): string;
+
+    /**
      * Колонки представления (для проверки запроса).
      *
      * @return list<string>

@@ -279,5 +279,20 @@
     "вкус": "flavor",
     "тара": "packaging",
     "процент в названии": "percentage in the name",
-    "Выделено из названия товара (отдельных полей в данных нет): :list.": "Taken from the product name (the data have no separate fields): :list."
+    "Выделено из названия товара (отдельных полей в данных нет): :list.": "Taken from the product name (the data have no separate fields): :list.",
+    "В данных есть: :list.": "The data contain: :list.",
+    "Продажи — с :first по :last.": "Sales — from :first to :last.",
+    "Покажи выручку по магазинам за :month": "Show revenue by store for :month",
+    "Покажи топ-10 товаров по выручке за :month": "Show the top 10 products by revenue for :month",
+    "Покажи число чеков и средний чек по магазинам за :month": "Show the number of receipts and the average receipt by store for :month",
+    "Покажи закупки по поставщикам за :month": "Show purchases by supplier for :month",
+    "Покажи остатки по категориям": "Show stock by category",
+    "Чего не хватает в магазинах по запасу в днях?": "What is running short in the stores by days of supply?",
+    "Покажи списания по категориям за :month": "Show write-offs by category for :month",
+    "Покажи возвраты поставщикам за :month": "Show supplier returns for :month",
+    "Покажи возвраты покупателей за :month": "Show customer returns for :month",
+    "Покажи оплаты картами по магазинам за :month": "Show card payments by store for :month",
+    "Покажи перемещения между магазинами за :month": "Show transfers between stores for :month",
+    "Покажи последние цены продажи товаров категории": "Show the latest sale prices of products in a category",
+    "Вопрос допускал несколько вариантов, они дают почти одинаковые числа: показан первый — «:option».": "The question allowed several options, they give almost the same numbers: the first one is shown — «:option»."
 }

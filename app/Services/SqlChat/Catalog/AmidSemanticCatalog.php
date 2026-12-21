@@ -90,6 +90,11 @@ final class AmidSemanticCatalog implements SemanticCatalog
         return isset($this->views[$view]) ? $this->views[$view]->title() : $view;
     }
 
+    public function viewDescription(string $view): string
+    {
+        return isset($this->views[$view]) ? $this->views[$view]->description() : '';
+    }
+
     public function columnsOf(string $view): array
     {
         return isset($this->views[$view]) ? $this->views[$view]->columnNames() : [];

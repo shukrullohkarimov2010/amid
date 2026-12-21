@@ -15,6 +15,7 @@ final readonly class SqlRun
     /**
      * @param  list<string>  $diagnostics  факты о пустом или нулевом результате
      * @param  array{start: string, end: string, last: string}|null  $absent  запрошенное окно целиком за последним загруженным днём
+     * @param  list<string>  $reviews  проверки отказа и уточнения кодом, которые сработали (для журнала пробелов)
      * @param  list<array{kind: string, error: string, sql?: string}>  $problems  что возвращалось модели на исправление (и, для журнала, сам запрос)
      * @param  list<string>  $dropped  условия, которые код снял с запроса (слово формы, незаземлённое слово), с причиной — первой строкой ответа
      * @param  list<string>  $probes  оговорки, посчитанные кодом вторым запросом (доля выручки без себестоимости и т. п.)
@@ -39,6 +40,7 @@ final readonly class SqlRun
         public array $notes = [],
         public array $missingDimensions = [],
         public ?string $joinFailure = null,
+        public array $reviews = [],
     ) {}
 
     public function hasResult(): bool

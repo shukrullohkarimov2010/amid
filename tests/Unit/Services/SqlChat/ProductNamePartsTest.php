@@ -111,3 +111,18 @@ function recordingProbeExecutor(array $results): SqlExecutor
         }
     };
 }
+
+it('counts the coverage without the models own condition on the attribute, which would make it always complete', function (): void {
+    $sql = "SELECT p.brand AS brand_name, round(sum(s.revenue), 2) AS total_revenue FROM sales AS s INNER JOIN products AS p ON s.sku = p.sku WHERE s.date >= '2026-11-01' AND s.category IN ('Колы') AND p.brand_known = 1 GROUP BY p.brand ORDER BY total_revenue DESC LIMIT 5";
+    $validated = app(SqlValidator::class)->validate($sql);
+    $row = FakeSqlExecutor::result(['names_total', 'value_total', 'names_known_0', 'value_known_0'], ['UInt64', 'Float64', 'UInt64', 'Float64'], [['names_total' => 50, 'value_total' => 1000, 'names_known_0' => 45, 'value_known_0' => 900]]);
+    $executor = recordingProbeExecutor([$row]);
+    $plan = new SqlPlan('Бренды.', $sql, null, [], [], [], null, null);
+    $result = new SqlResult(['brand_name'], ['String'], [['brand_name' => 'Fanta']], 0.1, false);
+
+    $notes = (new AttributeCoverage(app(SqlValidator::class), $executor))->notes($plan, $validated, $result, null, 'ru');
+
+    expect($notes[0])->toContain('определён у 45 из 50')
+        ->and($executor->seen[0])->toContain("s.category IN ( 'Колы' )", "s.date >= '2026-11-01'")
+        ->and(substr($executor->seen[0], (int) strpos($executor->seen[0], 'WHERE')))->not->toContain('p.brand_known');
+});
