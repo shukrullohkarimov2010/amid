@@ -31,6 +31,7 @@ final class SqlRunLoop
         private readonly ?CostProbe $costProbe = null,
         private readonly ?FilterProbes $probes = null,
         private readonly ?JoinCheck $joinCheck = null,
+        private readonly ?AttributeCoverage $attributes = null,
     ) {}
 
     /**
@@ -202,7 +203,7 @@ final class SqlRunLoop
                             dropped: $dropped,
                             probes: $this->costProbe?->probe($plan, $validated, $scope, $request->language) ?? [],
                             totalRows: $this->totalRows($validated, $result, $scope),
-                            notes: $this->probes?->notes($plan, $validated, $result, $scope, $request->language) ?? [],
+                            notes: [...($this->probes?->notes($plan, $validated, $result, $scope, $request->language) ?? []), ...($this->attributes?->notes($plan, $validated, $result, $scope, $request->language) ?? [])],
                         );
                     }
                 }

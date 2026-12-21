@@ -39,6 +39,7 @@ return [
         'max_rows_in_join' => (int) env('SQLCHAT_MAX_ROWS_IN_JOIN', 30000000),
         'max_bytes_in_join' => (int) env('SQLCHAT_MAX_BYTES_IN_JOIN', 2147483648),
         'join_overflow_mode' => 'throw',
+        'join_use_nulls' => 1,
         'max_rows_to_read' => (int) env('SQLCHAT_MAX_ROWS_TO_READ', 800000000),
         'max_ast_elements' => 20000,
     ],

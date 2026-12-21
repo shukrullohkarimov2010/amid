@@ -41,6 +41,7 @@ use App\Services\RAG\RAGService;
 use App\Services\Security\DataLeakPreventionLayer;
 use App\Services\Security\LeakDetector;
 use App\Services\Security\LeakLogger;
+use App\Services\SqlChat\AttributeCoverage;
 use App\Services\SqlChat\Catalog\AmidSemanticCatalog;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\Contracts\SqlExecutor;
@@ -112,6 +113,7 @@ final class AIServiceProvider extends ServiceProvider
             $app->make(CostProbe::class),
             $app->make(FilterProbes::class),
             $app->make(JoinCheck::class),
+            $app->make(AttributeCoverage::class),
         ));
 
         // Bind LLM Driver

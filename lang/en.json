@@ -268,5 +268,16 @@
     "За :label фактических данных ещё нет. Данные загружены по :last. Для оценки будущих продаж попросите прогноз.": "There are no actual data for :label yet. Data are loaded up to :last. Ask for a forecast to estimate future sales.",
     "Покажи то же самое за :offer": "Show the same for :offer",
     "Не использовал слово :words как название товара: это слово формы упаковки или общее слово, поэтому отбор по нему снят.": "I did not use the word :words as a product name: it is a packaging-form or generic word, so the filter on it was removed.",
-    "Условие по слову :words убрано: с ним в данных ничего не нашлось, а самого слова нет в вашем вопросе как названия. Показан результат без этого условия.": "The condition on the word :words was removed: nothing was found with it, and the word is not in your question as a name. The result is shown without this condition."
+    "Условие по слову :words убрано: с ним в данных ничего не нашлось, а самого слова нет в вашем вопросе как названия. Показан результат без этого условия.": "The condition on the word :words was removed: nothing was found with it, and the word is not in your question as a name. The result is shown without this condition.",
+    "Признак «:attribute» определён у :known из :total наименований (:percent %); на них приходится :share % :measure.": "The «:attribute» feature was determined for :known of :total product names (:percent %); they account for :share % of :measure.",
+    "выручки": "revenue",
+    "суммы закупок": "purchase amount",
+    "Признак «:attribute» определён у :known из :total наименований (:percent %).": "The «:attribute» feature was determined for :known of :total product names (:percent %).",
+    "бренд": "brand",
+    "объём": "volume",
+    "вес": "weight",
+    "вкус": "flavor",
+    "тара": "packaging",
+    "процент в названии": "percentage in the name",
+    "Выделено из названия товара (отдельных полей в данных нет): :list.": "Taken from the product name (the data have no separate fields): :list."
 }

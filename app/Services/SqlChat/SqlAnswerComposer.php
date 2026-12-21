@@ -186,6 +186,15 @@ final class SqlAnswerComposer
             $leads[] = $plan->lead;
         }
 
+        // Признак из названия товара — вывод по правилам, а не поле данных: это первая строка ответа.
+        $derived = $run->validated === null ? [] : AttributeCoverage::attributesUsed($run->validated);
+
+        if ($derived !== []) {
+            array_unshift($leads, __('Выделено из названия товара (отдельных полей в данных нет): :list.', [
+                'list' => implode(', ', array_map(static fn (string $attribute): string => AttributeCoverage::label($attribute, $language), $derived)),
+            ], $language));
+        }
+
         return array_values(array_unique($leads));
     }
 

@@ -60,7 +60,7 @@ final class ProductAttributeExtractor
      *
      * @var array<string, list<string>>
      */
-    private const PACK_TERMS = [
+    public const PACK_TERMS = [
         'ж/б (жестяная банка)' => ['ж/б', 'жб', 'жестяная'],
         'стекло' => ['стекло', 'стеклянная', 'с/б'],
         'ПЭТ' => ['пэт', 'пластик', ' п/б', 'пл/б'],
@@ -90,7 +90,7 @@ final class ProductAttributeExtractor
      *
      * @var array<string, list<string>>
      */
-    private const FLAVOUR_TERMS = [
+    public const FLAVOUR_TERMS = [
         'яблоко' => ['яблоч', 'яблок'],
         'апельсин' => ['апельсин'],
         'мультифрукт' => ['мультифрукт'],
@@ -233,9 +233,16 @@ final class ProductAttributeExtractor
         $span = [];
         $sized = false;
 
-        foreach (array_slice($tokens, 1) as $token) {
+        $rest = array_slice($tokens, 1);
+
+        foreach ($rest as $position => $token) {
             if (preg_match('/^\d/u', $token) === 1) {
                 $sized = true;
+
+                // «Ширин 33 5л»: число из одного-трёх знаков, за которым сразу размер, — часть названия марки.
+                if (preg_match('/^\d{1,3}$/u', $token) === 1 && preg_match('/^\d+(?:[.,]\d+)?[^\d.,]+/u', $rest[$position + 1] ?? '') === 1) {
+                    $span[] = $token;
+                }
 
                 break;
             }
