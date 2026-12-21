@@ -45,10 +45,14 @@ use App\Services\SqlChat\Catalog\AmidSemanticCatalog;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\Contracts\SqlExecutor;
 use App\Services\SqlChat\Contracts\SqlValidator;
+use App\Services\SqlChat\CostProbe;
 use App\Services\SqlChat\DiagnosesEmptyResults;
 use App\Services\SqlChat\Diagnostics\EmptyResultDiagnostics;
+use App\Services\SqlChat\FilterProbes;
 use App\Services\SqlChat\Safety\ClickHouseSqlExecutor;
 use App\Services\SqlChat\Safety\ClickHouseSqlValidator;
+use App\Services\SqlChat\SqlPlanner;
+use App\Services\SqlChat\SqlRunLoop;
 use App\Services\Tools\AbcXyzAnalysisTool;
 use App\Services\Tools\AnomalyDetectionTool;
 use App\Services\Tools\AttributeAnalysisTool;
@@ -97,6 +101,16 @@ final class AIServiceProvider extends ServiceProvider
         $this->app->bind(SqlValidator::class, ClickHouseSqlValidator::class);
         $this->app->bind(SqlExecutor::class, ClickHouseSqlExecutor::class);
         $this->app->bind(DiagnosesEmptyResults::class, EmptyResultDiagnostics::class);
+        // Необязательные зависимости контейнер не подставляет сам: цикл ответа получает диагностику и зонд оговорки явно.
+        $this->app->bind(SqlRunLoop::class, static fn ($app): SqlRunLoop => new SqlRunLoop(
+            $app->make(SqlPlanner::class),
+            $app->make(SqlValidator::class),
+            $app->make(SqlExecutor::class),
+            $app->make(SemanticCatalog::class),
+            $app->make(DiagnosesEmptyResults::class),
+            $app->make(CostProbe::class),
+            $app->make(FilterProbes::class),
+        ));
 
         // Bind LLM Driver
         // Какая модель отвечает: по умолчанию LLM_DRIVER (ollama, anthropic или openai), а в чате пользователь

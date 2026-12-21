@@ -30,6 +30,7 @@ class AnswerExtractorTest extends TestCase
 
         $this->assertSame(102769917.0246, $extractor->normalizeNumber('102 769 917,0246'));
         $this->assertSame(3.1416, $extractor->normalizeNumber('3,1416'));
+        $this->assertSame(0.062, $extractor->normalizeNumber('0,062'));
 
         // Ровно три цифры остаются разрядами: «1,234» читается как тысяча
         // двести тридцать четыре, и менять это прочтение здесь незачем.

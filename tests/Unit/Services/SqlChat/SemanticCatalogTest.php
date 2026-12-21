@@ -9,6 +9,11 @@ use Tests\TestCase;
 
 uses(TestCase::class);
 
+it('explains differences between accounting sources without technical column names', function (): void {
+    $notes = app(SemanticCatalog::class)->caveatsFor(['stock' => ['quantity'], 'purchases' => ['amount'], 'supplier_receipts' => ['amount']]);
+    expect(implode(' ', $notes))->toContain('накладным', 'остаток')->not->toContain('quantity_real', 'supplier_receipts', '(purchases)');
+});
+
 /**
  * Каталог представлений без витрины: состав, колонки, права роли в определениях, оговорки и единицы.
  */
@@ -72,13 +77,13 @@ it('escapes the allowed values so a name cannot break out of the definition', fu
 it('gives units and currency per view column', function (): void {
     $catalog = app(SemanticCatalog::class);
 
-    expect($catalog->measureInfo('sales', 'revenue'))->toBe(['currency' => 'сомони', 'unit' => null])
-        ->and($catalog->measureInfo('sales', 'quantity_kg'))->toBe(['currency' => null, 'unit' => 'кг'])
-        ->and($catalog->measureInfo('sales', 'quantity_pcs'))->toBe(['currency' => null, 'unit' => 'шт'])
-        ->and($catalog->measureInfo('sales', 'quantity'))->toBe(['currency' => null, 'unit' => null])
-        ->and($catalog->measureInfo('supplier_contracts', 'payment_term_days'))->toBe(['currency' => null, 'unit' => 'дн.'])
-        ->and($catalog->measureInfo('sales', 'nonexistent'))->toBe(['currency' => null, 'unit' => null])
-        ->and($catalog->measureInfo('nonexistent', 'revenue'))->toBe(['currency' => null, 'unit' => null]);
+    expect($catalog->measureInfo('sales', 'revenue'))->toBe(['currency' => 'сомони', 'unit' => null, 'mixed_units' => false])
+        ->and($catalog->measureInfo('sales', 'quantity_kg'))->toBe(['currency' => null, 'unit' => 'кг', 'mixed_units' => false])
+        ->and($catalog->measureInfo('sales', 'quantity_pcs'))->toBe(['currency' => null, 'unit' => 'шт', 'mixed_units' => false])
+        ->and($catalog->measureInfo('sales', 'quantity'))->toBe(['currency' => null, 'unit' => null, 'mixed_units' => true])
+        ->and($catalog->measureInfo('supplier_contracts', 'payment_term_days'))->toBe(['currency' => null, 'unit' => 'дн.', 'mixed_units' => false])
+        ->and($catalog->measureInfo('sales', 'nonexistent'))->toBe(['currency' => null, 'unit' => null, 'mixed_units' => false])
+        ->and($catalog->measureInfo('nonexistent', 'revenue'))->toBe(['currency' => null, 'unit' => null, 'mixed_units' => false]);
 });
 
 it('adds short caveats without numbers for the columns that need them', function (): void {
@@ -90,7 +95,7 @@ it('adds short caveats without numbers for the columns that need them', function
     $debt = $catalog->caveatsFor(['supplier_settlements' => ['debt_delta', 'supplier']]);
     $stock = $catalog->caveatsFor(['stock' => ['quantity', 'value_at_price']]);
 
-    expect(implode(' ', $margin))->toContain('себестоимость не заведена')
+    expect(implode(' ', $margin))->toContain('Себестоимость заведена не во всех строках')
         ->and(implode(' ', $quantity))->toContain('штуках')
         ->and(implode(' ', $grouped))->not->toContain('штуках')
         ->and(implode(' ', $debt))->toContain('Остатка долга на дату в данных нет')->toContain('Амид РЦ')

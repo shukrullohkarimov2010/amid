@@ -35,6 +35,13 @@ class NumericProvenanceCheckerTest extends TestCase
         return [new ToolCall('call_1', 'run_pivot_query', $arguments, $result)];
     }
 
+    public function test_retail_weight_to_the_gram_is_checked_as_a_decimal(): void
+    {
+        $calls = $this->toolCalls(['weight' => 142.156, 'sold' => 0.062]);
+        $this->assertSame([], $this->checker->findUnsourced('Было 142,156 кг, продано 0,062 кг.', $calls));
+        $this->assertSame(['142,156'], $this->checker->findUnsourced('Остаток 142,156 кг', $this->toolCalls(['weight' => 312.5])));
+    }
+
     public function test_it_flags_a_number_that_never_appeared_in_the_data(): void
     {
         $toolCalls = $this->toolCalls([

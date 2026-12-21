@@ -34,7 +34,10 @@ final class FakeSqlValidator implements SqlValidator
         $columns = [];
 
         foreach ($this->views as $view) {
-            $columns[$view] = array_values(array_filter(['revenue', 'margin', 'quantity', 'date'], static fn (string $column): bool => stripos($sql, $column) !== false));
+            $columns[$view] = array_values(array_filter(
+                ['revenue', 'margin', 'cost', 'quantity', 'quantity_pcs', 'quantity_kg', 'date', 'category', 'product_name', 'unit', 'store_number'],
+                static fn (string $column): bool => preg_match('/\b'.$column.'\b/i', $sql) === 1,
+            ));
         }
 
         return new ValidatedSql($sql.' LIMIT 200', $this->views, $columns, 200);

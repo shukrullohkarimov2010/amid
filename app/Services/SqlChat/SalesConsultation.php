@@ -1,0 +1,248 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\SqlChat;
+
+use App\DTO\ToolCall;
+use App\Enums\AnswerStatus;
+use App\Exceptions\DataSourceUnavailableException;
+use App\Services\Analytics\SqlEscaper;
+use App\Services\Authorization\AccessScope;
+use App\Services\SqlChat\Contracts\SemanticCatalog;
+use App\Services\SqlChat\Contracts\SqlExecutor;
+use App\Services\SqlChat\Contracts\SqlValidator;
+use DateTimeImmutable;
+use Illuminate\Support\Facades\Log;
+
+final readonly class SalesConsultation
+{
+    private const RETAIL_ITEM = "positionCaseInsensitiveUTF8(product_name, 'Пакет Амид') = 0 AND positionCaseInsensitiveUTF8(product_name, 'Одноразка') = 0";
+
+    public function __construct(private SqlValidator $validator, private SqlExecutor $executor, private SalesAdviceWidgets $widgets, private SemanticCatalog $catalog) {}
+
+    public function answer(SqlPlanRequest $request, SqlPlan $plan, AccessScope $scope): SqlOutcome
+    {
+        $advice = $plan->consultation;
+        $last = $request->turns[array_key_last($request->turns)] ?? [];
+        $lowest = $advice['scope'] === 'lowest' || (empty($last['selection']) && $advice['goal'] === 'sales'
+            && preg_match('/товар\p{L}*.{0,25}(?:меньше|хуже)\s+всего\s+прода/iu', $request->question));
+        $previous = ! $lowest && $advice['scope'] === 'previous';
+        $selection = $previous ? ($last['selection'] ?? null) : ['rows' => [], 'filters' => []];
+        if ($selection === null || (! $previous && ! $lowest && preg_match('/\b(?:они|их|ним|них|эти(?:х|м|ми)?|этот|этого|этой|those|these|them)\b/iu', $request->question))) {
+            return $this->clarify('Какие именно товары или магазины нужно разобрать? Укажите название или повторите запрос списка, чтобы я сохранил точный отбор.');
+        }
+
+        $selection['filters'] = [...$selection['filters'], ...$plan->filters];
+        if (preg_match('/\bмагазин[аеу]?\s*(?:№|номер|-)?\s*(\d+)\b/iu', $request->question, $match)
+            && ! array_intersect(['store', 'store_number'], array_column($selection['filters'], 'column'))) {
+            return $this->clarify('Не удалось подтвердить отбор по магазину. Уточните номер и название точки.');
+        }
+        try {
+            $conditions = SalesSelection::conditions($selection['filters']);
+            if ($selection['shops_only'] ?? false) {
+                $conditions[] = 'store_number IS NOT NULL';
+            }
+            if ($selection['rows'] !== []) {
+                $conditions[] = SalesSelection::rowCondition($selection['rows']);
+            }
+        } catch (PlanFormatException) {
+            return $this->clarify('Уточните название товара, категории или номер магазина.');
+        }
+        $filter = $conditions === [] ? '' : ' AND '.implode(' AND ', $conditions);
+        $window = $request->windows['sales'] ?? [];
+        if (empty($window['last_date'])) {
+            return $this->clarify('Не удалось проверить период загрузки продаж. Повторите вопрос после обновления данных.');
+        }
+        $through = min(SqlPeriod::shift($request->today, -1), SqlPeriod::shift($window['last_date'], ($window['last_day_complete'] ?? true) ? 0 : -1));
+        $period = $request->periodOverride ?? ($plan->periodAssumed ? null : $plan->period) ?? ($previous ? ($last['period'] ?? null) : null);
+        $first = $window['first_date'] ?? null;
+        $start = max($period['start'] ?? SqlPeriod::shift($through, -27), $first ?? '');
+        $end = min($period['end'] ?? $through, $through);
+        if ($start > $end) {
+            return $this->clarify('В этом периоде нет полностью загруженных дней продаж. За какой другой период провести проверку?');
+        }
+        $days = (new DateTimeImmutable($start))->diff(new DateTimeImmutable($end))->days + 1;
+        $shift = (int) ceil($days / 7) * 7;
+        $baseline = SqlPeriod::shift($start, -$shift);
+        $compare = $first !== null && $baseline >= $first;
+        $baseEnd = SqlPeriod::shift($end, -$shift);
+        $dates = "date >= '{$start}' AND date <= '{$end}'";
+        $range = $compare ? "(({$dates}) OR (date >= '{$baseline}' AND date <= '{$baseEnd}'))" : $dates;
+        $queries = [];
+        foreach ($plan->filters as $condition) {
+            if ($condition['column'] === 'category' && strtolower($condition['op']) === 'contains') {
+                $categories = $this->read("SELECT category FROM sales WHERE day_complete = 1 AND {$dates}{$filter} GROUP BY category ORDER BY category LIMIT 5", $scope, $queries);
+                if ($categories === null || count($categories) > 1) {
+                    $names = array_column($categories ?? [], 'category');
+                    $examples = $names ? ' Среди совпадений есть «'.implode('», «', $names).'».' : '';
+
+                    return $this->clarify('Уточните категорию или название товара, чтобы не смешать разные группы.'.$examples);
+                }
+            }
+        }
+        $products = [];
+        if ($lowest) {
+            $limit = preg_match('/\b(?:топ[- ]*)?(\d+)\s+товар/iu', $request->question, $requested) ? (int) $requested[1] : 20;
+            if ($limit < 1 || $limit > 100 || preg_match('/\b(?:по количеству|полный список|все товары)\b/iu', $request->question)) {
+                return $this->clarify('Для консультации уточните ограниченный список товаров по выручке или сначала запросите нужный рейтинг.');
+            }
+            $products = $this->productSales($dates, $filter, $limit, $scope, $queries);
+            if (! $products || array_filter($products, static fn (array $row): bool => empty($row['unit']) || empty($row['product_name']))) {
+                return $this->clarify('Не удалось подтвердить список товаров с продажами. Уточните период и магазин.');
+            }
+            $selection['rows'] = array_map(static fn (array $row): array => ['product_name' => $row['product_name'], 'unit' => $row['unit']], $products);
+            $filter .= ' AND '.SalesSelection::rowCondition($selection['rows']);
+        }
+        $where = "day_complete = 1 AND {$range}".$filter;
+        $goal = $advice['goal'];
+
+        $totals = "SELECT if(date >= '{$start}', 1, 0) AS current_window, uniqExact(document_id) AS receipts,
+            uniqExact(store) AS locations, uniqExact(sku) AS items, uniqExact(product_name) AS names_count,
+            round(sum(revenue), 2) AS turnover, round(sum(revenue) / nullIf(uniqExact(document_id), 0), 2) AS per_receipt,
+            round(sum(quantity_pcs), 3) AS pieces, round(sum(quantity_kg), 3) AS weight,
+            countIf(unit IS NULL) AS unknown_units, countIf(cost_known = 0) AS missing_cost,
+            count() AS sales_lines, round(sum(margin_known), 2) AS known_profit
+            FROM sales WHERE {$where} GROUP BY current_window ORDER BY current_window DESC";
+        $summary = $this->read($totals, $scope, $queries);
+        if ($summary === null) {
+            return $this->clarify('Не удалось проверить продажи по всему отбору. Попробуйте меньший список или более короткий период.');
+        }
+        $current = (int) ($summary[0]['current_window'] ?? 0) === 1 ? $summary[0] : null;
+        $before = $compare && isset($summary[1]) ? $summary[1] : null;
+        $stock = $this->read("SELECT sku, product_name, store, unit, as_of, sales_through,
+            round(available_real, 3) AS available, days_without_sales, is_shortage, round(days_of_supply, 1) AS supply,
+            row_number() OVER (PARTITION BY is_shortage ORDER BY value_at_cost DESC NULLS LAST, days_without_sales DESC, sku, store) AS priority_rank
+            FROM stock_coverage WHERE store_number IS NOT NULL AND unit IS NOT NULL AND as_of IS NOT NULL
+            AND (is_shortage = 1 OR (available_real > 0 AND days_without_sales >= 30)){$filter}
+            QUALIFY priority_rank <= 2 ORDER BY is_shortage DESC, priority_rank", $scope, $queries);
+
+        if ($current === null && ! $stock) {
+            return $this->clarify('По этому отбору не нашёл продаж за полные дни и не подтвердил проблему с запасом. Уточните товар, магазин или период.');
+        }
+        $spot = null;
+        $pair = null;
+        if ($current !== null) {
+            $order = match ($goal) {
+                'margin' => 'unpriced_revenue DESC, profit_amount ASC',
+                'price', 'basket' => 'receipt_count DESC',
+                default => $before ? 'lost_revenue DESC, receipt_count DESC' : 'receipt_count DESC',
+            };
+            $retail = self::RETAIL_ITEM;
+            $eligible = $goal === 'basket' ? " AND {$retail}" : '';
+            $having = $goal === 'sales' && $before ? '' : 'HAVING receipt_count > 0';
+            $detail = $this->read("SELECT store, sku, product_name, unit,
+                uniqExactIf(document_id, date >= '{$start}') AS receipt_count,
+                round(sumIf(revenue, date >= '{$start}'), 2) AS amount_now,
+                round(sumIf(revenue, date < '{$start}'), 2) AS amount_before,
+                round(amount_before - amount_now, 2) AS lost_revenue,
+                round(sumIf(revenue, date >= '{$start}' AND cost_known = 0), 2) AS unpriced_revenue,
+                round(sumIf(margin_known, date >= '{$start}'), 2) AS profit_amount,
+                round(amount_now / nullIf(sumIf(quantity, date >= '{$start}'), 0), 2) AS price_now,
+                round(amount_before / nullIf(sumIf(quantity, date < '{$start}'), 0), 2) AS price_before
+                FROM sales WHERE {$where}{$eligible} GROUP BY store, sku, product_name, unit
+                {$having} ORDER BY {$order}, sku, store LIMIT 1", $scope, $queries);
+            $spot = $detail[0] ?? null;
+            if (in_array($goal, ['sales', 'basket'], true) && ($spot['receipt_count'] ?? 0) >= 30
+                && ! preg_match('/пакет амид|одноразка/iu', $spot['product_name'])) {
+                $shop = SqlEscaper::literal($spot['store']);
+                $sku = SqlEscaper::literal($spot['sku']);
+                $item = SqlEscaper::literal($spot['product_name']);
+                $inShop = "day_complete = 1 AND {$dates} AND store = {$shop}";
+                $unit = $spot['unit'] === null ? 'unit IS NULL' : 'unit = '.SqlEscaper::literal($spot['unit']);
+                $shopTotal = $this->read("SELECT uniqExact(document_id) AS shop_checks FROM sales WHERE {$inShop}", $scope, $queries);
+                $all = (int) ($shopTotal[0]['shop_checks'] ?? 0);
+                $with = (int) $spot['receipt_count'];
+                if ($all - $with >= 30) {
+                    $pairs = $this->read("SELECT product_name, uniqExact(document_id) AS companion_checks,
+                        uniqExactIf(document_id, document_id IN
+                        (SELECT document_id FROM sales WHERE {$inShop} AND sku = {$sku} AND product_name = {$item} AND {$unit}{$filter})) AS together
+                        FROM sales WHERE {$inShop} AND sku != {$sku} AND product_name != {$item} AND {$retail}
+                        GROUP BY product_name HAVING together >= 10 AND together * {$all} > companion_checks * {$with}
+                        ORDER BY together DESC, product_name LIMIT 1", $scope, $queries);
+                    if (isset($pairs[0])) {
+                        $pair = $pairs[0] + [
+                            'with_pct' => round(100 * $pairs[0]['together'] / $with, 2),
+                            'without_pct' => round(100 * ($pairs[0]['companion_checks'] - $pairs[0]['together']) / ($all - $with), 2),
+                            'shop_checks' => $all,
+                        ];
+                    }
+                }
+            }
+        }
+
+        if ($current !== null && $previous && array_intersect(['product_name', 'sku'], array_keys($selection['rows'][0] ?? []))) {
+            $products = $this->productSales($dates, $filter, 100, $scope, $queries);
+        }
+        $periodText = SqlValueFormat::rangeText($start, $end, $request->language);
+        $facts = [
+            'products' => $products,
+            'goal' => $goal, 'period_text' => $periodText, 'selected_rows' => count($selection['rows']),
+            'clipped' => $period !== null && ($start !== $period['start'] || $end !== $period['end']),
+            'comparison_text' => $before ? SqlValueFormat::rangeText($baseline, $baseEnd, $request->language) : null,
+            'current' => $current, 'previous' => $before, 'stock' => $stock, 'spot' => $spot,
+            'pair' => $pair, 'test_days' => 14, 'demand_days' => 30,
+        ];
+        $report = new SalesAdviceReport($request->language);
+        $labels = $report->labels($selection);
+        if ($lowest) {
+            $labels[0] = 'позиций с наименьшей выручкой — '.count($products).' (только с продажами)';
+        }
+        $interval = ['start' => $start, 'end' => $end, 'named' => null];
+        $views = $stock === null ? ['sales'] : ['sales', 'stock_coverage'];
+        $data = [
+            'rows' => $summary, 'row_count' => count($summary), 'total_rows' => count($summary),
+            'columns' => array_keys($summary[0] ?? []), 'truncated' => false, 'views' => $views,
+            'view_titles' => array_map($this->catalog->viewTitle(...), $views),
+            'period' => $interval, 'period_text' => $periodText, 'filters_text' => $labels, 'currency' => 'сомони',
+            'data_last_available_date' => $window['last_date'], 'partial_last_day' => false,
+            'consultation' => $facts, 'consultation_selection' => $selection,
+            'answer_appendix' => "**Как получено.** Проверены полные дни продаж. Снимок запасов относится к дате последней выгрузки.\n\n"
+                .implode("\n\n", array_map(static fn (string $sql): string => "```sqlquery\n{$sql}\n```", $queries)),
+        ];
+        $call = new ToolCall(
+            id: 'sql_'.bin2hex(random_bytes(4)), name: 'sql_query',
+            arguments: ['question' => $request->question, 'filters' => $selection['filters']],
+            result: ['success' => true, 'data' => $data],
+        );
+        $turn = ['question' => $request->question, 'interpretation' => $plan->interpretation, 'sql' => $totals, 'period' => $interval];
+
+        return new SqlOutcome(SqlOutcome::ANSWER, $report->compose($facts, $labels), AnswerStatus::Ok,
+            toolCalls: [$call], widgets: $this->widgets->build($facts), extra: ['engine' => 'sql', 'interpretation' => $plan->interpretation, 'sql_turn' => $turn]);
+    }
+
+    /**
+     * @param  list<string>  $queries
+     * @return list<array<string,scalar|null>>
+     */
+    private function productSales(string $dates, string $filter, int $limit, AccessScope $scope, array &$queries): array
+    {
+        return $this->read("SELECT product_name, unit, round(sum(quantity), 3) AS sold, round(sum(revenue), 2) AS turnover
+            FROM sales WHERE day_complete = 1 AND {$dates}{$filter}
+            GROUP BY product_name, unit ORDER BY turnover, product_name, unit LIMIT {$limit}", $scope, $queries) ?? [];
+    }
+
+    /**
+     * @param  list<string>  $queries
+     * @return list<array<string,scalar|null>>|null
+     */
+    private function read(string $sql, AccessScope $scope, array &$queries): ?array
+    {
+        try {
+            $statement = $this->validator->validate($sql);
+            $result = $this->executor->run($statement, $scope);
+            $queries[] = $statement->sql;
+
+            return $result->rows;
+        } catch (UnsafeSqlException|SqlExecutionException|DataSourceUnavailableException $e) {
+            Log::warning('Не удалась проверка при консультации по продажам', ['error' => $e->getMessage()]);
+
+            return null;
+        }
+    }
+
+    private function clarify(string $text): SqlOutcome
+    {
+        return new SqlOutcome(SqlOutcome::DIALOGUE, $text, AnswerStatus::NeedsClarification, extra: ['engine' => 'sql']);
+    }
+}

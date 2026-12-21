@@ -50,12 +50,16 @@ final class ColumnMeanings
             $currency = $kind === ColumnMeaning::MONEY ? ($info['currency'] ?? (string) config('chat.sql.currency', 'сомони')) : null;
             $unit = $kind === ColumnMeaning::QUANTITY || $kind === ColumnMeaning::COUNT ? ($info['unit'] ?? null) : null;
 
+            // Количество без единицы показывается итогом, только если результат разложен по единицам (есть колонка unit).
+            $mixed = $numeric && ($info['mixed_units'] ?? false) === true && array_filter($result->columns, static fn (string $column): bool => preg_match('/(?:^|_)unit(?:_|$)/i', $column) === 1) === [];
+
             $meanings[$name] = new ColumnMeaning(
                 name: $name,
                 title: $this->titleOf($name, $plain['title'] ?? null),
                 kind: $kind,
                 currency: $currency,
                 unit: $unit,
+                mixedUnits: $mixed,
             );
         }
 
@@ -63,7 +67,7 @@ final class ColumnMeanings
     }
 
     /**
-     * @return array{currency: string|null, unit: string|null}|null
+     * @return array{currency: string|null, unit: string|null, mixed_units?: bool}|null
      */
     private function catalogInfo(string $name, ?string $source, ValidatedSql $sql): ?array
     {
@@ -141,6 +145,6 @@ final class ColumnMeanings
             return $declared;
         }
 
-        return Measures::title($name);
+        return $name === 'matches_total' ? 'Всего найдено' : Measures::title($name);
     }
 }

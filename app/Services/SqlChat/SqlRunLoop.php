@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\SqlChat;
 
+use App\Exceptions\DataSourceUnavailableException;
 use App\Services\Authorization\AccessScope;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\Contracts\SqlExecutor;
@@ -27,6 +28,8 @@ final class SqlRunLoop
         private readonly SqlExecutor $executor,
         private readonly SemanticCatalog $catalog,
         private readonly ?DiagnosesEmptyResults $diagnostics = null,
+        private readonly ?CostProbe $costProbe = null,
+        private readonly ?FilterProbes $probes = null,
     ) {}
 
     /**
@@ -39,16 +42,26 @@ final class SqlRunLoop
         $problems = [];
         $plan = null;
         $lastError = null;
+        $pendingFilters = [];
+        $savedPlan = SalesSelection::quantityPlan($request);
+        if ($savedPlan !== null) {
+            $maxFixes = 0;
+        }
 
         for ($attempt = 0; $attempt <= $maxFixes; $attempt++) {
             $final = $attempt === $maxFixes;
 
             yield ['id' => 'plan', 'title' => $attempt === 0 ? 'Составляю запрос к данным' : 'Исправляю запрос', 'status' => 'running'];
 
-            $raw = $this->planner->raw($request, $corrections);
+            $raw = $savedPlan === null ? $this->planner->raw($request, $corrections) : '';
 
             try {
-                $plan = SqlPlanner::parse($raw);
+                $plan = $savedPlan ?? SalesSelection::boundRanking(SqlPlanner::parse($raw), $request->question);
+                if ($attempt === 0 && ! $final && $plan->consultation === null && $plan->clarification === null && $plan->forecast === null
+                    && preg_match('/\b(?:как|посоветуй\p{L}*|что\s+(?:сделать|делать)|рекомендаци\p{L}*)\b.{0,85}\b(?:прода\p{L}*|выруч\p{L}*|марж\p{L}*|средн\p{L}*\s+чек\p{L}*)\b/iu', $request->question)
+                    && preg_match('/\b(?:лучше|рост\p{L}*|увелич\p{L}*|поднять|повыс\p{L}*|улучш\p{L}*|нараст\p{L}*)\b/iu', $request->question)) {
+                    throw new PlanFormatException('Если просят совет, как улучшить продажи, верни consultation. Для ссылки на прошлый список нужен scope=previous. Если спрашивают только о фактах, повтори исходный план.');
+                }
                 if ($plan->forecast === null && $plan->clarification === null && $attempt === 0 && ! $final
                     && preg_match('/\b(?:прогноз\p{L}*|спрогноз\p{L}*|forecast\w*)\b/iu', $request->question)
                     && ($plan->hasQuery() || ($plan->refusal['kind'] ?? null) === SqlPlan::REFUSAL_FORECAST)) {
@@ -79,12 +92,58 @@ final class SqlRunLoop
 
             $periodError = SqlPeriod::mismatch($plan, $request->periodOverride);
 
+            if (SqlClauses::ranksDifferentUnitsTogether((string) $plan->sql)) {
+                $errors[] = ['kind' => 'units', 'error' => 'В одном рейтинге количества смешаны кг и шт. Для общего рейтинга без указанной метрики упорядочи по сумме выручки. Если человек попросил количество, используй row_number() OVER (PARTITION BY unit ORDER BY sum(quantity) ...) и QUALIFY, без общего LIMIT.'];
+            }
+
             if ($periodError !== null) {
                 if ($final && ! $periodError['hard']) {
                     $plan = $plan->withPeriod(SqlPeriod::derivedFrom((string) $plan->sql));
                 } else {
                     $errors[] = ['kind' => 'period', 'error' => $periodError['message']];
                 }
+            }
+
+            $dropped = [];
+            $unresolved = [];
+
+            if ($errors === [] && $validated !== null) {
+                $grounded = $this->ground($plan, $request, $final);
+                $plan = $grounded['plan'];
+                $dropped = $grounded['dropped'];
+                $unresolved = $grounded['unresolved'];
+                array_push($errors, ...$grounded['errors']);
+
+                if ($grounded['changed'] && $errors === [] && $unresolved === []) {
+                    try {
+                        $validated = $this->validator->validate((string) $plan->sql);
+                    } catch (UnsafeSqlException $e) {
+                        $errors[] = ['kind' => 'validation', 'error' => $e->getMessage()];
+                    }
+                }
+            }
+
+            if ($errors === [] && $unresolved !== []) {
+                return new SqlRun($plan, $validated, problems: $problems, unresolved: $unresolved);
+            }
+
+            // Реестр условий: условие вопроса из filters либо есть в выполненном SQL, либо честно «такого разреза нет».
+            $unapplied = $errors === [] && $validated !== null ? $this->unappliedFilters($plan, $validated, $pendingFilters) : [];
+
+            if ($unapplied !== []) {
+                $pendingFilters = array_column($unapplied, 'column');
+                if ($final) {
+                    return new SqlRun($plan, $validated, problems: $problems, missingDimensions: $unapplied);
+                }
+
+                $names = implode(', ', array_map(static fn (array $item): string => '«'.$item['column'].'»', $unapplied));
+                $errors[] = ['kind' => 'filters', 'error' => "В filters названы условия {$names}, но в SQL их нет"
+                    .(array_filter($unapplied, static fn (array $item): bool => ! $item['exists']) === [] ? '' : ', а колонки для них нет в представлениях')
+                    .'. Не подменяй условие общим итогом: примени его в WHERE по подходящей колонке; если такого разреза в данных нет — верни refusal kind=no_data и назови, что в данных есть вместо него.'];
+            }
+
+            if ($errors === [] && $validated !== null && ($partsError = $this->partsError($plan, $request->question, null)) !== null) {
+                $errors[] = ['kind' => 'parts', 'error' => $partsError];
             }
 
             if ($errors === [] && $validated !== null) {
@@ -94,7 +153,7 @@ final class SqlRunLoop
                 $absent = $this->absentWindow($plan, $validated);
 
                 if ($absent !== null) {
-                    return new SqlRun($plan, $validated, absent: $absent, problems: $problems);
+                    return new SqlRun($plan, $validated, absent: $absent, problems: $problems, dropped: $dropped);
                 }
 
                 yield ['id' => 'fetch', 'title' => 'Выполняю запрос', 'status' => 'running'];
@@ -110,7 +169,30 @@ final class SqlRunLoop
                 if ($result !== null) {
                     yield ['id' => 'fetch', 'title' => 'Данные получены', 'status' => 'done'];
 
-                    return new SqlRun($plan, $validated, $result, $this->diagnose($validated, $result, $scope), problems: $problems);
+                    if ($result->isEmpty() || self::isZero($result)) {
+                        $retry = $this->retryWithoutForeignWords($plan, $request, $scope);
+
+                        if ($retry !== null) {
+                            [$plan, $validated, $result, $note] = $retry;
+                            $dropped[] = $note;
+                        }
+                    }
+
+                    if (($partsError = $this->partsError($plan, $request->question, $result)) !== null) {
+                        $errors[] = ['kind' => 'parts', 'error' => $partsError];
+                    } else {
+                        return new SqlRun(
+                            $plan,
+                            $validated,
+                            $result,
+                            $this->diagnose($validated, $result, $scope),
+                            problems: $problems,
+                            dropped: $dropped,
+                            probes: $this->costProbe?->probe($plan, $validated, $scope, $request->language) ?? [],
+                            totalRows: $this->totalRows($validated, $result, $scope),
+                            notes: $this->probes?->notes($plan, $validated, $result, $scope, $request->language) ?? [],
+                        );
+                    }
                 }
             }
 
@@ -120,6 +202,244 @@ final class SqlRunLoop
         }
 
         return new SqlRun($plan ?? new SqlPlan('', null, null, [], [], [], null, null), failure: $lastError ?? 'ответ модели не принят', problems: $problems);
+    }
+
+    /**
+     * Заземление отборов по названиям (`NameFilters`): слово формы («банка») снимается с запроса с пояснением, обрезок слова
+     * вопроса («карт» из «картам») возвращается модели, а если исправлений не осталось — вопрос уходит человеку.
+     *
+     * @return array{plan: SqlPlan, errors: list<array{kind: string, error: string}>, dropped: list<string>, unresolved: list<string>, changed: bool}
+     */
+    private function ground(SqlPlan $plan, SqlPlanRequest $request, bool $final): array
+    {
+        $result = ['plan' => $plan, 'errors' => [], 'dropped' => [], 'unresolved' => [], 'changed' => false];
+        $findings = NameFilters::assess((string) $plan->sql, $request->question, $request->candidates);
+        $remove = [];
+
+        foreach ($findings as $finding) {
+            $cuts = array_column(array_filter($finding['bad'], static fn (array $bad): bool => $bad['kind'] === 'cut'), 'word');
+            $forms = array_column(array_filter($finding['bad'], static fn (array $bad): bool => $bad['kind'] === 'form'), 'word');
+
+            if ($cuts !== []) {
+                $words = '«'.implode('», «', $cuts).'»';
+
+                if ($final) {
+                    array_push($result['unresolved'], ...$cuts);
+                } else {
+                    $result['errors'][] = ['kind' => 'grounding', 'error' => "Слово {$words} в условии по названию ({$finding['condition']}) — обрезок слова из вопроса, а не название товара: такой отбор находит посторонние товары. "
+                        .'Если речь о дисконтных или платёжных картах — используй представления discount_card_sales и card_payments; если о товаре — ищи целое слово как оно записано в справочнике; если неясно, что имеется в виду, верни clarification.'];
+                }
+
+                continue;
+            }
+
+            if ($forms !== [] && $finding['strong'] === [] && $finding['weak'] === [] && count($forms) === count($finding['bad'])) {
+                $remove[$finding['index']] = '«'.implode('», «', $forms).'»';
+
+                continue;
+            }
+
+            if ($forms !== []) {
+                $result['errors'][] = ['kind' => 'grounding', 'error' => 'Слово '.'«'.implode('», «', $forms)."» в условии ({$finding['condition']}) — слово формы или общее слово, а не название товара: не ищи его подстрокой в названии. Оставь только слова, которые называют товар, категорию или магазин."];
+            }
+        }
+
+        if ($remove !== [] && $result['errors'] === [] && $result['unresolved'] === []) {
+            $sql = (string) $plan->sql;
+            krsort($remove);
+
+            foreach ($remove as $index => $words) {
+                $without = SqlClauses::withoutCondition($sql, (int) $index);
+
+                if ($without === null) {
+                    $result['errors'][] = ['kind' => 'grounding', 'error' => "Слово {$words} в условии по названию — слово формы или общее слово, а не название товара: убери это условие."];
+
+                    continue;
+                }
+
+                $sql = $without;
+                $result['dropped'][] = __('Не использовал слово :words как название товара: это слово формы упаковки или общее слово, поэтому отбор по нему снят.', ['words' => $words], $request->language);
+            }
+
+            if ($result['errors'] === []) {
+                $result['plan'] = $plan->withSql($sql);
+                $result['changed'] = true;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Пустой или нулевой результат при условии по слову, которого нет ни в вопросе, ни в справочниках: условие снимается,
+     * и если без него данные есть, ответ строится по ним — с пометкой первой строкой, что условие убрано и почему.
+     *
+     * @return array{0: SqlPlan, 1: ValidatedSql, 2: SqlResult, 3: string}|null
+     */
+    private function retryWithoutForeignWords(SqlPlan $plan, SqlPlanRequest $request, ?AccessScope $scope): ?array
+    {
+        $findings = array_filter(
+            NameFilters::assess((string) $plan->sql, $request->question, $request->candidates),
+            static fn (array $finding): bool => $finding['foreign'] !== [] && $finding['strong'] === [] && $finding['bad'] === [] && count($finding['foreign']) === count($finding['weak']),
+        );
+
+        foreach (array_slice($findings, 0, 2) as $finding) {
+            $without = SqlClauses::withoutCondition((string) $plan->sql, $finding['index']);
+
+            if ($without === null) {
+                continue;
+            }
+
+            if (array_intersect([$finding['column']], SqlClauses::predicateColumns($without)) === []) {
+                continue;
+            }
+
+            try {
+                $validated = $this->validator->validate($without);
+                if ($this->unappliedFilters($plan->withSql($without), $validated) !== []) {
+                    continue;
+                }
+                $result = $this->executor->run($validated, $scope);
+            } catch (UnsafeSqlException|SqlExecutionException) {
+                continue;
+            }
+
+            if ($result->isEmpty() || self::isZero($result)) {
+                continue;
+            }
+
+            $words = '«'.implode('», «', $finding['foreign']).'»';
+
+            return [
+                $plan->withSql($without),
+                $validated,
+                $result,
+                __('Условие по слову :words убрано: с ним в данных ничего не нашлось, а самого слова нет в вашем вопросе как названия. Показан результат без этого условия.', ['words' => $words], $request->language),
+            ];
+        }
+
+        return null;
+    }
+
+    /**
+     * Условия из filters плана, которых нет в выполняемом SQL.
+     *
+     * Даты проверяет SqlPeriod. При повторе модель не может убрать пропущенное условие из плана.
+     *
+     * @param  list<string>  $pending
+     * @return list<array{column: string, exists: bool}>
+     */
+    private function unappliedFilters(SqlPlan $plan, ValidatedSql $validated, array $pending = []): array
+    {
+        $names = array_unique([...$pending, ...array_column($plan->filters, 'column')]);
+        if ($plan->forecast !== null || $names === []) {
+            return [];
+        }
+
+        $predicates = SqlClauses::predicateColumns($validated->sql);
+        $known = [];
+
+        foreach ($validated->views as $view) {
+            array_push($known, ...$this->catalog->columnsOf($view));
+        }
+
+        $unapplied = [];
+
+        foreach ($names as $name) {
+            $column = mb_strtolower(trim($name));
+            $column = str_contains($column, '.') ? explode('.', $column, 2)[1] : $column;
+            $column = ['магазин' => 'store', 'склад' => 'store', 'категория' => 'category', 'товар' => 'product_name', 'продукт' => 'product_name', 'поставщик' => 'supplier', 'единица' => 'unit'][$column] ?? $column;
+
+            if (in_array($column, ['date', 'period', 'day', 'month', 'year', 'период', 'дата'], true)) {
+                continue;
+            }
+
+            $alternatives = match ($column) {
+                'store' => ['store', 'store_number'],
+                'supplier' => ['supplier', 'supplier_family'],
+                'product' => ['product', 'product_name', 'sku'],
+                default => [$column],
+            };
+            if ($column === 'unit' && array_intersect(['quantity_kg', 'quantity_pcs', 'quantity_real_kg', 'quantity_real_pcs'], array_merge(...array_values($validated->columns))) !== []) {
+                continue;
+            }
+            if (array_intersect($alternatives, $predicates) === []) {
+                $unapplied[] = ['column' => $name, 'exists' => array_intersect($alternatives, $known) !== []];
+            }
+        }
+
+        return $unapplied;
+    }
+
+    /**
+     * Части вопроса, которым не хватает периода или колонки в результате.
+     *
+     * Периоды, названные словами («вчера» и «на этой неделе»), требуют своих частей с периодом; колонка части должна быть в результате.
+     */
+    private function partsError(SqlPlan $plan, string $question, ?SqlResult $result): ?string
+    {
+        if (preg_match('/\b(?:сколько|количество)\s+(?:(?:всего|разных|было|есть|у нас|уникальных)\s+)*(?:магазинов|постав[шщ]иков|товаров|категорий|контрагентов)\b[^?]{0,100}?\bи\s+(?:какие\s+|покажи\s+|кто\s+в\s+)?топ[\s–—-]*(\d{1,3})\b/iu', $question, $match)
+            && ! preg_match('/\b(?:по каждому|в каждом|отдельно по|для каждого|по группам|по категориям)\b/iu', $question)
+            && preg_match_all('/\bтоп[\s–—-]*\d+/iu', $question) === 1) {
+            $limit = (int) $match[1];
+            if ($result === null && (! preg_match('/\bAS\s+matches_total\b/i', (string) $plan->sql)
+                || ! preg_match('/\bLIMIT\s+'.$limit.'\s*$/i', (string) $plan->sql))) {
+                return "Пользователь попросил и количество, и топ-{$limit}. Выведи отдельную колонку AS matches_total с общим числом до ограничения, в конце запроса поставь LIMIT {$limit}.";
+            }
+            if ($result !== null && ! $result->isEmpty() && ($result->matchesTotal() === null || count($result->rows) > $limit)) {
+                return 'Нужен один общий итог matches_total для всех строк и только запрошенное число позиций в рейтинге.';
+            }
+        }
+        if ($result === null) {
+            $phrases = SqlPeriod::relativePhrases($question);
+            $withPeriod = count(array_filter($plan->parts, static fn (array $part): bool => $part['period'] !== null));
+
+            if (count($phrases) >= 2 && $plan->comparison === null && $withPeriod < count($phrases)) {
+                return 'В вопросе названо несколько периодов ('.implode(', ', $phrases).'): каждому нужна своя величина в результате. '
+                    .'Верни parts с отдельной частью и её period для каждого периода и отдельным столбцом или строкой результата на каждую.';
+            }
+
+            return null;
+        }
+
+        $columns = array_map('mb_strtolower', $result->columns);
+
+        foreach ($plan->parts as $part) {
+            if ($part['column'] !== null && ! in_array(mb_strtolower($part['column']), $columns, true)) {
+                return "Часть вопроса «{$part['what']}» ссылается на столбец {$part['column']}, которого нет в результате. Добавь его в запрос или поправь parts.";
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Сколько строк в результате всего. Результат, обрезанный пределом строк, пересчитывается COUNT-ом от того же запроса:
+     * количества в тексте берутся только отсюда, а не из таблицы-превью. Если модель сама просила немного («топ-5»), это не обрезка.
+     */
+    private function totalRows(ValidatedSql $validated, SqlResult $result, ?AccessScope $scope): ?int
+    {
+        $shown = count($result->rows);
+        $cap = max(1, min(1000, (int) config('sqlchat.row_limit')));
+
+        // Малый LIMIT модели («топ-5», «топ-20») — просьба показать столько и есть; большой предел — обрезка результата.
+        if (! $result->truncated || ($validated->limit < $cap && $validated->limit < 100)) {
+            return $shown;
+        }
+
+        $base = SqlClauses::withoutTail($validated->sql);
+
+        if ($base === null) {
+            return null;
+        }
+
+        try {
+            $row = $this->executor->run($this->validator->validate('SELECT count() AS total_rows FROM ('.$base.')'), $scope)->rows[0] ?? null;
+        } catch (UnsafeSqlException|SqlExecutionException|DataSourceUnavailableException) {
+            return null;
+        }
+
+        return is_numeric($row['total_rows'] ?? null) && (int) $row['total_rows'] >= $shown ? (int) $row['total_rows'] : null;
     }
 
     /**

@@ -8,6 +8,7 @@ use App\Models\ChatMessage;
 use App\Models\Conversation;
 use App\Models\User;
 use App\Services\Agent\LanguageChoice;
+use App\Services\SqlChat\SalesSelection;
 
 /**
  * Owns the lifecycle of a chat thread: resolving which conversation a request
@@ -249,7 +250,7 @@ final class ConversationService
      *
      * Вопрос берётся из `meta.sql_turn` самого ответа: это тот текст, по которому строился запрос.
      *
-     * @return list<array{question: string, interpretation: string, sql: string|null, period: array<string, mixed>|null}>
+     * @return list<array{question: string, interpretation: string, sql: string|null, period: array<string, mixed>|null, selection?: array|null}>
      */
     public function sqlTurns(Conversation $conversation, int $limit = 3): array
     {
@@ -262,7 +263,7 @@ final class ConversationService
 
         $turns = [];
 
-        foreach ($messages as $message) {
+        foreach ($messages as $index => $message) {
             $turn = is_array($message->meta) ? ($message->meta['sql_turn'] ?? null) : null;
 
             if (is_array($turn) && is_string($turn['question'] ?? null)) {
@@ -271,6 +272,8 @@ final class ConversationService
                     'interpretation' => (string) ($turn['interpretation'] ?? ''),
                     'sql' => is_string($turn['sql'] ?? null) ? $turn['sql'] : null,
                     'period' => is_array($turn['period'] ?? null) ? $turn['period'] : null,
+                    ...($index === 0 || ($index === 1 && ($messages[0]->meta['status'] ?? null) === 'out_of_scope')
+                        ? ['selection' => SalesSelection::previous($message->meta)] : []),
                 ];
             }
 

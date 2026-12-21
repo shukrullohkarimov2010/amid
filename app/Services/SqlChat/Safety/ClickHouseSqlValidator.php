@@ -21,7 +21,7 @@ final class ClickHouseSqlValidator implements SqlValidator
      */
     public const FUNCTIONS = [
         'count', 'countIf', 'uniq', 'uniqExact', 'uniqIf', 'uniqExactIf', 'sum', 'sumIf', 'sumOrNull', 'avg', 'avgIf', 'min', 'minIf',
-        'max', 'maxIf', 'any', 'anyLast', 'argMax', 'argMin', 'argMaxIf', 'argMinIf', 'median', 'quantile', 'quantileExact', 'stddevPop', 'corr',
+        'max', 'maxIf', 'any', 'anyLast', 'argMax', 'argMin', 'argMaxIf', 'argMinIf', 'medianExact', 'quantileExact', 'quantilesExact', 'stddevPop', 'corr',
         'round', 'floor', 'ceil', 'abs', 'sqrt', 'pow', 'exp', 'ln', 'sign', 'intDiv', 'greatest', 'least',
         'if', 'multiIf', 'ifNull', 'nullIf', 'coalesce', 'isNull', 'isNotNull', 'isFinite',
         'toDate', 'toString', 'toFloat64', 'toInt64', 'toUInt32', 'today', 'yesterday', 'now',
@@ -38,11 +38,21 @@ final class ClickHouseSqlValidator implements SqlValidator
         'first', 'last', 'limit', 'over', 'partition', 'qualify',
     ];
 
+    /** Слова, которыми кончается список источников FROM. */
+    private const CLAUSES = ['where', 'group', 'having', 'order', 'qualify', 'limit'];
+
+    /** Слова соединения: не могут быть псевдонимом таблицы. */
+    private const JOIN_WORDS = ['join', 'inner', 'left', 'outer', 'on', 'using', 'union'];
+
+    /** Виды соединений, которые запрещены: без условия, с произведением и «умные» ClickHouse. */
+    private const JOIN_FORBIDDEN = ['cross', 'full', 'right', 'asof', 'any', 'all', 'semi', 'anti', 'array', 'global', 'paste', 'natural'];
+
     public function __construct(private readonly SemanticCatalog $catalog, private readonly ReadOnlyQueryGuard $guard) {}
 
     public function validate(string $sql): ValidatedSql
     {
-        $tokens = SqlTokens::split($sql);
+        $tokens = $this->normalizeFunctions(SqlTokens::split($sql));
+        $sql = implode(' ', $tokens);
         if (! $this->guard->isReadOnly($sql)) {
             throw new UnsafeSqlException('Разрешён только запрос чтения без настроек и внешних источников.');
         }
@@ -55,11 +65,18 @@ final class ClickHouseSqlValidator implements SqlValidator
             }
             $name = $this->alias($tokens[1]);
             $end = $this->closing($tokens, 3);
-            $cte = [$name => $this->select(array_slice($tokens, 4, $end - 4), $columns)];
+            $cte = [$name => $this->statement(array_slice($tokens, 4, $end - 4), $columns)];
             $prefix = array_splice($tokens, 0, $end + 1);
         }
 
-        $this->select($tokens, $columns, $cte ?? []);
+        $branches = $this->splitUnion($tokens);
+        $this->statement($tokens, $columns, $cte ?? []);
+
+        // Объединение оборачивается в подзапрос: предел строк тогда относится ко всему результату, а не к последней ветке.
+        if (count($branches) > 1) {
+            $tokens = ['SELECT', '*', 'FROM', '(', ...$tokens, ')'];
+        }
+
         $last = count($tokens) - 1;
         if (strtolower($tokens[$last - 1] ?? '') === 'limit') {
             $limit = min($limit, (int) $tokens[$last]);
@@ -73,7 +90,102 @@ final class ClickHouseSqlValidator implements SqlValidator
     }
 
     /**
-     * Один источник на SELECT. Вложенный запрос проверяется отдельно, наружу видны только его выходные поля.
+     * Медиана и квантили — только точные. ClickHouse по умолчанию считает приблизительно (медиана 42,45 вместо 41,45),
+     * поэтому median, quantile и семейство TDigest/Timing/Deterministic заменяются на точные варианты.
+     *
+     * @param  list<string>  $tokens
+     * @return list<string>
+     */
+    private function normalizeFunctions(array $tokens): array
+    {
+        foreach ($tokens as $index => $token) {
+            if (($tokens[$index + 1] ?? '') !== '(') {
+                continue;
+            }
+
+            if (in_array(strtolower($token), ['tostartofweek', 'toweek'], true)) {
+                $end = $this->closing($tokens, $index + 1);
+                if ($end !== $index + 5 || $tokens[$index + 3] !== ',' || $tokens[$index + 4] !== '1') {
+                    throw new UnsafeSqlException('Начинай неделю с понедельника. Используй toMonday(date) или toStartOfWeek(date, 1).');
+                }
+            }
+
+            $tokens[$index] = match (strtolower($token)) {
+                'median', 'mediantdigest', 'mediantiming', 'mediandeterministic', 'medianexactlow', 'medianexacthigh' => 'medianExact',
+                'quantile', 'quantiletdigest', 'quantiletiming', 'quantiledeterministic', 'quantilebfloat16', 'quantileddsketch' => 'quantileExact',
+                'quantiles', 'quantilestdigest', 'quantilestiming' => 'quantilesExact',
+                default => $token,
+            };
+        }
+
+        return $tokens;
+    }
+
+    /**
+     * Запрос или объединение запросов (UNION ALL) из представлений каталога; наружу видны выходные поля первой ветки.
+     *
+     * @param  list<string>  $tokens
+     * @param  array<string,list<string>>  $columns
+     * @param  array<string,list<string>>  $cte
+     * @return list<string>
+     */
+    private function statement(array $tokens, array &$columns, array $cte = []): array
+    {
+        $fields = null;
+
+        foreach ($this->splitUnion($tokens) as $branch) {
+            $branchFields = $this->select($branch, $columns, $cte);
+            $fields ??= $branchFields;
+        }
+
+        return $fields ?? [];
+    }
+
+    /**
+     * Ветки верхнего уровня, соединённые UNION ALL; голый UNION и больше четырёх веток отвергаются.
+     *
+     * @param  list<string>  $tokens
+     * @return list<list<string>>
+     */
+    private function splitUnion(array $tokens): array
+    {
+        $branches = [];
+        $current = [];
+        $depth = 0;
+
+        for ($i = 0; $i < count($tokens); $i++) {
+            $depth += $tokens[$i] === '(' ? 1 : ($tokens[$i] === ')' ? -1 : 0);
+
+            if ($depth === 0 && strtolower($tokens[$i]) === 'union') {
+                if (strtolower($tokens[$i + 1] ?? '') !== 'all') {
+                    throw new UnsafeSqlException('Допустим только UNION ALL между запросами к представлениям.');
+                }
+
+                $branches[] = $current;
+                $current = [];
+                $i++;
+
+                continue;
+            }
+
+            $current[] = $tokens[$i];
+        }
+
+        $branches[] = $current;
+
+        if (count($branches) > 4 || in_array([], $branches, true)) {
+            throw new UnsafeSqlException('В объединении от двух до четырёх запросов, и каждый — полный SELECT.');
+        }
+
+        return $branches;
+    }
+
+    /**
+     * Один SELECT: источники FROM (представление, проверенный подзапрос, CTE) и соединения между ними.
+     *
+     * Соединяются только источники каталога: права роли вшиты в каждое представление. Разрешены INNER и LEFT JOIN с условием
+     * ON (хотя бы одно равенство столбцов разных источников) или USING; при соединении у каждого источника свой псевдоним,
+     * столбцы пишутся как `псевдоним.колонка`.
      *
      * @param  list<string>  $tokens
      * @param  array<string,list<string>>  $columns
@@ -90,6 +202,7 @@ final class ClickHouseSqlValidator implements SqlValidator
         $from = null;
         $aliases = [];
         $skip = [];
+        $subFields = [];
         $level = 0;
         $group = [];
         $aggregateQuantity = false;
@@ -99,11 +212,8 @@ final class ClickHouseSqlValidator implements SqlValidator
             $word = $words[$i];
             if ($word === '(' && ($words[$i + 1] ?? '') === 'select') {
                 $end = $this->closing($tokens, $i);
-                $fields = $this->select(array_slice($tokens, $i + 1, $end - $i - 1), $columns, $cte);
+                $subFields[$i] = $this->statement(array_slice($tokens, $i + 1, $end - $i - 1), $columns, $cte);
                 $skip[$i] = $end;
-                if ($from === $i - 1) {
-                    $derived = $fields;
-                }
                 $i = $end;
 
                 continue;
@@ -115,7 +225,8 @@ final class ClickHouseSqlValidator implements SqlValidator
             if ($word === ')') {
                 unset($aggregates[$level--]);
             }
-            if (in_array($word, ['quantity', 'quantity_real', 'available_real', 'reserved', 'daily_sales'], true) && in_array(true, $aggregates, true)) {
+            $field = str_contains($word, '.') ? explode('.', $word, 2)[1] : $word;
+            if (in_array($field, ['quantity', 'quantity_real', 'available_real', 'reserved', 'daily_sales'], true) && in_array(true, $aggregates, true)) {
                 $aggregateQuantity = true;
             }
             if ($level !== 0) {
@@ -141,21 +252,116 @@ final class ClickHouseSqlValidator implements SqlValidator
                 $group[] = $word;
             }
         }
-        if ($aggregateQuantity && ! in_array('unit', $group, true)) {
+        if ($aggregateQuantity && ! in_array('unit', $group, true) && ! in_array('unit', array_map(static fn (string $token): string => substr($token, (int) strrpos('.'.$token, '.')), $group), true)) {
             throw new UnsafeSqlException('Не смешивай кг и штуки. Используй GROUP BY unit или раздельные колонки _pcs и _kg.');
         }
-        $source = $tokens[($from ?? -2) + 1] ?? '';
-        $base = in_array($source, $this->catalog->viewNames(), true);
-        if ($base) {
-            $available = $this->catalog->columnsOf($source);
-            $columns[$source] ??= [];
-        } else {
-            $available = $derived ?? $cte[$source] ?? throw new UnsafeSqlException('FROM допускает только представление каталога или проверенный подзапрос.');
+        if ($from === null) {
+            throw new UnsafeSqlException('FROM допускает только представление каталога или проверенный подзапрос.');
         }
-        $after = ($skip[$from + 1] ?? ($from + 1)) + 1;
-        if (isset($words[$after]) && ! in_array($words[$after], ['where', 'group', 'having', 'order', 'qualify', 'limit'], true)) {
-            throw new UnsafeSqlException('Используй один источник без JOIN и псевдонима таблицы.');
+
+        // Источники FROM и соединения.
+        $ignore = [];
+        $sources = [];
+        $using = [];
+        $position = $from + 1;
+        $sources[] = $this->source($tokens, $words, $subFields, $position, $columns, $cte, $ignore);
+        $joins = 0;
+
+        while (true) {
+            $word = $words[$position] ?? '';
+            $kind = $word;
+
+            if (in_array($word, ['inner', 'left'], true)) {
+                $ignore[$position++] = true;
+                if (($words[$position] ?? '') === 'outer') {
+                    $ignore[$position++] = true;
+                }
+                $word = $words[$position] ?? '';
+            }
+
+            if ($word === ',' || in_array($word, self::JOIN_FORBIDDEN, true) || ($word !== 'join' && $kind !== $word)) {
+                throw new UnsafeSqlException('Допустимы только INNER JOIN и LEFT JOIN с условием ON или USING между представлениями каталога.');
+            }
+
+            if ($word !== 'join') {
+                break;
+            }
+
+            if (++$joins > max(0, (int) config('sqlchat.max_joins', 3))) {
+                throw new UnsafeSqlException('Слишком много соединений: не больше '.config('sqlchat.max_joins', 3).'.');
+            }
+
+            $ignore[$position++] = true;
+            $joined = $this->source($tokens, $words, $subFields, $position, $columns, $cte, $ignore);
+            $known = array_merge(...array_map(static fn (array $source): array => $source['cols'], $sources));
+
+            if (($words[$position] ?? '') === 'on') {
+                $ignore[$position] = true;
+                $start = ++$position;
+
+                while ($position < count($tokens) && ! in_array($words[$position], [...self::CLAUSES, 'inner', 'left', 'join'], true) && ! isset($skip[$position])) {
+                    $position++;
+                }
+
+                if (isset($skip[$position]) && $position !== $start) {
+                    // подзапрос внутри условия ON не нужен и не допускается
+                    throw new UnsafeSqlException('В условии ON не нужны подзапросы: соединяй по столбцам.');
+                }
+
+                $this->assertJoinKey($tokens, $start, $position, [...$sources, $joined]);
+            } elseif (($words[$position] ?? '') === 'using') {
+                $ignore[$position++] = true;
+
+                if (($tokens[$position] ?? '') !== '(') {
+                    throw new UnsafeSqlException('После USING нужен список столбцов в скобках.');
+                }
+
+                $end = $this->closing($tokens, $position);
+                if ($end === $position + 1 || ($end - $position) % 2 !== 0) {
+                    throw new UnsafeSqlException('В USING нужен непустой список общих столбцов.');
+                }
+
+                for ($k = $position; $k <= $end; $k++) {
+                    $ignore[$k] = true;
+
+                    if ($k === $position || $k === $end) {
+                        continue;
+                    }
+                    if (($k - $position) % 2 === 1 && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', $tokens[$k]) === 1) {
+                        if (! in_array($tokens[$k], $known, true) || ! in_array($tokens[$k], $joined['cols'], true)) {
+                            throw new UnsafeSqlException("Столбец {$tokens[$k]} в USING должен быть в обоих соединяемых источниках.");
+                        }
+                        $using[] = $tokens[$k];
+                    } elseif (($k - $position) % 2 === 1 || $tokens[$k] !== ',') {
+                        throw new UnsafeSqlException('В USING допустимы только имена общих столбцов через запятую.');
+                    }
+                }
+
+                $position = $end + 1;
+            } else {
+                throw new UnsafeSqlException('Соединение без условия запрещено: нужен ON a.ключ = b.ключ или USING (ключ).');
+            }
+
+            $sources[] = $joined;
         }
+
+        if (isset($words[$position]) && ! in_array($words[$position], self::CLAUSES, true)) {
+            throw new UnsafeSqlException('Неверная форма FROM: источник, псевдоним и соединения по правилам, без запятых между источниками.');
+        }
+
+        if (count($sources) > 1 && array_filter($sources, static fn (array $source): bool => $source['named'] !== true) !== []) {
+            throw new UnsafeSqlException('При соединении у каждого источника нужен псевдоним (AS a, AS b), столбцы пишутся как a.колонка.');
+        }
+
+        $byAlias = [];
+        foreach ($sources as $source) {
+            if (isset($byAlias[$source['alias']])) {
+                throw new UnsafeSqlException('Для каждого источника нужен отдельный псевдоним.');
+            }
+            $byAlias[$source['alias']] = $source;
+        }
+        $available = array_values(array_unique(array_merge(...array_map(static fn (array $source): array => $source['cols'], $sources))));
+        $single = count($sources) === 1 ? $sources[0] : null;
 
         $output = $aliases;
         for ($i = 1; $i < count($tokens); $i++) {
@@ -164,7 +370,7 @@ final class ClickHouseSqlValidator implements SqlValidator
 
                 continue;
             }
-            if ($i === $from || $i === $from + 1) {
+            if ($i === $from || isset($ignore[$i])) {
                 continue;
             }
             $token = $tokens[$i];
@@ -173,10 +379,16 @@ final class ClickHouseSqlValidator implements SqlValidator
             if ($word === 'in' && $next !== '(') {
                 throw new UnsafeSqlException('После IN нужен список или подзапрос в скобках.');
             }
+            // Имя после AS — псевдоним столбца (он уже проверен при чтении списка выбора), а не обращение к источнику.
+            if (($words[$i - 1] ?? '') === 'as' && $i < $from) {
+                continue;
+            }
             if ($word === '*' && $i === 1) {
                 $output = [...$output, ...$available];
-                if ($base) {
-                    $columns[$source] = $available;
+                foreach ($sources as $source) {
+                    if ($source['view'] !== null) {
+                        $columns[$source['view']] = $source['cols'];
+                    }
                 }
             }
             if (! preg_match('/^[A-Za-z_]/', $token) || in_array($word, self::WORDS, true)) {
@@ -189,9 +401,32 @@ final class ClickHouseSqlValidator implements SqlValidator
 
                 continue;
             }
+            if (str_contains($token, '.')) {
+                [$qualifier, $name] = explode('.', $token, 2);
+
+                if (! isset($byAlias[$qualifier]) || ! in_array($name, $byAlias[$qualifier]['cols'], true)) {
+                    throw new UnsafeSqlException("Неизвестное поле {$token}: перед точкой допустим только псевдоним источника из FROM/JOIN, после — его колонка.");
+                }
+                if ($byAlias[$qualifier]['view'] !== null && ! in_array($name, $columns[$byAlias[$qualifier]['view']] ?? [], true)) {
+                    $columns[$byAlias[$qualifier]['view']][] = $name;
+                }
+                if ($i < $from && in_array($words[$i - 1], ['select', 'distinct', ','], true) && in_array(strtolower($next), [',', 'from'], true)) {
+                    $output[] = $name;
+                }
+
+                continue;
+            }
             if (in_array($token, $available, true)) {
-                if ($base && ! in_array($token, $columns[$source], true)) {
-                    $columns[$source][] = $token;
+                $owners = array_filter($sources, static fn (array $source): bool => in_array($token, $source['cols'], true));
+
+                if (count($owners) > 1 && ! in_array($token, $using, true) && ! in_array($token, $aliases, true)) {
+                    throw new UnsafeSqlException("Колонка {$token} есть в нескольких источниках: напиши её с псевдонимом (a.{$token}).");
+                }
+
+                foreach ($owners as $source) {
+                    if ($source['view'] !== null && ! in_array($token, $columns[$source['view']], true)) {
+                        $columns[$source['view']][] = $token;
+                    }
                 }
                 if ($i < $from && in_array($words[$i - 1], ['select', 'distinct', ','], true) && in_array(strtolower($next), [',', 'from'], true)) {
                     $output[] = $token;
@@ -201,13 +436,102 @@ final class ClickHouseSqlValidator implements SqlValidator
             }
         }
 
+        unset($single);
+
         return array_unique($output);
+    }
+
+    /**
+     * Один источник: представление каталога, CTE или проверенный подзапрос, с псевдонимом или без.
+     *
+     * @param  list<string>  $tokens
+     * @param  list<string>  $words
+     * @param  array<int, list<string>>  $subFields  поля уже проверенных подзапросов по номеру открывающей скобки
+     * @param  array<string,list<string>>  $columns
+     * @param  array<string,list<string>>  $cte
+     * @param  array<int,bool>  $ignore
+     * @return array{alias: string, cols: list<string>, view: string|null, named: bool}
+     */
+    private function source(array $tokens, array $words, array $subFields, int &$position, array &$columns, array $cte, array &$ignore): array
+    {
+        $token = $tokens[$position] ?? '';
+        $view = null;
+        $name = '';
+
+        if ($token === '(') {
+            if (! isset($subFields[$position])) {
+                throw new UnsafeSqlException('FROM допускает только представление каталога или проверенный подзапрос.');
+            }
+
+            $end = $this->closing($tokens, $position);
+            $cols = array_values($subFields[$position]);
+
+            for ($k = $position; $k <= $end; $k++) {
+                $ignore[$k] = true;
+            }
+
+            $position = $end + 1;
+        } elseif (in_array($token, $this->catalog->viewNames(), true)) {
+            $view = $token;
+            $name = $token;
+            $cols = $this->catalog->columnsOf($token);
+            $columns[$token] ??= [];
+            $ignore[$position++] = true;
+        } elseif (isset($cte[$token])) {
+            $name = $token;
+            $cols = $cte[$token];
+            $ignore[$position++] = true;
+        } else {
+            throw new UnsafeSqlException('FROM допускает только представление каталога или проверенный подзапрос.');
+        }
+
+        $alias = null;
+
+        if (($words[$position] ?? '') === 'as') {
+            $alias = $this->alias($tokens[$position + 1] ?? '');
+            $ignore[$position] = $ignore[$position + 1] = true;
+            $position += 2;
+        } elseif (isset($tokens[$position]) && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $tokens[$position]) === 1
+            && ! in_array($words[$position], [...self::CLAUSES, ...self::JOIN_WORDS, ...self::JOIN_FORBIDDEN], true)) {
+            $alias = $this->alias($tokens[$position]);
+            $ignore[$position++] = true;
+        }
+
+        return ['alias' => $alias ?? $name, 'cols' => array_values($cols), 'view' => $view, 'named' => $alias !== null];
+    }
+
+    /**
+     * В условии ON должно быть равенство столбцов двух разных источников (`a.ключ = b.ключ`): без него соединение — произведение.
+     *
+     * @param  list<string>  $tokens
+     * @param  list<array{alias: string, cols: list<string>, view: string|null, named: bool}>  $sources
+     */
+    private function assertJoinKey(array $tokens, int $start, int $end, array $sources): void
+    {
+        $known = array_column($sources, 'alias');
+        $joined = array_pop($known);
+        $valid = $start < $end && ($end - $start) % 4 === 3;
+
+        for ($i = $start; $valid && $i < $end; $i += 4) {
+            $left = explode('.', $tokens[$i], 2);
+            $right = explode('.', $tokens[$i + 2], 2);
+            $valid = isset($left[1], $right[1]) && $tokens[$i + 1] === '='
+                && ($i === $start || strtolower($tokens[$i - 1]) === 'and')
+                && (($left[0] === $joined && in_array($right[0], $known, true))
+                    || ($right[0] === $joined && in_array($left[0], $known, true)));
+        }
+
+        if ($valid) {
+            return;
+        }
+
+        throw new UnsafeSqlException('Соединение без условия запрещено: в ON нужно равенство столбцов двух источников (a.ключ = b.ключ).');
     }
 
     private function alias(string $name): string
     {
         if (! preg_match('/^[a-zA-Z][a-zA-Z0-9_]{0,62}$/D', $name)
-            || in_array(strtolower($name), [...self::WORDS, ...$this->catalog->viewNames(), 'select', 'from', 'join', 'union', 'with', 'array', 'prewhere', 'final', 'sample', 'global', 'except', 'intersect'], true)) {
+            || in_array(strtolower($name), [...self::WORDS, ...$this->catalog->viewNames(), 'select', 'from', 'join', 'union', 'with', 'array', 'prewhere', 'final', 'sample', 'global', 'except', 'intersect', 'on', 'using', 'inner', 'left', 'right', 'outer', 'cross', 'full'], true)) {
             throw new UnsafeSqlException('Выбери простой псевдоним латиницей после AS.');
         }
 

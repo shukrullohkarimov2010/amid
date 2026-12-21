@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\SqlChat;
 
+use App\Enums\AnswerStatus;
 use App\Services\Charts\RequestedChartType;
 use App\Services\SqlChat\Contracts\SqlResult;
 
@@ -12,20 +13,18 @@ use App\Services\SqlChat\Contracts\SqlResult;
  *
  * Форма данных выбирает вид: одна строка — карточки (KPI) с единицей и валютой; колонка даты и число — линия;
  * категория и число — столбцы (до 15, по убыванию значения); доли, дающие 100 %, — кольцо. Таблица результата есть
- * всегда, кроме ответа из одного значения. Не больше четырёх виджетов; служебные колонки (идентификаторы, ранги,
+ * всегда, если есть видимые данные. От 3 до 18 виджетов. Служебные колонки (идентификаторы, ранги,
  * признаки) не показываются; рисуется только то, что вернул запрос, — «Маржа», о которой не спрашивали, не появится.
  */
 final class SqlWidgetBuilder
 {
-    private const MAX_WIDGETS = 4;
+    public const MIN_WIDGETS = 3;
 
-    private const MAX_KPI = 3;
+    public const MAX_WIDGETS = 18;
 
     private const MAX_BARS = 15;
 
     private const TABLE_ROWS = 100;
-
-    private const TABLE_COLUMNS = 8;
 
     /** Служебные колонки: идентификаторы, номера строк и признаки качества. */
     private const SERVICE = '/(?:^|_)(?:id|uuid|rank|rownum|row_number|position|cost_known|is_[a-z]+|flag|complete|day_complete|complete_day)$|^(?:id|n|rn)$/i';
@@ -35,15 +34,19 @@ final class SqlWidgetBuilder
     /**
      * @param  array<string, ColumnMeaning>  $meanings
      * @param  array{start: string, end: string, named: string|null}|null  $period
+     * @param  array<string,mixed>  $context
      * @return list<array<string, mixed>>
      */
-    public function build(SqlResult $result, array $meanings, ?array $period, ?string $dataLast, string $currency = 'сомони'): array
+    public function build(SqlResult $result, array $meanings, ?array $period, ?string $dataLast, string $currency = 'сомони', ?int $totalRows = null, array $context = []): array
     {
         $widgets = $result->rows === []
-            ? [['type' => 'empty', 'title' => 'Данных нет', 'caption' => 'Запрос выполнен: подходящих строк в витрине нет. Это ответ витрины, а не ноль продаж.', 'hint' => null]]
-            : $this->widgetsFor($result, $meanings, $period);
+            ? $this->guidance(AnswerStatus::NoData, $period === null ? 'По заданным условиям совпадений нет.' : 'Нет подходящих строк за '.$this->periodCaption($period).'.')
+            : $this->widgetsFor($result, $meanings, $period, $totalRows);
 
-        $widgets = array_slice($widgets, 0, self::MAX_WIDGETS);
+        $widgets = self::complete($widgets, $context + [
+            'period_text' => $period === null ? null : $this->periodCaption($period),
+            'data_last_available_date' => $dataLast,
+        ]);
         $periodSpec = $period === null ? null : [
             'start' => $period['start'],
             'end' => $period['end'],
@@ -65,26 +68,162 @@ final class SqlWidgetBuilder
      * @param  array{start: string, end: string, named: string|null}|null  $period
      * @return list<array<string, mixed>>
      */
-    private function widgetsFor(SqlResult $result, array $meanings, ?array $period): array
+    private function widgetsFor(SqlResult $result, array $meanings, ?array $period, ?int $totalRows): array
     {
         $visible = array_filter($meanings, fn (ColumnMeaning $meaning): bool => preg_match(self::SERVICE, $meaning->name) !== 1 && ! $this->isFlag($meaning, $result));
-        $measures = array_filter($visible, static fn (ColumnMeaning $meaning): bool => $meaning->isNumeric());
+        $total = $result->matchesTotal();
+        $summary = [];
+        if ($total !== null && isset($visible['matches_total']) && $visible['matches_total']->isNumeric()) {
+            $summary[] = ['type' => 'kpi', 'title' => $visible['matches_total']->title, 'value' => $total, 'caption' => 'До ограничения списка'];
+            unset($visible['matches_total']);
+        }
+        // Количество разных единиц (штуки и килограммы) одним числом — не показатель: такую колонку не рисуют карточкой и графиком.
+        $measures = array_filter($visible, static fn (ColumnMeaning $meaning): bool => $meaning->isNumeric() && ! $meaning->mixedUnits && ! in_array($meaning->name, ['store_number', 'sku', 'article'], true));
         $dimensions = array_filter($visible, static fn (ColumnMeaning $meaning): bool => ! $meaning->isNumeric());
         $rows = $result->rows;
         $widgets = [];
 
+        if ($visible === [] && $summary !== []) {
+            return $summary;
+        }
+        if ($visible === []) {
+            return [
+                $this->sizeCard($result, $totalRows),
+                ['type' => 'empty', 'title' => 'Состав результата', 'caption' => 'Вернулись только служебные поля. Для сравнения добавьте показатель или название объекта.'],
+            ];
+        }
+
         if ($measures !== [] && count($rows) === 1) {
             $widgets = $this->cards($rows[0], $measures, $dimensions, $period);
-        } elseif ($measures !== [] && count($dimensions) === 1 && count($rows) >= 2) {
-            $dimension = array_values($dimensions)[0];
+        } elseif ($measures !== [] && $dimensions !== [] && count($rows) >= 2) {
+            $dimension = $this->chartDimension($rows, $dimensions);
+            $unit = array_key_first(array_filter($dimensions, static fn (ColumnMeaning $column): bool => preg_match('/(?:^|_)unit(?:_|$)/i', $column->name) === 1));
+            if ($unit !== null && count(array_unique(array_column($rows, $unit))) > 1) {
+                $measures = array_filter($measures, static fn (ColumnMeaning $column): bool => $column->kind !== ColumnMeaning::QUANTITY || $column->unit !== null);
+            }
+            $measures = array_filter($measures, static fn (ColumnMeaning $column): bool => array_filter(array_column($rows, $column->name), 'is_numeric') !== []);
             $widgets = $this->charts($rows, $dimension, $measures);
         }
 
-        if ($visible !== []) {
-            $widgets[] = $this->table($result, $visible);
+        if ($widgets === [] && $summary === []) {
+            $widgets[] = $this->sizeCard($result, $totalRows);
         }
+        $widgets = array_slice([...$summary, ...$widgets], 0, self::MAX_WIDGETS - 1);
+        $widgets[] = $this->table($result, $visible, $totalRows);
 
         return $widgets;
+    }
+
+    /**
+     * @param  list<array<string,mixed>>  $widgets
+     * @param  array<string,mixed>  $context
+     * @return list<array<string,mixed>>
+     */
+    public static function complete(array $widgets, array $context): array
+    {
+        if (count($widgets) >= self::MIN_WIDGETS) {
+            return array_slice($widgets, 0, self::MAX_WIDGETS);
+        }
+        $details = [];
+        foreach (['Период' => $context['period_text'] ?? null, 'Данные по' => $context['data_last_available_date'] ?? null,
+            'Отбор' => implode(', ', $context['filters_text'] ?? []), 'Источник' => implode(', ', $context['view_titles'] ?? $context['views'] ?? [])] as $name => $value) {
+            if (is_string($value) && $value !== '') {
+                $details[] = ['name' => $name, 'value' => $value];
+            }
+        }
+        if ($details !== []) {
+            $widgets[] = [
+                'type' => 'table', 'title' => 'Условия расчёта', 'columns' => ['name', 'value'],
+                'column_titles' => ['name' => 'Параметр', 'value' => 'Значение'], 'rows' => $details, 'units' => [], 'footer' => null,
+            ];
+        }
+        $hints = [
+            ['type' => 'empty', 'title' => 'Сравнение', 'caption' => 'Укажите второй период, чтобы увидеть изменение показателя.'],
+            ['type' => 'empty', 'title' => 'Детализация', 'caption' => 'Для разбивки укажите товары, магазины или категории.'],
+            ['type' => 'empty', 'title' => 'Период', 'caption' => 'Укажите даты начала и конца расчёта.'],
+        ];
+
+        return [...$widgets, ...array_slice($hints, 0, self::MIN_WIDGETS - count($widgets))];
+    }
+
+    /**
+     * @param  list<string>  $options
+     * @return list<array<string,mixed>>
+     */
+    public function guidance(AnswerStatus $status, string $message, array $options = []): array
+    {
+        if (count($options) >= 2) {
+            $cards = [];
+            if (count($options) < self::MIN_WIDGETS) {
+                $cards[] = ['type' => 'empty', 'title' => 'Что нужно уточнить', 'caption' => $message];
+            }
+            foreach (array_slice($options, 0, self::MAX_WIDGETS) as $index => $option) {
+                $cards[] = ['type' => 'empty', 'title' => 'Вариант '.($index + 1), 'caption' => $option];
+            }
+
+            return $cards;
+        }
+        [$title, $next] = match ($status) {
+            AnswerStatus::NoData, AnswerStatus::DataGap => ['Данных нет', 'Проверьте период и название. Попробуйте расширить отбор или запросить доступные даты.'],
+            AnswerStatus::Forbidden => ['Доступ ограничен', 'Выберите доступную категорию или магазин. Для расширения прав обратитесь к администратору.'],
+            AnswerStatus::OutOfScope => ['Возможности чата', 'Спросите о продажах, остатках, закупках или сравнении магазинов.'],
+            default => ['Что нужно уточнить', 'Укажите показатель, период и товар или магазин. Например, спросите о выручке по магазинам за прошлый месяц.'],
+        };
+
+        $example = match ($status) {
+            AnswerStatus::Forbidden => 'Уточните у администратора, какие магазины и категории закреплены за вашей ролью.',
+            AnswerStatus::NoData, AnswerStatus::DataGap => 'За какие даты есть данные по этому запросу?',
+            default => 'Покажи продажи по категориям за последний полный месяц.',
+        };
+
+        return [
+            ['type' => 'empty', 'title' => $title, 'caption' => $message],
+            ['type' => 'empty', 'title' => 'Следующий шаг', 'caption' => $options[0] ?? $next],
+            ['type' => 'empty', 'title' => $status === AnswerStatus::Forbidden ? 'Проверка прав' : 'Пример вопроса', 'caption' => $example],
+        ];
+    }
+
+    /** @return array<string,mixed> */
+    private function sizeCard(SqlResult $result, ?int $totalRows): array
+    {
+        $known = $totalRows !== null || ! $result->truncated;
+
+        return [
+            'type' => 'kpi', 'title' => $known ? 'Строк в результате' : 'Получено строк',
+            'value' => $totalRows ?? count($result->rows),
+            'caption' => $known ? 'По условиям запроса' : 'Выборка ограничена, полный размер неизвестен',
+        ];
+    }
+
+    /**
+     * @param  list<array<string,scalar|null>>  $rows
+     * @param  array<string,ColumnMeaning>  $dimensions
+     */
+    private function chartDimension(array &$rows, array $dimensions): ColumnMeaning
+    {
+        if (count($dimensions) === 1) {
+            return reset($dimensions);
+        }
+        $varying = array_filter($dimensions, static fn (ColumnMeaning $column): bool => count(array_unique(array_column($rows, $column->name))) > 1);
+        $names = array_filter($varying, static fn (ColumnMeaning $column): bool => ! preg_match('/^(?:sku|article|code|unit|unit_name|unit_label|store_number)$/i', $column->name));
+        if (count($names) === 1 && count(array_unique(array_column($rows, array_key_first($names)))) === count($rows)) {
+            return reset($names);
+        }
+        $fields = $names ?: ($varying ?: $dimensions);
+        $labels = array_map(static fn (array $row): string => json_encode(array_intersect_key($row, $fields), JSON_THROW_ON_ERROR), $rows);
+        if (count(array_unique($labels)) < count($rows)) {
+            $fields = $varying ?: $dimensions;
+        }
+        foreach ($rows as &$row) {
+            $parts = [];
+            foreach ($fields as $column) {
+                $parts[] = (string) ($row[$column->name] ?? '—');
+            }
+            $row['__chart_label'] = implode(' · ', $parts);
+        }
+        unset($row);
+
+        return new ColumnMeaning('__chart_label', $this->titles($fields), ColumnMeaning::LABEL, null, null);
     }
 
     /**
@@ -127,7 +266,7 @@ final class SqlWidgetBuilder
         $cards = [];
 
         foreach ($measures as $name => $meaning) {
-            if (count($cards) >= self::MAX_KPI || ! is_numeric($row[$name] ?? null)) {
+            if (count($cards) >= self::MAX_WIDGETS - 1 || ! is_numeric($row[$name] ?? null)) {
                 continue;
             }
 
@@ -141,7 +280,7 @@ final class SqlWidgetBuilder
             $cards[] = array_filter([
                 'type' => 'kpi',
                 'title' => $meaning->title,
-                'value' => round((float) $row[$name], 2),
+                'value' => round((float) $row[$name], $meaning->kind === ColumnMeaning::QUANTITY ? 3 : 2),
                 'caption' => implode(' · ', $caption),
                 'unit' => $meaning->kind === ColumnMeaning::PERCENT ? '%' : null,
             ], static fn (mixed $value): bool => $value !== null);
@@ -164,17 +303,46 @@ final class SqlWidgetBuilder
             $groups[$this->unitKey($meaning)][$name] = $meaning;
         }
 
+        $nonzero = array_filter($groups, static function (array $group) use ($rows): bool {
+            foreach ($group as $name => $meaning) {
+                foreach ($rows as $row) {
+                    if (is_numeric($row[$name] ?? null) && (float) $row[$name] !== 0.0) {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        });
         $widgets = [];
 
-        foreach (array_slice($groups, 0, 2, true) as $group) {
-            $widget = $isTime ? $this->timeChart($rows, $dimension, $group) : $this->categoryChart($rows, $dimension, $group);
-
-            if ($widget !== null) {
-                $widgets[] = $widget;
+        $ranges = [];
+        foreach ($nonzero ?: $groups as $group) {
+            foreach (array_chunk($group, 3, true) as $series) {
+                $widget = $isTime ? $this->timeChart($rows, $dimension, $series) : $this->categoryChart($rows, $dimension, $series);
+                if ($widget !== null) {
+                    $widgets[] = $widget;
+                }
+                if (count($widgets) >= self::MAX_WIDGETS - 1) {
+                    break 2;
+                }
+            }
+            foreach ($group as $name => $meaning) {
+                $values = array_filter(array_column($rows, $name), 'is_numeric');
+                if (count($values) < 2 || (float) min($values) === (float) max($values)) {
+                    continue;
+                }
+                $unit = $meaning->unitLabel();
+                $ranges[] = [
+                    'type' => 'range',
+                    'title' => $meaning->title.($unit && ! str_ends_with($meaning->title, $unit) ? ', '.$unit : '').' · по строкам с данными ('.count($values).')',
+                    'min' => (float) min($values), 'max' => (float) max($values),
+                    'avg' => round(array_sum($values) / count($values), $meaning->kind === ColumnMeaning::QUANTITY ? 3 : 2),
+                ];
             }
         }
 
-        return $widgets;
+        return [...$widgets, ...$ranges];
     }
 
     /**
@@ -323,12 +491,11 @@ final class SqlWidgetBuilder
     }
 
     /**
-     * @param  array<string, ColumnMeaning>  $visible
+     * @param  array<string, ColumnMeaning>  $shown
      * @return array<string, mixed>
      */
-    private function table(SqlResult $result, array $visible): array
+    private function table(SqlResult $result, array $shown, ?int $totalRows): array
     {
-        $shown = array_slice($visible, 0, self::TABLE_COLUMNS, true);
         $columns = array_keys($shown);
         $dateColumn = array_key_first(array_filter($shown, static fn (ColumnMeaning $meaning): bool => $meaning->kind === ColumnMeaning::DATE));
         $grain = $dateColumn === null ? 'day' : $this->grainOf(array_map(static fn (array $row): string => (string) ($row[$dateColumn] ?? ''), $result->rows));
@@ -341,7 +508,7 @@ final class SqlWidgetBuilder
                 $value = $row[$name] ?? null;
                 $line[$name] = match (true) {
                     $value === null => null,
-                    $meaning->isNumeric() && is_numeric($value) => round((float) $value, 2),
+                    $meaning->isNumeric() && is_numeric($value) => round((float) $value, $meaning->kind === ColumnMeaning::QUANTITY ? 3 : 2),
                     $meaning->kind === ColumnMeaning::DATE => $this->readable((string) $value, $grain),
                     default => (string) $value,
                 };
@@ -358,11 +525,11 @@ final class SqlWidgetBuilder
             }
         }
 
-        $total = count($result->rows);
+        $total = $totalRows ?? count($result->rows);
 
         return [
             'type' => 'table',
-            'title' => $total > self::TABLE_ROWS ? 'Результат запроса (первые '.self::TABLE_ROWS.' из '.$total.')' : 'Результат запроса',
+            'title' => $total > count($rows) ? 'Результат запроса (первые '.count($rows).' из '.$total.')' : 'Результат запроса',
             'columns' => $columns,
             'column_titles' => array_map(static function (ColumnMeaning $meaning): string {
                 $unit = $meaning->kind === ColumnMeaning::PERCENT ? '%' : $meaning->unit;

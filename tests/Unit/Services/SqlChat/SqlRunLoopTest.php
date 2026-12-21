@@ -72,6 +72,36 @@ final class SqlRunLoopTest extends TestCase
         return FakeSqlExecutor::result(['revenue'], ['Float64'], [['revenue' => $value]]);
     }
 
+    public function test_a_missing_total_and_an_extra_rank_are_corrected_before_execution(): void
+    {
+        $request = new SqlPlanRequest('Сколько было магазинов с продажами и кто в топ-3 по выручке?', '2026-12-19', 'sales');
+        $sql = 'SELECT store, sum(revenue) AS turnover, count() OVER () AS matches_total FROM sales GROUP BY store ORDER BY turnover DESC LIMIT 3';
+        $llm = new ScriptedLlm([
+            $this->reply(str_replace(', count() OVER () AS matches_total', '', $sql), null),
+            $this->reply(str_replace('LIMIT 3', 'LIMIT 4', $sql), null),
+            $this->reply($sql, null),
+        ]);
+        $executor = new FakeSqlExecutor([FakeSqlExecutor::result(['store', 'turnover', 'matches_total'], ['String', 'Float64', 'UInt64'], [
+            ['store' => 'Центр', 'turnover' => 80, 'matches_total' => 1],
+        ])]);
+        [$run] = $this->finish($this->loop($llm, $executor)->run($request, AccessScope::unrestricted()));
+        $this->assertNull($run->failure);
+        $this->assertCount(2, $run->problems);
+        $this->assertSame(1, $executor->runs);
+        $this->assertSame($sql, $run->plan->sql);
+    }
+
+    public function test_a_single_ranking_of_weights_and_pieces_is_corrected_before_execution(): void
+    {
+        $mixed = "SELECT product_name, unit, round(sum(quantity), 3) AS sold FROM sales WHERE date >= '2026-11-01' AND date < '2026-12-01' GROUP BY product_name, unit ORDER BY sold ASC LIMIT 20";
+        $llm = new ScriptedLlm([$this->reply($mixed), $this->good()]);
+        $executor = new FakeSqlExecutor([$this->one()]);
+        [$run] = $this->finish($this->loop($llm, $executor)->run($this->request(), AccessScope::unrestricted()));
+        $this->assertSame('units', $run->problems[0]['kind']);
+        $this->assertSame(1, $executor->runs);
+        $this->assertCount(2, $llm->calls);
+    }
+
     public function test_a_good_query_runs_once_without_fixes(): void
     {
         $llm = new ScriptedLlm([$this->good()]);
@@ -231,5 +261,31 @@ final class SqlRunLoopTest extends TestCase
         $this->assertTrue(SqlRunLoop::isZero(FakeSqlExecutor::result(['a', 'b'], ['String', 'Float64'], [['a' => 'x', 'b' => '0.00']])));
         $this->assertFalse(SqlRunLoop::isZero(FakeSqlExecutor::result(['a'], ['Float64'], [['a' => '0'], ['a' => '5']])));
         $this->assertFalse(SqlRunLoop::isZero(FakeSqlExecutor::result(['a'], ['String'], [['a' => 'x']])));
+    }
+
+    public function test_a_label_or_a_projection_cannot_replace_a_filter_even_during_repair(): void
+    {
+        $sql = "SELECT store, 'channel' AS label, sum(revenue) AS total FROM sales GROUP BY store";
+        $reply = json_encode(['interpretation' => 'С отбором', 'sql' => $sql, 'filters' => [
+            ['column' => 'channel', 'value' => 'channel'], ['column' => 'store', 'value' => 'Амид'],
+        ]], JSON_THROW_ON_ERROR);
+        $llm = new ScriptedLlm([$reply, $this->reply($sql, null), $this->reply($sql, null)]);
+        $executor = new FakeSqlExecutor;
+        [$run] = $this->finish($this->loop($llm, $executor)->run($this->request(), null));
+        $this->assertSame(0, $executor->runs);
+        $this->assertSame([['column' => 'channel', 'exists' => false], ['column' => 'store', 'exists' => true]], $run->missingDimensions);
+    }
+
+    public function test_a_truncated_table_is_counted_before_the_limit(): void
+    {
+        $validator = new FakeSqlValidator;
+        $executor = new FakeSqlExecutor([
+            new SqlResult(['store'], ['String'], [['store' => 'Магазин']], 0.1, true),
+            FakeSqlExecutor::result(['total_rows'], ['UInt64'], [['total_rows' => '529']]),
+        ]);
+        $llm = new ScriptedLlm([$this->reply('SELECT store FROM sales GROUP BY store ORDER BY store', null)]);
+        [$run] = $this->finish($this->loop($llm, $executor, $validator)->run($this->request(), null));
+        $this->assertSame(529, $run->totalRows);
+        $this->assertSame('SELECT count() AS total_rows FROM (SELECT store FROM sales GROUP BY store)', $validator->seen[1]);
     }
 }

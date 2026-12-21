@@ -14,6 +14,7 @@ use App\Services\SqlChat\Contracts\ValidatedSql;
 use App\Services\SqlChat\SqlAnswerComposer;
 use App\Services\SqlChat\SqlPlan;
 use App\Services\SqlChat\SqlRun;
+use App\Services\Verification\NumericProvenanceChecker;
 use Illuminate\Support\Carbon;
 use Tests\Support\SqlChat\FakeSqlCatalog;
 use Tests\Support\SqlChat\ScriptedLlm;
@@ -75,6 +76,25 @@ final class SqlAnswerComposerTest extends TestCase
         return new SqlResult(['revenue'], ['Float64'], [['revenue' => $value]], 0.1, false);
     }
 
+    public function test_a_compound_question_gets_the_full_count_once_before_the_ranking(): void
+    {
+        $result = new SqlResult(['store', 'revenue', 'matches_total'], ['String', 'Float64', 'UInt64'], [
+            ['store' => 'Центр', 'revenue' => 908, 'matches_total' => '123'],
+            ['store' => 'Юг', 'revenue' => 702, 'matches_total' => '123'],
+        ], 0.1, false);
+        $run = $this->makeRun($result, ['resultColumns' => [
+            ['name' => 'store', 'title' => 'Магазин', 'kind' => 'label'],
+            ['name' => 'matches_total', 'title' => 'Всего магазинов', 'kind' => 'count'],
+            ['name' => 'revenue', 'title' => 'Выручка', 'kind' => 'money'],
+        ]]);
+        $answer = $this->compose(new ScriptedLlm, $run, 'Сколько магазинов и топ-2 по выручке?');
+        $this->assertStringStartsWith('**Всего магазинов — 123.**', $answer->content);
+        $this->assertSame(1, substr_count($answer->content, '123'));
+        $this->assertStringContainsString('Центр', $answer->content);
+        $this->assertStringContainsString('Юг', $answer->content);
+        $this->assertSame($result->rows, $answer->toolCall->result['data']['rows']);
+    }
+
     public function test_the_text_of_the_model_is_kept_when_its_numbers_come_from_the_table(): void
     {
         $llm = new ScriptedLlm(['Выручка сети за ноябрь составила 12 345 678,90 сомони.']);
@@ -82,7 +102,7 @@ final class SqlAnswerComposerTest extends TestCase
         $answer = $this->compose($llm, $this->makeRun($this->oneNumber()));
 
         $this->assertTrue($answer->modelText);
-        $this->assertStringContainsString('12 345 678,90 сомони', $answer->content);
+        $this->assertStringContainsString("12\u{00A0}345\u{00A0}678,90 сомони", $answer->content, 'числа в тексте пишет код: разряды неразрывным пробелом');
         $this->assertSame(AnswerStatus::Ok, $answer->status);
     }
 
@@ -141,9 +161,9 @@ final class SqlAnswerComposerTest extends TestCase
         $answer = $this->compose(new ScriptedLlm, $this->makeRun($result, ['resultColumns' => [['name' => 'store', 'title' => 'Магазин', 'source' => null, 'kind' => 'label'], ['name' => 'revenue', 'title' => 'Выручка', 'source' => 'sales.revenue', 'kind' => 'money']]]));
 
         $this->assertStringContainsString('| Магазин | Выручка, сомони |', $answer->content);
-        $this->assertStringContainsString('| Амид-15 |', $answer->content);
-        $this->assertStringNotContainsString('| Амид-16 |', $answer->content);
-        $this->assertStringContainsString('Показаны первые 15 из 20 строк', $answer->content);
+        $this->assertStringContainsString('| Амид-10 |', $answer->content);
+        $this->assertStringNotContainsString('| Амид-11 |', $answer->content);
+        $this->assertStringContainsString('Показано строк — 10 из 20.', $answer->content);
     }
 
     public function test_a_window_beyond_the_loaded_data_is_named_first_by_the_code(): void
@@ -158,7 +178,31 @@ final class SqlAnswerComposerTest extends TestCase
 
         $this->assertStringStartsWith('*Запрошено:* декабрь 2026', $answer->content);
         $this->assertStringContainsString('показан период 1 декабря 2026 — 18 декабря 2026', $answer->content);
-        $this->assertStringContainsString('Выручка — 5 000 сомони.', $answer->content);
+        $this->assertStringContainsString("Выручка — 5\u{00A0}000,00 сомони.", $answer->content);
+    }
+
+    public function test_preview_counts_are_verifiable_when_the_result_is_larger_than_the_panel(): void
+    {
+        $rows = array_fill(0, 100, ['revenue' => 75]);
+        $result = new SqlResult(['revenue'], ['Float64'], $rows, 0.1, true);
+        $run = $this->makeRun($result);
+        $answer = $this->compose(new ScriptedLlm, new SqlRun($run->plan, $run->validated, $result, totalRows: 478));
+        $this->assertStringContainsString('10 из 478', $answer->content);
+        $this->assertSame([], app(NumericProvenanceChecker::class)->findUnsourced($answer->content, [$answer->toolCall]));
+
+        $unknown = $this->compose(new ScriptedLlm, $run);
+        $this->assertStringContainsString('Точное число строк определить не удалось', $unknown->content);
+        $this->assertNull($unknown->toolCall->result['data']['total_rows']);
+    }
+
+    public function test_the_last_partial_day_cannot_complete_a_week(): void
+    {
+        $this->catalog = new FakeSqlCatalog('2026-11-29', false);
+        $result = new SqlResult(['week_start', 'revenue'], ['Date', 'Float64'], [['week_start' => '2026-11-23', 'revenue' => 100]], 0.1, false);
+        $run = $this->makeRun($result, ['sql' => 'SELECT toMonday(date) AS week_start, sum(revenue) AS revenue FROM sales GROUP BY week_start']);
+        $answer = $this->compose(new ScriptedLlm(['Продажи за полную неделю выросли.']), $run);
+        $this->assertFalse($answer->modelText);
+        $this->assertStringContainsString('6 из 7', $answer->content);
     }
 
     public function test_an_undated_question_shows_the_date_of_the_available_data(): void
@@ -242,7 +286,8 @@ final class SqlAnswerComposerTest extends TestCase
         $this->assertSame('1 ноября 2026 — 30 ноября 2026', $data['period_text']);
         $this->assertSame(['store = Амид-5'], $data['filters_text']);
         $this->assertSame('12345678.9', $data['rows'][0]['revenue']);
-        $this->assertStringContainsString('**Как получено.** Выручка сети за ноябрь 2026. Представления: sales.', $data['answer_appendix']);
+        $this->assertStringContainsString('**Как получено.** Выручка сети за ноябрь 2026. Представления: Продажи.', $data['answer_appendix']);
+        $this->assertSame(['Продажи'], $data['view_titles']);
         $this->assertStringContainsString('Допущения: Возвраты не вычтены.', $data['answer_appendix']);
         $this->assertStringContainsString("```sqlquery\nSELECT sum(revenue) AS revenue FROM sales WHERE date >= '2026-11-01' AND date < '2026-12-01' LIMIT 200\n```", $data['answer_appendix']);
     }

@@ -15,6 +15,7 @@ final class FakeSqlCatalog implements SemanticCatalog
     public function __construct(
         public ?string $salesLast = '2026-12-18',
         public bool $salesLastComplete = true,
+        public ?string $salesFirst = null,
     ) {}
 
     public function promptText(): string
@@ -27,10 +28,15 @@ final class FakeSqlCatalog implements SemanticCatalog
         return ['sales', 'stock'];
     }
 
+    public function viewTitle(string $view): string
+    {
+        return ['sales' => 'Продажи', 'stock' => 'Остатки'][$view] ?? $view;
+    }
+
     public function columnsOf(string $view): array
     {
         return match ($view) {
-            'sales' => ['date', 'store', 'product', 'revenue', 'quantity', 'margin', 'cost_known'],
+            'sales' => ['date', 'store', 'store_number', 'product', 'product_name', 'category', 'unit', 'revenue', 'quantity', 'quantity_pcs', 'quantity_kg', 'margin', 'cost_known'],
             'stock' => ['store', 'product', 'quantity'],
             default => [],
         };
@@ -60,7 +66,7 @@ final class FakeSqlCatalog implements SemanticCatalog
     public function dataWindow(string $view): array
     {
         return $view === 'sales'
-            ? ['last_date' => $this->salesLast, 'last_day_complete' => $this->salesLastComplete]
+            ? ['last_date' => $this->salesLast, 'last_day_complete' => $this->salesLastComplete, 'first_date' => $this->salesFirst]
             : ['last_date' => null, 'last_day_complete' => true];
     }
 }

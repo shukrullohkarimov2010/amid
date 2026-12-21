@@ -13,7 +13,7 @@ final readonly class SqlQuestion
 {
     /**
      * @param  list<array{role: string, content: string}>  $history  реплики диалога (последние)
-     * @param  list<array{question: string, interpretation: string, sql: string|null, period: array<string, mixed>|null}>  $turns  прошлые ходы движка с их запросами
+     * @param  list<array{question: string, interpretation: string, sql: string|null, period: array<string, mixed>|null, selection?:array|null}>  $turns  прошлые ходы движка с их запросами
      * @param  array{start: string, end: string}|null  $periodOverride  период, выбранный на панели
      * @param  list<string>  $askedBefore  вопросы, которые уже задавались или предлагались: не предлагать снова
      */

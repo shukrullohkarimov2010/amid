@@ -85,7 +85,7 @@ final class SqlChatEngineModeTest extends TestCase
         $this->assertSame('sql', $response->metadata['engine']);
         $this->assertSame('llm', $response->source);
         $this->assertSame('ok', $response->metadata['status']);
-        $this->assertStringContainsString('12 345 678,90 сомони', $response->content);
+        $this->assertStringContainsString("12\u{00A0}345\u{00A0}678,90 сомони", $response->content);
         $this->assertSame('sql_query', $response->metadata['tool_calls'][0]->name);
         $this->assertSame('kpi', $response->metadata['widgets'][0]['type']);
         $this->assertSame(1, $this->executor->runs);
@@ -115,7 +115,7 @@ final class SqlChatEngineModeTest extends TestCase
         $this->assertStringContainsString('"id":"plan"', $events);
         $this->assertStringContainsString('"id":"fetch"', $events);
         $this->assertStringContainsString('event: token', $events);
-        $this->assertStringContainsString('12 345 678,90 сомони', $events);
+        $this->assertStringContainsString("12\u{00A0}345\u{00A0}678,90 сомони", $events);
         $this->assertStringContainsString('event: status', $events);
         $this->assertSame(1, preg_match('/event: done\ndata: (.*)\n/', $events, $match));
         $done = json_decode($match[1], true, flags: JSON_THROW_ON_ERROR);

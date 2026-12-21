@@ -29,8 +29,11 @@ final class SalesView extends ViewSpec
     public function description(): string
     {
         return 'Одна строка — позиция в чеке. Возвратов покупателей здесь нет (они в customer_returns). Период — колонка date. '
-            .'Выручка и маржа — в сомони. Себестоимость заведена не везде: где cost_known = 0, cost и margin = NULL, а выручка '
-            .'учитывается. Процент маржи: 100 * sum(margin) / sum(revenue_with_cost) (не делить на sum(revenue)). '
+            .'Выручка и маржа — в сомони. Маржа и себестоимость даны как в учёте: sum(margin) — маржа по всем строкам; где себестоимость не '
+            .'заведена (cost_known = 0), маржа строки равна выручке, поэтому итог завышен — приложение само проверит долю таких строк по '
+            .'твоим отборам и добавит оговорку с числами, не пиши её сам. Процент маржи: 100 * sum(margin) / nullIf(sum(revenue), 0). '
+            .'Маржа только по строкам с известной себестоимостью — margin_known и revenue_with_cost (бери их, если человек просит '
+            .'«только по известной себестоимости»). '
             .'Количество разных единиц не складывать: quantity_pcs — штуки, quantity_kg — килограммы, либо группируй по unit.';
     }
 
@@ -45,9 +48,10 @@ final class SalesView extends ViewSpec
             ...$this->quantityColumns('проданное количество'),
             new Column('revenue', 'Float64', 'выручка строки', isMoney: true),
             new Column('cost_known', 'UInt8', '1 — себестоимость строки заведена, 0 — нет (в данных нули и копейки)'),
-            new Column('cost', 'Nullable(Float64)', 'себестоимость строки; NULL, если cost_known = 0', isMoney: true),
-            new Column('margin', 'Nullable(Float64)', 'маржа строки (выручка минус себестоимость); NULL, если cost_known = 0', isMoney: true),
-            new Column('revenue_with_cost', 'Float64', 'выручка только по строкам с известной себестоимостью (0 у остальных); знаменатель процента маржи', isMoney: true),
+            new Column('cost', 'Float64', 'себестоимость строки как в учёте (где cost_known = 0 — ноль или копейки)', isMoney: true),
+            new Column('margin', 'Float64', 'маржа строки как в учёте (выручка минус себестоимость; где cost_known = 0 — равна выручке)', isMoney: true),
+            new Column('margin_known', 'Nullable(Float64)', 'ТОЛЬКО по прямой просьбе («по известной себестоимости»): маржа строки с заведённой себестоимостью, иначе NULL. По умолчанию бери margin, а не эту колонку', isMoney: true),
+            new Column('revenue_with_cost', 'Float64', 'ТОЛЬКО вместе с margin_known: выручка строк с известной себестоимостью (0 у остальных); знаменатель процента маржи по известной себестоимости', isMoney: true),
             new Column('unit_price', 'Nullable(Float64)', 'цена продажи за единицу (выручка / количество): за штуку или за килограмм по unit', isMoney: true),
         ];
     }
@@ -61,8 +65,10 @@ final class SalesView extends ViewSpec
     {
         $notes = [];
 
-        if (array_intersect($usedColumns, ['margin', 'cost', 'revenue_with_cost'])) {
-            $notes[] = 'У части строк продаж себестоимость не заведена: маржа и себестоимость посчитаны только по строкам, где она известна.';
+        if (array_intersect($usedColumns, ['margin', 'cost'])) {
+            $notes[] = 'Себестоимость заведена не во всех строках продаж: где её нет, маржа равна выручке, поэтому итоговая маржа и её процент завышены. Верно только «по строкам с известной себестоимостью».';
+        } elseif (array_intersect($usedColumns, ['margin_known', 'revenue_with_cost', 'cost_known'])) {
+            $notes[] = 'Маржа посчитана только по строкам продаж с известной себестоимостью: строки без неё в маржу не вошли.';
         }
 
         if (in_array('quantity', $usedColumns, true) && ! in_array('unit', $usedColumns, true)) {
@@ -85,7 +91,7 @@ final class SalesView extends ViewSpec
 
         return 'SELECT date, day_complete, sku, product_name, category, unit, store, store_number, document_id, quantity, '
             .$this->quantitySplitSql().', revenue, cost_known, '
-            .'if(cost_known = 1, cost_raw, NULL) AS cost, if(cost_known = 1, margin_raw, NULL) AS margin, '
+            .'cost_raw AS cost, margin_raw AS margin, if(cost_known = 1, margin_raw, NULL) AS margin_known, '
             .'if(cost_known = 1, revenue, 0) AS revenue_with_cost, revenue / nullIf(quantity, 0) AS unit_price '
             .'FROM (SELECT t.date AS date, toUInt8(t.date <= '.$complete.') AS day_complete, t.sku AS sku, t.product_name AS product_name, '
             ."t.category AS category, {$unit} AS unit, ".Fragments::storeName('t.warehouse').' AS store, '

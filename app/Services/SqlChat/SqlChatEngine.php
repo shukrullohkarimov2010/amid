@@ -27,6 +27,8 @@ final class SqlChatEngine
         private readonly SqlWidgetBuilder $widgets,
         private readonly ColumnMeanings $columns,
         private readonly EntityHints $hints,
+        private readonly SalesConsultation $consultant,
+        private readonly SupplierOverview $suppliers,
     ) {}
 
     /**
@@ -35,11 +37,21 @@ final class SqlChatEngine
     public function answer(SqlQuestion $question): Generator
     {
         try {
-            return yield from $this->answerWithin($question);
+            $outcome = yield from $this->answerWithin($question);
         } catch (SqlAccessDeniedException $e) {
             // Роли закрыт доступ к этим данным: текст исключения написан для человека.
-            return new SqlOutcome(SqlOutcome::DIALOGUE, $e->getMessage(), AnswerStatus::Forbidden, extra: ['engine' => 'sql']);
+            $outcome = new SqlOutcome(SqlOutcome::DIALOGUE, $e->getMessage(), AnswerStatus::Forbidden, extra: ['engine' => 'sql']);
         }
+
+        if ($outcome->isAnswer() || $outcome->widgets !== []) {
+            return $outcome;
+        }
+
+        return new SqlOutcome(
+            $outcome->kind, $outcome->content, $outcome->status, $outcome->toolCalls,
+            $this->widgets->guidance($outcome->status, $outcome->content, $outcome->clarification['options'] ?? []),
+            $outcome->suggestions, $outcome->clarification, $outcome->extra,
+        );
     }
 
     /**
@@ -51,6 +63,35 @@ final class SqlChatEngine
             throw SqlAccessDeniedException::noAnalytics();
         }
         $scope = AccessScope::forUser($question->user);
+        $supplierLimit = $this->suppliers->requestedLimit($question);
+        if ($supplierLimit !== null) {
+            yield ['id' => 'fetch', 'title' => 'Проверяю справочник поставщиков', 'status' => 'running'];
+            $outcome = $this->suppliers->answer($question, $supplierLimit, $scope);
+            yield ['id' => 'fetch', 'title' => 'Проверка завершена', 'status' => 'done'];
+
+            return $outcome;
+        }
+        if ($question->turns === [] && $question->history === []
+            && preg_match('/^как\s+(?:повысить|поднять|увеличить|улучшить)\s+(?:их продажи|продажи этих товаров)[?.! ]*$/iu', trim($question->text))) {
+            return new SqlOutcome(
+                SqlOutcome::DIALOGUE, 'Какие товары вы имеете в виду?', AnswerStatus::NeedsClarification,
+                widgets: [
+                    ['type' => 'empty', 'title' => 'По одному товару', 'caption' => 'Напишите название или артикул. Добавьте магазин, если нужно проверить одну точку.'],
+                    ['type' => 'empty', 'title' => 'По группе товаров', 'caption' => 'Укажите категорию или попросите найти товары с самой низкой выручкой за нужный месяц.'],
+                    ['type' => 'empty', 'title' => 'По списку', 'caption' => 'Запросите список товаров в этом чате и задайте вопрос о росте продаж следующим сообщением.'],
+                ],
+                extra: ['engine' => 'sql'],
+            );
+        }
+        $hints = $this->hints->for($question->text, $question->user);
+
+        // Магазина с названным номером нет и никакого другого магазина в вопросе нет: отвечает код, без модели.
+        $missing = $this->hints->missingStore();
+
+        if ($missing !== null && ! $this->hints->namesKnownStore()) {
+            return $this->missingStore($missing, $question);
+        }
+
         $request = new SqlPlanRequest(
             question: $question->text,
             today: now()->format('Y-m-d'),
@@ -58,13 +99,29 @@ final class SqlChatEngine
             windows: $this->windows(),
             history: $question->history,
             turns: $question->turns,
-            hints: $this->hints->for($question->text, $question->user),
+            hints: $hints,
             roleNote: $this->roleNote($scope),
             periodOverride: $question->periodOverride,
             language: $question->language,
+            candidates: $this->hints->candidates(),
         );
 
         $run = yield from $this->loop->run($request, $scope);
+
+        if ($run->missingDimensions !== []) {
+            return $this->missingDimension($run, $question);
+        }
+
+        if ($run->unresolved !== []) {
+            $words = '«'.implode('», «', $run->unresolved).'»';
+
+            return new SqlOutcome(
+                SqlOutcome::DIALOGUE,
+                __('Не понял, что значит :words: это не похоже на название товара, категории или магазина. Уточните, что именно посчитать, и я отвечу.', ['words' => $words], $question->language),
+                AnswerStatus::NeedsClarification,
+                extra: ['engine' => 'sql', 'interpretation' => $run->plan->interpretation],
+            );
+        }
 
         if ($run->failure !== null) {
             Log::warning('SQL-чат: запрос не удалось построить', ['problems' => $run->problems, 'question' => mb_substr($question->text, 0, 200)]);
@@ -78,6 +135,14 @@ final class SqlChatEngine
         }
 
         $plan = $run->plan;
+
+        if ($plan->consultation !== null) {
+            yield ['id' => 'fetch', 'title' => 'Проверяю продажи, чеки и запас', 'status' => 'running'];
+            $outcome = $this->consultant->answer($request, $plan, $scope);
+            yield ['id' => 'fetch', 'title' => 'Проверка завершена', 'status' => 'done'];
+
+            return $outcome;
+        }
 
         if ($plan->refusal !== null) {
             return $this->refusal($plan, $question);
@@ -103,7 +168,7 @@ final class SqlChatEngine
         $composed = $this->composer->compose($question->text, $run, $meanings, $question->language);
         $data = $composed->toolCall->result['data'] ?? [];
 
-        $widgets = $this->widgets->build($run->result, $meanings, $plan->period, $data['data_last_available_date'] ?? null, (string) ($data['currency'] ?? ''));
+        $widgets = $this->widgets->build($run->result, $meanings, $this->panelPeriod($plan), $data['data_last_available_date'] ?? null, (string) ($data['currency'] ?? ''), $run->totalRows, $data);
 
         return new SqlOutcome(
             SqlOutcome::ANSWER,
@@ -113,6 +178,72 @@ final class SqlChatEngine
             widgets: $widgets,
             suggestions: $this->suggestions($plan, $question),
             extra: ['engine' => 'sql', 'interpretation' => $plan->interpretation, 'sql_turn' => $this->turn($question, $plan), 'sql_fixes' => count($run->problems)],
+        );
+    }
+
+    /**
+     * Период для панели над виджетами. У ответов, где сравниваются окна или несколько частей с разными периодами, он не
+     * показывается: смена одной пары дат не сдвигает остальные окна, и человек получил бы число за другой период, чем он думает.
+     *
+     * @return array{start: string, end: string, named: string|null}|null
+     */
+    private function panelPeriod(SqlPlan $plan): ?array
+    {
+        $partsWithPeriod = count(array_filter($plan->parts, static fn (array $part): bool => $part['period'] !== null));
+
+        if ($plan->comparison !== null || $partsWithPeriod >= 2 || count(SqlPeriod::datesIn((string) $plan->sql)) >= 3) {
+            return null;
+        }
+
+        return $plan->period;
+    }
+
+    /**
+     * Условия вопроса, которые не удалось применить: общий итог вместо них не показывается.
+     */
+    private function missingDimension(SqlRun $run, SqlQuestion $question): SqlOutcome
+    {
+        $missing = array_values(array_filter($run->missingDimensions, static fn (array $item): bool => ! $item['exists']));
+        $names = implode(', ', array_map(static fn (array $item): string => '«'.$item['column'].'»', $run->missingDimensions));
+        $views = $run->validated?->views ?? [];
+        $dimensions = [];
+        $titles = ['store' => 'магазин', 'category' => 'категория', 'product_name' => 'товар', 'supplier' => 'поставщик', 'unit' => 'единица измерения', 'date' => 'дата'];
+
+        foreach ($views as $view) {
+            foreach ($titles as $column => $title) {
+                if (in_array($column, $this->catalog->columnsOf($view), true)) {
+                    $dimensions[$title] = $title;
+                }
+            }
+        }
+
+        $text = $missing !== []
+            ? __('Такого разреза в данных нет: :names. Общий итог без этого условия не показываю: он ответил бы на другой вопрос.', ['names' => $names], $question->language)
+                .($dimensions === [] ? '' : ' '.__('По этой теме в данных есть: :list.', ['list' => implode(', ', $dimensions)], $question->language))
+            : __('Не удалось применить условие :names к данным, поэтому общий итог без него не показываю: он ответил бы на другой вопрос. Уточните условие.', ['names' => $names], $question->language);
+
+        return new SqlOutcome(
+            SqlOutcome::DIALOGUE,
+            $text,
+            $missing !== [] ? AnswerStatus::NoData : AnswerStatus::NeedsClarification,
+            extra: ['engine' => 'sql', 'interpretation' => $run->plan->interpretation],
+        );
+    }
+
+    /**
+     * Магазина с таким номером нет: прямо так и сказано, с ближайшими.
+     *
+     * @param  array{number: string, similar: list<string>}  $missing
+     */
+    private function missingStore(array $missing, SqlQuestion $question): SqlOutcome
+    {
+        $similar = $missing['similar'] === [] ? '' : ' '.__('Ближайшие: :names.', ['names' => implode('; ', array_map(static fn (string $name): string => '«'.$name.'»', $missing['similar']))], $question->language);
+
+        return new SqlOutcome(
+            SqlOutcome::DIALOGUE,
+            __('Магазина с номером :number в данных нет.', ['number' => $missing['number']], $question->language).$similar,
+            AnswerStatus::NoData,
+            extra: ['engine' => 'sql'],
         );
     }
 
@@ -224,6 +355,7 @@ final class SqlChatEngine
             'interpretation' => $plan->interpretation,
             'sql' => $plan->sql,
             'period' => $plan->period,
+            ...($plan->selection === null ? [] : ['selection' => $plan->selection]),
         ];
     }
 

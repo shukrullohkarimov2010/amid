@@ -26,4 +26,20 @@ final readonly class SqlResult
     {
         return $this->rows === [];
     }
+
+    /** Общий итог до LIMIT выносится из рейтинга только при совпадении во всех строках. */
+    public function matchesTotal(): ?int
+    {
+        $total = $this->rows[0]['matches_total'] ?? null;
+        if (count($this->columns) < 2 || ! is_scalar($total) || ! ctype_digit((string) $total)) {
+            return null;
+        }
+        foreach ($this->rows as $row) {
+            if (($row['matches_total'] ?? null) !== $total) {
+                return null;
+            }
+        }
+
+        return (int) $total;
+    }
 }

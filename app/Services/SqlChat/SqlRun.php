@@ -16,6 +16,12 @@ final readonly class SqlRun
      * @param  list<string>  $diagnostics  факты о пустом или нулевом результате
      * @param  array{start: string, end: string, last: string}|null  $absent  запрошенное окно целиком за последним загруженным днём
      * @param  list<array{kind: string, error: string}>  $problems  что возвращалось модели на исправление
+     * @param  list<string>  $dropped  условия, которые код снял с запроса (слово формы, незаземлённое слово), с причиной — первой строкой ответа
+     * @param  list<string>  $probes  оговорки, посчитанные кодом вторым запросом (доля выручки без себестоимости и т. п.)
+     * @param  list<string>  $unresolved  слова отбора по названию, которые не подтверждены, а исправить запрос не удалось
+     * @param  int|null  $totalRows  сколько строк в результате всего (полный COUNT до предела строк); null — как вернулось
+     * @param  list<string>  $notes  пояснения кода к составу ответа: что попало в отбор, какие ещё единицы есть
+     * @param  list<array{column: string, exists: bool}>  $missingDimensions  условия вопроса, которых нет в выполненном запросе (exists — колонка в данных есть)
      */
     public function __construct(
         public SqlPlan $plan,
@@ -25,6 +31,12 @@ final readonly class SqlRun
         public ?string $failure = null,
         public ?array $absent = null,
         public array $problems = [],
+        public array $dropped = [],
+        public array $probes = [],
+        public array $unresolved = [],
+        public ?int $totalRows = null,
+        public array $notes = [],
+        public array $missingDimensions = [],
     ) {}
 
     public function hasResult(): bool

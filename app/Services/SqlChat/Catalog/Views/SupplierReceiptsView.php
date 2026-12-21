@@ -63,7 +63,7 @@ final class SupplierReceiptsView extends ViewSpec
         }
 
         if (in_array('amount', $usedColumns, true)) {
-            $notes[] = 'Сумма поступлений — по накладным; закупки по регистру (purchases) дают другие суммы.';
+            $notes[] = 'Сумму поступлений посчитали по накладным. Сумма закупок по регистру может отличаться.';
         }
 
         if (in_array('quantity', $usedColumns, true) && ! in_array('unit', $usedColumns, true)) {

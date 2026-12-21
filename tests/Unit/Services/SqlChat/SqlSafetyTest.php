@@ -20,6 +20,11 @@ use Tests\TestCase;
 
 uses(TestCase::class);
 
+it('uses exact statistics and preserves the weekly calendar and literal text', function (): void {
+    $query = app(SqlValidator::class)->validate("SELECT toStartOfWeek(date, 1) AS week_start, median(revenue) AS mid, quantile(0.9)(revenue) AS high FROM sales WHERE store = 'median(revenue)' GROUP BY week_start");
+    expect($query->sql)->toContain('medianExact ( revenue )', 'quantileExact ( 0.9 ) ( revenue )', "'median(revenue)'");
+});
+
 it('rejects requests outside the chat SQL subset', function (string $sql): void {
     expect(fn () => app(SqlValidator::class)->validate($sql))->toThrow(UnsafeSqlException::class);
 })->with([
@@ -45,8 +50,9 @@ it('keeps quoted literals intact and limits only the outer result', function ():
         ->and($query->columns['sales'])->toEqualCanonicalizing(['unit', 'quantity', 'category']);
 });
 
-it('accepts the model WITH block only when it is explicitly allowed', function (): void {
+it('accepts the model WITH block unless it is switched off', function (): void {
     $sql = 'WITH x AS (SELECT store FROM sales LIMIT 3) SELECT store FROM x';
+    config(['sqlchat.allow_with' => false]);
     expect(fn () => app(SqlValidator::class)->validate($sql))->toThrow(UnsafeSqlException::class);
 
     config(['sqlchat.allow_with' => true]);
@@ -139,5 +145,5 @@ it('builds charts and a table with the chosen period', function (string $kind, s
     $rows = array_map(fn (string $key, int $value): array => compact('key') + ['total' => $value], $values, [10, 20, 30]);
     $period = ['start' => '2026-10-01', 'end' => '2026-10-03', 'named' => null];
     $widgets = app(SqlWidgetBuilder::class)->build(new SqlResult(['key', 'total'], ['String', 'Float64'], $rows, 0, false), $meanings, $period, null);
-    expect(array_column($widgets, 'type'))->toBe([$chart, 'table'])->and($widgets[0]['period']['start'])->toBe($period['start']);
+    expect(array_column($widgets, 'type'))->toBe([$chart, 'range', 'table'])->and($widgets[0]['period']['start'])->toBe($period['start']);
 })->with([['label', 'bar'], ['date', 'line']]);

@@ -26,6 +26,8 @@ interface SemanticCatalog
      */
     public function viewNames(): array;
 
+    public function viewTitle(string $view): string;
+
     /**
      * Колонки представления (для проверки запроса).
      *
@@ -53,14 +55,18 @@ interface SemanticCatalog
     /**
      * Валюта и единицы колонки: ['currency' => 'сомони'|null, 'unit' => 'шт'|'кг'|'%'|null].
      *
-     * @return array{currency: string|null, unit: string|null}
+     * `mixed_units` (необязательный): количество без единицы — штуки и килограммы вперемешку; сумму такой колонки без разреза по unit не показывают.
+     *
+     * @return array{currency: string|null, unit: string|null, mixed_units?: bool}
      */
     public function measureInfo(string $view, string $column): array;
 
     /**
      * Последний загруженный день данных по представлению (YYYY-MM-DD) и признак, что этот день неполный.
      *
-     * @return array{last_date: string|null, last_day_complete: bool}
+     * `first_date` (необязательный): первый загруженный день; раньше него данных нет.
+     *
+     * @return array{last_date: string|null, last_day_complete: bool, first_date?: string|null}
      */
     public function dataWindow(string $view): array;
 }

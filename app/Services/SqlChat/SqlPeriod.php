@@ -106,6 +106,51 @@ final class SqlPeriod
         return null;
     }
 
+    /**
+     * Относительные периоды, названные в вопросе словами: «вчера», «на этой неделе», «в прошлом месяце», «за последние 14 дней».
+     * Каждому нужна своя величина в ответе; одно и то же слово дважды считается один раз.
+     *
+     * @return list<string>
+     */
+    public static function relativePhrases(string $question): array
+    {
+        $text = str_replace('ё', 'е', mb_strtolower($question));
+        $patterns = [
+            'позавчера' => '/(?<![\p{L}])позавчера/u',
+            'вчера' => '/(?<![\p{L}])(?<!по)вчера/u',
+            'сегодня' => '/(?<![\p{L}])сегодня/u',
+            'эта неделя' => '/(?:на|за|в)\s+(?:эт\p{L}+|текущ\p{L}+)\s+недел/u',
+            'прошлая неделя' => '/(?:на|за|в)\s+прошл\p{L}+\s+недел/u',
+            'этот месяц' => '/(?:на|за|в)\s+(?:эт\p{L}+|текущ\p{L}+)\s+месяц/u',
+            'прошлый месяц' => '/(?:на|за|в)\s+прошл\p{L}+\s+месяц/u',
+            'этот год' => '/(?:на|за|в)\s+(?:эт\p{L}+|текущ\p{L}+)\s+год/u',
+            'прошлый год' => '/(?:на|за|в)\s+прошл\p{L}+\s+год/u',
+        ];
+        $found = [];
+
+        foreach ($patterns as $name => $pattern) {
+            if (preg_match($pattern, $text) === 1) {
+                $found[] = $name;
+            }
+        }
+
+        preg_match_all('/последн\p{L}+\s+(\d+)\s+(?:дн|недел|месяц)/u', $text, $sliding);
+
+        foreach (array_unique($sliding[0]) as $phrase) {
+            $found[] = $phrase;
+        }
+
+        return $found;
+    }
+
+    /** @param array{last_date?: ?string, last_day_complete?: bool} $window */
+    public static function lastCompleteDate(array $window, string $today): string
+    {
+        $through = min($window['last_date'] ?? $today, $today);
+
+        return $through === $today || ! ($window['last_day_complete'] ?? true) ? self::shift($through, -1) : $through;
+    }
+
     public static function shift(string $date, int $days): string
     {
         return (new \DateTimeImmutable($date))->modify(($days >= 0 ? '+' : '').$days.' days')->format('Y-m-d');

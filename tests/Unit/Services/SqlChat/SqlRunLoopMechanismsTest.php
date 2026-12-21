@@ -1,0 +1,309 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Unit\Services\SqlChat;
+
+use App\Services\SqlChat\Contracts\SqlResult;
+use App\Services\SqlChat\CostProbe;
+use App\Services\SqlChat\FilterProbes;
+use App\Services\SqlChat\SqlExecutionException;
+use App\Services\SqlChat\SqlPlanner;
+use App\Services\SqlChat\SqlPlanRequest;
+use App\Services\SqlChat\SqlRun;
+use App\Services\SqlChat\SqlRunLoop;
+use Generator;
+use Tests\Support\SqlChat\FakeSqlCatalog;
+use Tests\Support\SqlChat\FakeSqlExecutor;
+use Tests\Support\SqlChat\FakeSqlValidator;
+use Tests\Support\SqlChat\ScriptedLlm;
+use Tests\TestCase;
+
+/**
+ * Механизмы цикла ответа, которые работают без модели: заземление отборов по названиям, снятие лишнего условия,
+ * реестр условий, части вопроса и зонды кода (оговорка о себестоимости, состав отбора, другие единицы).
+ */
+final class SqlRunLoopMechanismsTest extends TestCase
+{
+    private const NOVEMBER = ['start' => '2026-11-01', 'end' => '2026-11-30', 'named' => 'ноябрь 2026'];
+
+    private const DATES = "date >= '2026-11-01' AND date < '2026-12-01'";
+
+    private FakeSqlValidator $validator;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->validator = new FakeSqlValidator;
+    }
+
+    /**
+     * @param  array<string, mixed>  $extra
+     */
+    private function reply(string $sql, array $extra = []): string
+    {
+        return (string) json_encode($extra + ['interpretation' => 'Считаем за ноябрь.', 'sql' => $sql, 'period' => self::NOVEMBER], JSON_UNESCAPED_UNICODE);
+    }
+
+    private function loop(ScriptedLlm $llm, FakeSqlExecutor $executor): SqlRunLoop
+    {
+        $catalog = new FakeSqlCatalog;
+
+        return new SqlRunLoop(
+            new SqlPlanner($llm),
+            $this->validator,
+            $executor,
+            $catalog,
+            null,
+            new CostProbe($this->validator, $executor),
+            new FilterProbes($this->validator, $executor, $catalog),
+        );
+    }
+
+    /**
+     * @param  Generator<int, array<string, string>, mixed, SqlRun>  $generator
+     */
+    private function finish(Generator $generator): SqlRun
+    {
+        foreach ($generator as $ignored) {
+            // этапы нужны только потоку
+        }
+
+        return $generator->getReturn();
+    }
+
+    private function answer(string $question, ScriptedLlm $llm, FakeSqlExecutor $executor, array $candidates = []): SqlRun
+    {
+        return $this->finish($this->loop($llm, $executor)->run(new SqlPlanRequest($question, '2026-12-19', 'sales', candidates: $candidates), null));
+    }
+
+    private function revenue(string $value = '1000'): SqlResult
+    {
+        return FakeSqlExecutor::result(['revenue'], ['Float64'], [['revenue' => $value]]);
+    }
+
+    public function test_a_form_word_is_dropped_with_a_note_and_the_rest_of_the_query_runs(): void
+    {
+        $sql = 'SELECT avg(unit_price) AS price FROM sales WHERE '.self::DATES." AND positionCaseInsensitiveUTF8(product_name, 'кукуруз') > 0 AND positionCaseInsensitiveUTF8(product_name, 'банк') > 0";
+        $executor = new FakeSqlExecutor([$this->revenue('55')]);
+
+        $run = $this->answer('Сколько стоит банка кукурузы в магазинах?', new ScriptedLlm([$this->reply($sql)]), $executor);
+
+        $this->assertNull($run->failure);
+        $this->assertGreaterThanOrEqual(1, $executor->runs);
+        $this->assertStringNotContainsString('банк', (string) $run->plan->sql);
+        $this->assertStringContainsString('кукуруз', (string) $run->plan->sql);
+        $this->assertCount(1, $run->dropped);
+        $this->assertStringContainsString('«банк»', $run->dropped[0]);
+    }
+
+    public function test_the_same_works_for_other_form_words_in_other_phrasing(): void
+    {
+        $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES." AND product_name LIKE '%майонез%' AND product_name LIKE '%упаков%'";
+        $run = $this->answer('Выручка по майонезу в упаковке за ноябрь', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([$this->revenue()]));
+
+        $this->assertStringNotContainsString('упаков', (string) $run->plan->sql);
+        $this->assertStringContainsString('«упаков»', $run->dropped[0]);
+    }
+
+    public function test_a_cut_of_a_question_word_goes_back_to_the_model_and_a_proper_query_then_runs(): void
+    {
+        $cut = $this->reply('SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES." AND positionCaseInsensitiveUTF8(product_name, 'карт') > 0");
+        $proper = $this->reply('SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES);
+        $llm = new ScriptedLlm([$cut, $proper]);
+
+        $run = $this->answer('Сколько продано по дисконтным картам за ноябрь?', $llm, new FakeSqlExecutor([$this->revenue()]));
+
+        $this->assertNull($run->failure);
+        $this->assertSame([], $run->unresolved);
+        $this->assertStringContainsString('«карт»', $llm->calls[1][3]['content']);
+        $this->assertStringContainsString('discount_card_sales', $llm->calls[1][3]['content']);
+        $this->assertSame('grounding', $run->problems[0]['kind']);
+    }
+
+    public function test_a_cut_that_survives_every_fix_is_handed_to_the_person_and_nothing_runs(): void
+    {
+        $cut = $this->reply('SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES." AND positionCaseInsensitiveUTF8(product_name, 'мол') > 0");
+        $executor = new FakeSqlExecutor;
+
+        $run = $this->answer('Продажи молочки за ноябрь', new ScriptedLlm([$cut, $cut, $cut]), $executor);
+
+        $this->assertSame(['мол'], $run->unresolved);
+        $this->assertSame(0, $executor->runs);
+        $this->assertNull($run->result);
+    }
+
+    public function test_a_candidate_from_the_directory_lets_a_short_stem_through(): void
+    {
+        $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES." AND positionCaseInsensitiveUTF8(product_name, 'сыр') > 0";
+        $executor = new FakeSqlExecutor([$this->revenue()]);
+
+        $run = $this->answer('Продажи сыров за ноябрь', new ScriptedLlm([$this->reply($sql)]), $executor, ['сыр']);
+
+        $this->assertSame([], $run->unresolved);
+        $this->assertSame([], $run->dropped);
+        $this->assertGreaterThanOrEqual(1, $executor->runs);
+    }
+
+    public function test_an_empty_result_with_a_word_from_nowhere_is_rerun_without_it_and_says_so(): void
+    {
+        $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES." AND positionCaseInsensitiveUTF8(product_name, 'горошек') > 0 AND positionCaseInsensitiveUTF8(product_name, 'консерв') > 0";
+        $executor = new FakeSqlExecutor([FakeSqlExecutor::result(['revenue'], ['Float64'], []), $this->revenue('777')]);
+
+        $run = $this->answer('Сколько продали горошек за ноябрь', new ScriptedLlm([$this->reply($sql)]), $executor, ['горошек']);
+
+        $this->assertGreaterThanOrEqual(2, $executor->runs);
+        $this->assertStringNotContainsString('консерв', (string) $run->plan->sql);
+        $this->assertStringContainsString('горошек', (string) $run->plan->sql);
+        $this->assertStringContainsString('«консерв»', $run->dropped[0]);
+        $this->assertSame('777', $run->result->rows[0]['revenue']);
+    }
+
+    public function test_an_empty_result_with_a_confirmed_word_is_not_rerun_without_it(): void
+    {
+        $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES." AND positionCaseInsensitiveUTF8(product_name, 'горошек') > 0";
+        $executor = new FakeSqlExecutor([FakeSqlExecutor::result(['revenue'], ['Float64'], [])]);
+
+        $run = $this->answer('Сколько продали горошек за ноябрь', new ScriptedLlm([$this->reply($sql)]), $executor, ['горошек']);
+
+        $this->assertSame(1, $executor->runs);
+        $this->assertSame([], $run->dropped);
+        $this->assertTrue($run->result->isEmpty());
+    }
+
+    public function test_a_condition_with_no_such_column_is_returned_and_never_replaced_by_the_grand_total(): void
+    {
+        $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES;
+        $reply = $this->reply($sql, ['filters' => [['column' => 'channel', 'op' => '=', 'value' => 'онлайн']]]);
+        $executor = new FakeSqlExecutor;
+
+        $run = $this->answer('Выручка онлайн-канала за ноябрь', new ScriptedLlm([$reply, $reply, $reply]), $executor);
+
+        $this->assertSame(0, $executor->runs);
+        $this->assertSame([['column' => 'channel', 'exists' => false]], $run->missingDimensions);
+        $this->assertNull($run->result);
+    }
+
+    public function test_a_condition_the_model_applies_under_another_name_is_not_a_false_alarm(): void
+    {
+        $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE store_number = 5 AND '.self::DATES;
+        $reply = $this->reply($sql, ['filters' => [['column' => 'магазин', 'op' => '=', 'value' => 'Амид-5'], ['column' => 'store', 'op' => '=', 'value' => 5]]]);
+        $executor = new FakeSqlExecutor([$this->revenue()]);
+
+        $run = $this->answer('Выручка магазина 5 за ноябрь', new ScriptedLlm([$reply]), $executor);
+
+        $this->assertSame([], $run->missingDimensions);
+        $this->assertSame(1, $executor->runs);
+    }
+
+    public function test_several_named_periods_need_their_own_parts_and_the_model_is_asked_again(): void
+    {
+        $sql = "SELECT sumIf(revenue, date = '2026-12-09') AS revenue_one, sumIf(revenue, date >= '2026-12-01') AS revenue_two FROM sales WHERE date >= '2026-12-01' AND date < '2026-12-10'";
+        $plain = $this->reply($sql, ['period' => ['start' => '2026-12-01', 'end' => '2026-12-09', 'named' => null]]);
+        $withParts = $this->reply($sql, ['period' => ['start' => '2026-12-01', 'end' => '2026-12-09', 'named' => null], 'parts' => [
+            ['what' => 'вчера', 'column' => 'revenue_one', 'period' => ['start' => '2026-12-09', 'end' => '2026-12-09']],
+            ['what' => 'этот месяц', 'column' => 'revenue_two', 'period' => ['start' => '2026-12-01', 'end' => '2026-12-09']],
+        ]]);
+        $result = FakeSqlExecutor::result(['revenue_one', 'revenue_two'], ['Float64', 'Float64'], [['revenue_one' => 5, 'revenue_two' => 50]]);
+        $llm = new ScriptedLlm([$plain, $withParts]);
+
+        $run = $this->answer('Сколько продали вчера и в этом месяце?', $llm, new FakeSqlExecutor([$result]));
+
+        $this->assertNull($run->failure);
+        $this->assertSame('parts', $run->problems[0]['kind']);
+        $this->assertCount(2, $run->plan->parts);
+    }
+
+    public function test_a_part_that_points_to_a_missing_column_is_returned_once_the_result_is_known(): void
+    {
+        $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES;
+        $wrong = $this->reply($sql, ['parts' => [['what' => 'маржа', 'column' => 'margin_total']]]);
+        $right = $this->reply($sql, ['parts' => [['what' => 'выручка', 'column' => 'revenue']]]);
+        $executor = new FakeSqlExecutor([$this->revenue(), $this->revenue()]);
+
+        $run = $this->answer('Выручка за ноябрь', new ScriptedLlm([$wrong, $right]), $executor);
+
+        $this->assertSame(2, $executor->runs);
+        $this->assertSame('parts', $run->problems[0]['kind']);
+        $this->assertStringContainsString('margin_total', $run->problems[0]['error']);
+    }
+
+    public function test_the_cost_probe_counts_the_uncosted_share_over_the_same_filters_and_period(): void
+    {
+        $sql = 'SELECT store_number, round(sum(margin), 2) AS margin FROM sales WHERE store_number IN (11, 12) AND '.self::DATES.' GROUP BY store_number';
+        $main = FakeSqlExecutor::result(['store_number', 'margin'], ['UInt16', 'Float64'], [['store_number' => 11, 'margin' => 100]]);
+        $probe = FakeSqlExecutor::result(['total_revenue', 'revenue_without_cost', 'margin_known_cost', 'revenue_known_cost'], ['Float64', 'Float64', 'Float64', 'Float64'], [['total_revenue' => 5113796.1, 'revenue_without_cost' => 1374751.6, 'margin_known_cost' => 559760.95, 'revenue_known_cost' => 3739044.5]]);
+
+        $run = $this->answer('Сравни магазины 11 и 12 по марже за ноябрь', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([$main, $probe]));
+
+        $this->assertCount(1, $run->probes);
+        $this->assertStringContainsString('у 26,88 % выручки (1'."\u{00A0}".'374'."\u{00A0}".'751,60 сомони) её нет', $run->probes[0]);
+        $this->assertStringContainsString('маржа — 559'."\u{00A0}".'760,95 сомони (14,97 % выручки этих строк)', $run->probes[0]);
+        $this->assertStringContainsString('store_number IN ( 11 , 12 )', $this->validator->seen[1], 'зонд берёт отборы запроса, а не общий итог');
+        $this->assertStringContainsString("date >= '2026-11-01'", $this->validator->seen[1]);
+    }
+
+    public function test_the_cost_probe_says_so_when_every_line_has_a_cost_and_stays_silent_without_margin_columns(): void
+    {
+        $sql = 'SELECT round(sum(margin), 2) AS margin FROM sales WHERE '.self::DATES;
+        $probe = FakeSqlExecutor::result(['total_revenue', 'revenue_without_cost', 'margin_known_cost', 'revenue_known_cost'], ['Float64', 'Float64', 'Float64', 'Float64'], [['total_revenue' => 100, 'revenue_without_cost' => 0, 'margin_known_cost' => 30, 'revenue_known_cost' => 100]]);
+        $with = $this->answer('Маржа за ноябрь', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([$this->revenue('30'), $probe]));
+        $without = $this->answer('Выручка за ноябрь', new ScriptedLlm([$this->reply('SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES)]), $executor = new FakeSqlExecutor([$this->revenue()]));
+
+        $this->assertStringContainsString('во всех строках продаж этого отбора', $with->probes[0]);
+        $this->assertSame([], $without->probes);
+        $this->assertSame(1, $executor->runs);
+    }
+
+    public function test_a_failed_probe_does_not_fail_the_answer(): void
+    {
+        $sql = 'SELECT round(sum(margin), 2) AS margin FROM sales WHERE '.self::DATES;
+        $run = $this->answer('Маржа за ноябрь', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([$this->revenue('30'), new SqlExecutionException('boom')]));
+
+        $this->assertNull($run->failure);
+        $this->assertSame([], $run->probes);
+    }
+
+    public function test_the_composition_probe_names_what_a_substring_filter_caught(): void
+    {
+        $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES." AND positionCaseInsensitiveUTF8(product_name, 'сыр') > 0";
+        $composition = FakeSqlExecutor::result(['probe_category', 'probe_products', 'category_count', 'product_count'], ['String', 'UInt64', 'UInt64', 'UInt64'], [
+            ['probe_category' => 'Сыры твёрдые', 'probe_products' => 40, 'category_count' => 2, 'product_count' => 45],
+            ['probe_category' => 'Чипсы сырные', 'probe_products' => 5, 'category_count' => 2, 'product_count' => 45],
+        ]);
+
+        $run = $this->answer('Сколько продали сыра в ноябре?', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([$this->revenue(), $composition]), ['сыр']);
+
+        $this->assertCount(1, $run->notes);
+        $this->assertStringContainsString('45 товаров из 2 категорий: «Сыры твёрдые» (40), «Чипсы сырные» (5)', $run->notes[0]);
+    }
+
+    public function test_the_composition_probe_is_silent_for_exact_categories(): void
+    {
+        $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES." AND category = 'Масла подсолнечные'";
+        $executor = new FakeSqlExecutor([$this->revenue()]);
+
+        $run = $this->answer('Продажи подсолнечного масла за ноябрь', new ScriptedLlm([$this->reply($sql)]), $executor);
+
+        $this->assertSame([], $run->notes);
+        $this->assertSame(1, $executor->runs);
+    }
+
+    public function test_the_units_probe_names_the_other_unit_of_the_same_goods_separately(): void
+    {
+        $sql = 'SELECT round(sum(quantity_kg), 1) AS kilograms FROM sales WHERE '.self::DATES." AND category = 'Мандарин'";
+        $units = FakeSqlExecutor::result(['probe_unit', 'probe_quantity', 'probe_revenue'], ['String', 'Float64', 'Float64'], [
+            ['probe_unit' => 'кг', 'probe_quantity' => 84252.3, 'probe_revenue' => 1000000.5],
+            ['probe_unit' => 'шт', 'probe_quantity' => 159, 'probe_revenue' => 5148.16],
+        ]);
+        $this->validator = new FakeSqlValidator(views: ['sales']);
+
+        $run = $this->answer('Сколько килограммов мандаринов продали за ноябрь?', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([FakeSqlExecutor::result(['kilograms'], ['Float64'], [['kilograms' => 84252.3]]), $units]));
+
+        $this->assertCount(1, $run->notes);
+        $this->assertStringContainsString('159 шт на 5'."\u{00A0}".'148,16 сомони', $run->notes[0]);
+        $this->assertStringContainsString('выше только кг', $run->notes[0]);
+        $this->assertStringNotContainsString('84', $run->notes[0], 'основная единица не повторяется');
+    }
+}

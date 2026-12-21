@@ -285,13 +285,13 @@ final class NumericProvenanceChecker
         foreach ($matches[1] as $match) {
             [$literal, $offset] = $match;
 
-            $value = $this->extractor->normalizeNumber($literal);
+            $trailing = mb_substr(substr($masked, $offset + strlen($literal)), 0, 12);
+            $quantity = preg_match('/^\d+,\d{3}$/D', $literal) && preg_match('/^\s*(?:кг|шт)\b/iu', $trailing);
+            $value = $this->extractor->normalizeNumber($quantity ? str_replace(',', '.', $literal) : $literal);
 
             if ($value === null) {
                 continue;
             }
-
-            $trailing = mb_substr(substr($masked, $offset + strlen($literal)), 0, 12);
 
             if ($this->isMaterial($literal, $value, $trailing)) {
                 $numbers[$literal] = $value * $this->magnitudeAfter($trailing);

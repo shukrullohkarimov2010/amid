@@ -7,7 +7,7 @@ namespace App\Services\SqlChat;
 /**
  * Разбор ответа планировщика: что модель собирается посчитать и каким запросом.
  *
- * Запрос (включая дневные итоги для прогноза), уточнение или отказ.
+ * Запрос, консультация по продажам, уточнение или отказ.
  */
 final readonly class SqlPlan
 {
@@ -26,6 +26,12 @@ final readonly class SqlPlan
      * @param  array{question: string, options: list<string>}|null  $clarification
      * @param  array{kind: string, reason: string}|null  $refusal
      * @param  list<string>  $followups  вопросы «что спросить дальше»
+     * @param  bool  $periodAssumed  период в вопросе не назван, и модель взяла окно по умолчанию (последние 30 дней данных)
+     * @param  string|null  $lead  допущение первой строкой ответа («Показываю все фасовки …»)
+     * @param  array{base: string, current: string}|null  $comparison  сравнение двух окон или объектов: что база и что сравнивается
+     * @param  list<array{what: string, column: string|null, period: array{start: string, end: string}|null}>  $parts  части вопроса и где на каждую ответ
+     * @param  array{goal:string,scope:string}|null  $consultation
+     * @param  array{rows:list<array<string,string|int>>,filters:list<array{column:string,op:string,value:mixed}>,shops_only?:bool}|null  $selection
      */
     public function __construct(
         public string $interpretation,
@@ -38,11 +44,56 @@ final readonly class SqlPlan
         public ?array $refusal,
         public array $followups = [],
         public ?SalesForecast $forecast = null,
+        public bool $periodAssumed = false,
+        public ?string $lead = null,
+        public ?array $comparison = null,
+        public array $parts = [],
+        public ?array $consultation = null,
+        public ?array $selection = null,
     ) {}
 
     public function withPeriod(?array $period): self
     {
-        return new self($this->interpretation, $this->sql, $period, $this->filters, $this->assumptions, $this->resultColumns, $this->clarification, $this->refusal, $this->followups, $this->forecast);
+        return $this->copy(['period' => $period]);
+    }
+
+    /**
+     * Тот же план с другим запросом (например, без лишнего условия).
+     */
+    public function withSql(string $sql): self
+    {
+        return $this->copy(['sql' => $sql]);
+    }
+
+    public function withLead(?string $lead): self
+    {
+        return $this->copy(['lead' => $lead]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $changes
+     */
+    private function copy(array $changes): self
+    {
+        return new self(...[
+            'interpretation' => $this->interpretation,
+            'sql' => $this->sql,
+            'period' => $this->period,
+            'filters' => $this->filters,
+            'assumptions' => $this->assumptions,
+            'resultColumns' => $this->resultColumns,
+            'clarification' => $this->clarification,
+            'refusal' => $this->refusal,
+            'followups' => $this->followups,
+            'forecast' => $this->forecast,
+            'periodAssumed' => $this->periodAssumed,
+            'lead' => $this->lead,
+            'comparison' => $this->comparison,
+            'parts' => $this->parts,
+            'consultation' => $this->consultation,
+            'selection' => $this->selection,
+            ...$changes,
+        ]);
     }
 
     public function hasQuery(): bool
@@ -68,6 +119,11 @@ final readonly class SqlPlan
             'refusal' => $this->refusal,
             'followups' => $this->followups,
             'forecast' => $this->forecast?->toArray(),
+            'period_assumed' => $this->periodAssumed,
+            'lead' => $this->lead,
+            'comparison' => $this->comparison,
+            'parts' => $this->parts,
+            'consultation' => $this->consultation,
         ];
     }
 }

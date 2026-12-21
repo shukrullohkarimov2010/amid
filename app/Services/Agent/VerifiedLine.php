@@ -198,7 +198,7 @@ final class VerifiedLine
 
             // Ответ движка SQL: источник, период и отбор называет сам вызов (их собрал код при ответе), а не схема витрины.
             if ($name === 'sql_query') {
-                $sources[] = implode(', ', array_map('strval', (array) ($data['views'] ?? [])));
+                $sources[] = implode(', ', array_map('strval', (array) ($data['view_titles'] ?? $data['views'] ?? [])));
                 $periods[] = (string) ($data['period_text'] ?? $this->t('на момент последней выгрузки'));
                 $filters = [...$filters, ...array_map('strval', (array) ($data['filters_text'] ?? []))];
                 $caveats = [...$caveats, ...array_map('strval', (array) ($data['caveats'] ?? []))];

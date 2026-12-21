@@ -54,27 +54,7 @@ final readonly class SalesForecast
         $measure = self::METRICS[$this->metric][0];
         $conditions = ['date >= '.SqlEscaper::literal($period['start']), 'date < '.SqlEscaper::literal(SqlPeriod::shift($period['end'], 1))];
 
-        foreach ($filters as $filter) {
-            $column = $filter['column'];
-            $value = $filter['value'];
-            $op = strtolower($filter['op']);
-            if (! in_array($column, ['sku', 'product_name', 'category', 'store', 'store_number', 'unit'], true)
-                || (! is_string($value) && ! is_int($value)) || trim((string) $value) === '') {
-                throw new PlanFormatException('Для прогноза нужен один текст или номер на каждый фильтр товара, категории, единицы или магазина. Даты только в period.');
-            }
-            $literal = SqlEscaper::literal((string) $value);
-            if ($column === 'store_number') {
-                if (! ctype_digit((string) $value) || $op === 'contains') {
-                    throw new PlanFormatException('Для store_number нужен целый номер и знак сравнения.');
-                }
-                $literal = (string) (int) $value;
-            }
-            $conditions[] = match ($op) {
-                '=', '!=' => "{$column} {$op} {$literal}",
-                'contains' => "positionCaseInsensitiveUTF8({$column}, {$literal}) > 0",
-                default => throw new PlanFormatException('Допустимые операции фильтров прогноза: =, !=, contains.'),
-            };
-        }
+        $conditions = [...$conditions, ...SalesSelection::conditions($filters)];
 
         return "SELECT {$keys}, {$measure} AS daily_value FROM sales WHERE ".implode(' AND ', $conditions)." GROUP BY {$keys} ORDER BY {$keys}";
     }

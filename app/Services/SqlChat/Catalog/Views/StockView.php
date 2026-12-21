@@ -71,7 +71,7 @@ final class StockView extends ViewSpec
         $notes = ['Остатки — снимок на одну дату: истории остатков в данных нет.'];
 
         if (in_array('quantity', $usedColumns, true) && ! in_array('is_virtual_layer', $usedColumns, true)) {
-            $notes[] = 'В остатках есть условные слои 1С под товары собственного производства (это не товар на полке); в колонке quantity они учтены, настоящий остаток — quantity_real.';
+            $notes[] = 'Учётный остаток включает условные слои 1С для собственного производства. Они могут завышать количество товара на полках.';
         }
 
         if (array_intersect($usedColumns, ['quantity_real', 'quantity_real_pcs', 'quantity_real_kg', 'available_real', 'value_at_cost', 'value_at_price'])) {

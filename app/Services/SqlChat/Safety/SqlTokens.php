@@ -18,7 +18,7 @@ final class SqlTokens
         $tokens = [];
         $depth = 0;
         $pattern = <<<'REGEX'
-        ~\G(?:[ \t\r\n]+|'(?:[^'\\\x00-\x1F]++|''|\\['\\])*+'|[A-Za-z_][A-Za-z0-9_]*|[0-9]+(?:\.[0-9]+)?|!=|<>|<=|>=|[(),=<>+*%]|-(?!-)|/(?!\*))~
+        ~\G(?:[ \t\r\n]+|'(?:[^'\\\x00-\x1F]++|''|\\['\\])*+'|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?|[0-9]+(?:\.[0-9]+)?|!=|<>|<=|>=|[(),=<>+*%]|-(?!-)|/(?!\*))~
         REGEX;
         for ($offset = 0; $offset < strlen($sql); $offset += strlen($token)) {
             if (! preg_match($pattern, $sql, $match, 0, $offset)) {

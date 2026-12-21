@@ -81,7 +81,7 @@ final class AnswerExtractor
             // как 1 027 699 170 246 — числа, которого в данных нет. Проверка
             // происхождения блокировала верный ответ целиком: показатель
             // с четырьмя знаками приходит из витрины как есть.
-            $clean = ! $spacedThousands && preg_match('/,\d{3}$/', $clean) === 1
+            $clean = ! $spacedThousands && ! str_starts_with($clean, '0,') && preg_match('/,\d{3}$/', $clean) === 1
                 ? str_replace(',', '', $clean)
                 : str_replace(',', '.', $clean);
         } elseif (substr_count($clean, '.') > 1) {

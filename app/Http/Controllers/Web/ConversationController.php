@@ -8,6 +8,7 @@ use App\Http\Controllers\Controller;
 use App\Models\ChatMessage;
 use App\Models\Conversation;
 use App\Services\Chat\ConversationService;
+use App\Services\SqlChat\SalesAdviceWidgets;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -67,7 +68,7 @@ final class ConversationController extends Controller
         return $this->json(['conversations' => $conversations->all()]);
     }
 
-    public function show(Request $request, string $conversation): JsonResponse
+    public function show(Request $request, string $conversation, SalesAdviceWidgets $adviceWidgets): JsonResponse
     {
         $thread = $this->findOrFail($request, $conversation);
         $messages = $thread->messages()->get();
@@ -82,7 +83,7 @@ final class ConversationController extends Controller
                 'id' => $message->getKey(),
                 'role' => $message->role,
                 'content' => $message->content,
-                'meta' => $message->meta,
+                'meta' => $adviceWidgets->forHistory($message->meta),
                 'created_at' => $message->created_at?->toIso8601String(),
             ])->all(),
         ]);

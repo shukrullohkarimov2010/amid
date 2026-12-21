@@ -24,6 +24,14 @@ use Throwable;
  */
 final class EntityHints
 {
+    /** @var list<string> слова и названия, которые подтвердили справочники при последнем разборе вопроса */
+    private array $candidates = [];
+
+    /** @var array{number: string, similar: list<string>}|null магазин с номером, которого нет в справочнике */
+    private ?array $missingStore = null;
+
+    private bool $knownStore = false;
+
     public function __construct(
         private readonly SubjectResolver $subjects,
         private readonly WarehouseResolver $warehouses,
@@ -37,8 +45,11 @@ final class EntityHints
     public function for(string $question, ?User $user): string
     {
         $lines = [];
+        $this->candidates = [];
+        $this->missingStore = null;
+        $this->knownStore = false;
 
-        foreach (['stores', 'places', 'unknownStore', 'groups', 'categories', 'subject', 'productExamples'] as $part) {
+        foreach (['stores', 'places', 'unknownStore', 'groups', 'categories', 'subject', 'productExamples', 'directory'] as $part) {
             try {
                 $line = AccessScope::runFor($user, fn (): ?string => $this->{$part}($question));
             } catch (Throwable) {
@@ -53,9 +64,50 @@ final class EntityHints
         return implode("\n", $lines);
     }
 
+    /**
+     * Слова и названия, подтверждённые справочниками (товар, категории, магазины, группы, написание марки): ими можно отбирать
+     * по названию; всё остальное — домысел модели (см. NameFilters).
+     *
+     * @return list<string>
+     */
+    public function candidates(): array
+    {
+        return array_values(array_unique($this->candidates));
+    }
+
+    /**
+     * Назван ли в вопросе хоть один существующий магазин (тогда несуществующий номер — лишь часть вопроса).
+     */
+    public function namesKnownStore(): bool
+    {
+        return $this->knownStore;
+    }
+
+    /**
+     * Магазин, номер которого назван в вопросе, но которого нет в справочнике.
+     *
+     * @return array{number: string, similar: list<string>}|null
+     */
+    public function missingStore(): ?array
+    {
+        return $this->missingStore;
+    }
+
+    /**
+     * @param  list<string>  $names
+     */
+    private function remember(array $names): void
+    {
+        foreach ($names as $name) {
+            $this->candidates[] = $name;
+        }
+    }
+
     private function stores(string $question): ?string
     {
         $names = $this->warehouses->namedIn($question);
+        $this->remember($names);
+        $this->knownStore = $this->knownStore || $names !== [];
 
         return $names === [] ? null : 'в вопросе упомянуты магазины/склады: '.$this->quoted($names);
     }
@@ -63,6 +115,8 @@ final class EntityHints
     private function places(string $question): ?string
     {
         $place = $this->warehouses->namedByPlace($question);
+        $this->remember([...$place['names'], ...$place['cities']]);
+        $this->knownStore = $this->knownStore || $place['names'] !== [];
         $parts = [];
 
         if ($place['names'] !== []) {
@@ -88,6 +142,7 @@ final class EntityHints
             return null;
         }
 
+        $this->missingStore = ['number' => (string) $unknown['number'], 'similar' => array_values($unknown['similar'])];
         $similar = $unknown['similar'] === [] ? '' : '; похожие: '.$this->quoted($unknown['similar']);
 
         return "в вопросе назван номер магазина {$unknown['number']}, такого в справочнике нет{$similar}. Не подставляй другой магазин: спроси или сообщи, что такого нет";
@@ -104,6 +159,7 @@ final class EntityHints
         $parts = [];
 
         foreach ($groups as $group) {
+            $this->remember([$group['title'], ...$group['stems'], ...$group['categories']]);
             $categories = $group['categories'];
             $scope = AccessScope::active();
             if ($group['key'] === 'dairy') {
@@ -138,13 +194,136 @@ final class EntityHints
         $rows = $this->executor->run($query, AccessScope::active())->rows;
         $top = $rows === [] ? 0 : max(array_map(static fn (array $row): int => (int) $row['matched_words'], $rows));
         $examples = array_slice(array_column(array_filter($rows, static fn (array $row): bool => (int) $row['matched_words'] === $top), 'product_name'), 0, 6);
+        $this->remember($examples);
 
         return $examples === [] ? null : 'Примеры написания в справочнике (не полный список): '.$this->quoted($examples).'. Используй написание бренда из данных, включая латиницу.';
+    }
+
+    /** Слова вопроса, которые справочник не ищет: месяцы, показатели, служебные. */
+    private const NOT_LOOKED_UP = ['январ', 'феврал', 'март', 'апрел', 'июн', 'июл', 'август', 'сентябр', 'октябр', 'ноябр', 'декабр', 'недел', 'месяц', 'квартал', 'выруч', 'продаж', 'остат', 'марж', 'закуп', 'поставк', 'долг', 'возврат', 'списан', 'перемещ', 'себестоим', 'сравн', 'покаж', 'сколько', 'какой', 'какая', 'какие', 'какое', 'процент', 'динамик', 'сумм', 'количеств', 'последн', 'прошл', 'текущ', 'период', 'между', 'которы', 'самый', 'самая', 'самые', 'больш', 'меньш', 'топ', 'поставщ', 'контрагент', 'договор', 'накладн', 'оплат', 'фирм', 'компани', 'предприят', 'долг', 'закупк', 'покупк', 'заказ'];
+
+    /**
+     * Точные названия поставщика и категории по словам вопроса, с учётом падежей («Молочной радости» → «Молочная радость»).
+     *
+     * Подсказка называет значение из справочника целиком: модель ставит его в отбор как есть, а не подстроку из вопроса.
+     */
+    private function directory(string $question): ?string
+    {
+        $words = [];
+
+        foreach (NameFilters::words($question) as $word) {
+            if (mb_strlen($word) < 4 || preg_match('/\d/', $word) === 1 || NameFilters::isNotName($word)) {
+                continue;
+            }
+
+            foreach (self::NOT_LOOKED_UP as $skip) {
+                if (str_starts_with($word, $skip)) {
+                    continue 2;
+                }
+            }
+
+            $words[NameFilters::stem($word)] = $word;
+        }
+
+        if ($words === []) {
+            return null;
+        }
+
+        $words = array_slice($words, 0, 6, true);
+        $supplierContext = preg_match('/поставщик|закуп|поставк|накладн|долг|оплат|контрагент|договор|возврат\s+поставщ/iu', $question) === 1;
+        $lines = [];
+
+        if ($supplierContext) {
+            $suppliers = $this->lookup('suppliers', 'supplier', array_keys($words));
+
+            if ($suppliers !== []) {
+                $exact = array_filter(array_column($suppliers, 'name'), static fn (string $name): bool => NameFilters::mentionsFullName($question, $name));
+                if (count($exact) === 1 && ! preg_match('/\b(?:семейств\p{L}*|групп\p{L}*\s+(?:компаний|поставщиков))\b/iu', $question)) {
+                    $name = reset($exact);
+                    $this->remember([$name]);
+
+                    return 'Назван конкретный поставщик «'.$name.'». Применяй supplier = '.SqlEscaper::literal($name).'. Других контрагентов с похожими именами не включай.';
+                }
+                $this->remember(array_column($suppliers, 'name'));
+                $family = $this->family(array_column($suppliers, 'name'));
+                $lines[] = ($family === null ? '' : "это семейство «{$family['name']}» ({$family['count']} названий с общим первым словом): бери supplier_family = '{$family['name']}'. ")
+                    .'в справочнике поставщиков по словам вопроса найдено (совпало слов): '.implode('; ', array_map(static fn (array $row): string => '«'.$row['name'].'» ('.$row['score'].')', $suppliers))
+                    .'. При нескольких совпадениях покажи суммы по каждому поставщику отдельно. Не складывай разных контрагентов, если не запрошена группа.';
+            } else {
+                $capitalised = array_values(array_filter(
+                    (array) preg_split('/[^\p{L}\p{N}-]+/u', $question, -1, PREG_SPLIT_NO_EMPTY),
+                    static fn (string $word, int $index): bool => $index > 0 && mb_strlen($word) >= 4 && mb_strtoupper(mb_substr($word, 0, 1)) === mb_substr($word, 0, 1) && ! NameFilters::isNotName(mb_strtolower($word)),
+                    ARRAY_FILTER_USE_BOTH,
+                ));
+
+                if ($capitalised !== []) {
+                    $lines[] = 'в справочнике поставщиков нет названия, похожего на «'.implode('», «', array_slice($capitalised, 0, 2)).'». Не подставляй другого поставщика: честно ответь, что такого нет (refusal kind=no_data)';
+                }
+            }
+        }
+
+        if ($lines === []) {
+            $categories = $this->lookup('products', 'category', array_keys($words));
+
+            if ($categories !== []) {
+                $this->remember(array_column($categories, 'name'));
+                $lines[] = 'в справочнике категорий по словам вопроса найдено (совпало слов): '.implode('; ', array_map(static fn (array $row): string => '«'.$row['name'].'» ('.$row['score'].')', array_slice($categories, 0, 6)))
+                    .'. Точное название категории предпочитай подстроке в названии товара: category IN (…). Укажи состав отбора в ответе.';
+            }
+        }
+
+        return $lines === [] ? null : implode("\n- ", $lines);
+    }
+
+    /**
+     * Семейство поставщика: общее первое слово у нескольких названий («Таджеро Микс», «Таджеро Нестле» → «Таджеро»).
+     *
+     * @param  list<string>  $names
+     * @return array{name: string, count: int}|null
+     */
+    private function family(array $names): ?array
+    {
+        $first = [];
+
+        foreach ($names as $name) {
+            $word = (string) preg_split('/\s+/u', trim($name), 2)[0];
+
+            if (mb_strlen($word) >= 4) {
+                $first[$word] = ($first[$word] ?? 0) + 1;
+            }
+        }
+
+        arsort($first);
+        $name = array_key_first($first);
+
+        return $name !== null && $first[$name] >= 3 ? ['name' => (string) $name, 'count' => $first[$name]] : null;
+    }
+
+    /**
+     * Значения колонки справочника, в которых встречаются основы слов вопроса; остаются только лучшие по числу совпавших слов.
+     *
+     * @param  list<string>  $stems
+     * @return list<array{name: string, score: int}>
+     */
+    private function lookup(string $view, string $column, array $stems): array
+    {
+        $matches = array_map(static fn (string $stem): string => "if(positionCaseInsensitiveUTF8({$column}, ".SqlEscaper::literal($stem).') > 0, 1, 0)', $stems);
+        $query = $this->validator->validate(
+            "SELECT DISTINCT {$column} AS found_name, (".implode(' + ', $matches).") AS matched_words FROM {$view} WHERE (".implode(' OR ', str_replace(', 1, 0)', ', 1, 0) > 0', $matches)).") ORDER BY matched_words DESC, lengthUTF8({$column}) LIMIT 12"
+        );
+        $rows = $this->executor->run($query, AccessScope::active())->rows;
+        $top = $rows === [] ? 0 : max(array_map(static fn (array $row): int => (int) $row['matched_words'], $rows));
+
+        return array_values(array_map(
+            static fn (array $row): array => ['name' => (string) $row['found_name'], 'score' => (int) $row['matched_words']],
+            array_filter($rows, static fn (array $row): bool => (int) $row['matched_words'] === $top && $top > 0),
+        ));
     }
 
     private function categories(string $question): ?string
     {
         $categories = $this->subjects->categoriesNamed($question);
+        $this->remember($categories);
 
         return $categories === [] ? null : 'в вопросе упомянуты категории: '.$this->quoted(array_slice($categories, 0, 10));
     }
@@ -157,6 +336,7 @@ final class EntityHints
             return null;
         }
 
+        $this->remember($subject->terms());
         $where = match ($subject->source) {
             'category' => 'категория',
             'sku' => 'артикул',

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Unit\Services\SqlChat;
 
 use App\Exceptions\LlmConnectionException;
+use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\PlanFormatException;
 use App\Services\SqlChat\SqlPlan;
 use App\Services\SqlChat\SqlPlanner;
@@ -48,6 +49,21 @@ final class SqlPlannerTest extends TestCase
         $this->assertCount(1, $plan->filters);
         $this->assertSame('Выручка', $plan->resultColumns[0]['title']);
         $this->assertCount(3, $plan->followups);
+    }
+
+    public function test_planner_and_catalog_agree_on_margin_joins_and_currency(): void
+    {
+        $planner = new SqlPlanner(new ScriptedLlm);
+        $request = new SqlPlanRequest('Покажи маржу', '2026-10-31', app(SemanticCatalog::class)->promptText());
+        config(['sqlchat.allow_with' => false]);
+        $prompt = $planner->messages($request)[0]['content'];
+        $this->assertStringContainsString('WITH запрещён', $prompt);
+        $this->assertStringContainsString('sum(margin) по всем строкам', $prompt);
+        $this->assertStringContainsString('INNER/LEFT JOIN', $prompt);
+        $this->assertStringContainsString("uniqExactIf(supplier, supplier != '')", $prompt);
+        $this->assertStringNotContainsString('Без JOIN', $prompt);
+        $this->assertStringNotContainsString('Маржу и себестоимость считай только', $prompt);
+        $this->assertStringNotContainsString('в рублях и в процентах', $prompt);
     }
 
     public function test_json_inside_a_markdown_fence_and_text_is_still_read(): void

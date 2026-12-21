@@ -91,18 +91,18 @@ it('matches the raw sales table for revenue, cost and lines in November', functi
 
     expect((float) $view['revenue_total'])->toEqualWithDelta($raw('round(sum(revenue), 2)'), 0.01)
         ->and((float) $view['lines'])->toBe($raw('count()'))
-        ->and((float) $view['margin_total'])->toEqualWithDelta($raw('round(sumIf(margin, abs(cost) > abs(revenue) * 0.01), 2)'), 0.01)
+        ->and((float) $view['margin_total'])->toEqualWithDelta($raw('round(sum(margin), 2)'), 0.01)
         ->and((float) $view['uncosted'])->toBe($raw('countIf(abs(cost) <= abs(revenue) * 0.01)'))
         ->and((float) $view['costed_revenue'])->toEqualWithDelta($raw('round(sumIf(revenue, abs(cost) > abs(revenue) * 0.01), 2)'), 0.01);
 
     sqlChatRecord('sales_november', $view, ['revenue' => $raw('round(sum(revenue), 2)'), 'lines' => $raw('count()')]);
 });
 
-it('leaves cost and margin empty where the cost is not entered', function (): void {
-    $row = sqlChatRow('SELECT countIf(cost_known = 0 AND (margin IS NOT NULL OR cost IS NOT NULL)) AS leaked, countIf(cost_known = 0) AS uncosted, '
-        .'countIf(cost_known = 1 AND margin IS NULL) AS lost FROM sales WHERE '.SQLCHAT_NOVEMBER);
+it('keeps margin as booked and gives margin_known only where the cost is entered', function (): void {
+    $row = sqlChatRow('SELECT countIf(cost_known = 0 AND margin_known IS NOT NULL) AS leaked, countIf(cost_known = 0) AS uncosted, '
+        .'countIf(cost_known = 1 AND margin_known IS NULL) AS lost, countIf(margin IS NULL) AS no_margin FROM sales WHERE '.SQLCHAT_NOVEMBER);
 
-    expect((int) $row['leaked'])->toBe(0)->and((int) $row['uncosted'])->toBeGreaterThan(0)->and((int) $row['lost'])->toBe(0);
+    expect((int) $row['leaked'])->toBe(0)->and((int) $row['uncosted'])->toBeGreaterThan(0)->and((int) $row['lost'])->toBe(0)->and((int) $row['no_margin'])->toBe(0);
 });
 
 it('splits the quantity by unit without losing any', function (): void {

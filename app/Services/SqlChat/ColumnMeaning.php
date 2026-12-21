@@ -32,6 +32,7 @@ final readonly class ColumnMeaning
         public string $kind,
         public ?string $currency,
         public ?string $unit,
+        public bool $mixedUnits = false,
     ) {}
 
     public function isNumeric(): bool
