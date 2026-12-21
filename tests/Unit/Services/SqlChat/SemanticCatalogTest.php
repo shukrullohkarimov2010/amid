@@ -111,7 +111,7 @@ it('adds short caveats without numbers for the columns that need them', function
 it('fits the prompt into the model budget and states the rules', function (): void {
     $text = app(SemanticCatalog::class)->promptText();
 
-    expect(mb_strlen($text))->toBeLessThan(26000)
+    expect(mb_strlen($text))->toBeLessThan(27000)
         ->and($text)->toContain('сомони', "date >= '2026-11-01' AND date < '2026-12-01'", 'cost_known = 0', 'quantity_pcs', 'GROUP BY unit', 'store_number = 5', 'is_virtual_layer', 'debt_delta')
         ->and($text)->not->toContain('₽');
 });

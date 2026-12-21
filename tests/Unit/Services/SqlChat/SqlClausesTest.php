@@ -71,4 +71,13 @@ final class SqlClausesTest extends TestCase
         $this->assertNull(SqlClauses::whereText('SELECT count() AS n FROM sales'));
         $this->assertNull(SqlClauses::parse('SELECT 1 FROM sales; DROP TABLE x'), 'не разбираемый запрос не режется');
     }
+
+    public function test_the_from_clause_holds_the_sources_and_joins_without_the_filters_that_follow(): void
+    {
+        $join = "SELECT sum(p.amount) AS total FROM purchases AS p INNER JOIN (SELECT sku, max(unit) AS unit FROM products GROUP BY sku) AS pr ON p.sku = pr.sku WHERE p.date >= '2026-11-01' GROUP BY p.supplier HAVING total > 1";
+
+        $this->assertSame('purchases AS p INNER JOIN ( SELECT sku , max ( unit ) AS unit FROM products GROUP BY sku ) AS pr ON p.sku = pr.sku', SqlClauses::fromClause($join));
+        $this->assertSame('sales', SqlClauses::fromClause(self::SQL));
+        $this->assertNull(SqlClauses::fromClause('SELECT 1 FROM sales; DROP TABLE x'));
+    }
 }

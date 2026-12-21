@@ -51,7 +51,6 @@ final class AmidSemanticCatalog implements SemanticCatalog
             '6. Продажи — это состоявшиеся чеки; возвраты покупателей — только customer_returns. Закупки (purchases) и поступления по накладным (supplier_receipts) — разные источники, не смешивай.',
             '7. Долг перед поставщиком: остатка на дату в данных нет, есть только начислено и погашено за период (supplier_settlements: accrued, repaid, debt_delta). Поставщика ищи по supplier_family или positionCaseInsensitiveUTF8(supplier, \'часть имени\') > 0.',
             '8. Нет строк — не значит «нет данных»: проверяй окно данных и отбор; не придумывай значения.',
-            '9. Соединения (INNER/LEFT JOIN, UNION ALL) — только между представлениями этого списка, с псевдонимами (AS a) и равенством столбцов в ON. Ключи: поставщик — supplier или supplier_family (purchases, supplier_receipts, supplier_returns, supplier_settlements, supplier_payments, supplier_contracts, suppliers); товар — sku (sales, stock, purchases, products, price_history, cost_history…); магазин — store_number; документ — document_id; день — date. Агрегируй каждую сторону подзапросом до соединения.',
             '10. Времени суток (часа) в данных нет — только дата. Канала продаж, типа оплаты и смены в продажах нет; платежи по картам и продажи по дисконтным картам — представления card_payments и discount_card_sales.',
             'ПРИМЕРЫ:',
             "SELECT toStartOfMonth(date) AS month, round(sum(revenue), 2) AS total_revenue FROM sales WHERE date >= '2026-09-01' AND date < '2026-12-01' GROUP BY month ORDER BY month",
@@ -71,6 +70,12 @@ final class AmidSemanticCatalog implements SemanticCatalog
             }
             $lines[] = implode(', ', $fields);
         }
+
+        $columnsByView = [];
+        foreach ($this->views as $name => $view) {
+            $columnsByView[$name] = $view->columnNames();
+        }
+        $lines[] = JoinGraph::describe($columnsByView);
 
         return implode("\n", $lines);
     }

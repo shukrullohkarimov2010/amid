@@ -75,14 +75,26 @@ final class SqlAnswerComposer
         }
 
         $window = $this->windowOf($run);
-        if (count($validated->views) > 1) {
-            foreach ($validated->views as $view) {
-                $last = $this->catalog->dataWindow($view)['last_date'] ?? null;
-                if ($last !== null && $last !== $window['last']) {
-                    $caveats[] = __('Для :view данные только по :date.', ['view' => '«'.$this->catalog->viewTitle($view).'»', 'date' => SqlValueFormat::humanDate($last, $language)], $language);
-                }
+
+        // Окно данных у каждого представления своё: общее окно ответа — по самому короткому, а расхождение названо.
+        $lasts = [];
+
+        foreach ($validated->views as $view) {
+            $last = $this->catalog->dataWindow($view)['last_date'] ?? null;
+
+            if ($last !== null) {
+                $lasts[$view] = $last;
             }
         }
+
+        if (count(array_unique($lasts)) > 1) {
+            asort($lasts);
+            $shortest = array_key_first($lasts);
+            $longer = array_filter($lasts, static fn (string $date): bool => $date > $lasts[$shortest]);
+            $caveats[] = __('Данные загружены не по одну дату: общее окно ответа — по :date (самое короткое — «:view»), ', ['date' => SqlValueFormat::humanDate($lasts[$shortest], $language), 'view' => $this->catalog->viewTitle($shortest)], $language)
+                .implode('; ', array_map(fn (string $view, string $date): string => __('«:view» — по :date', ['view' => $this->catalog->viewTitle($view), 'date' => SqlValueFormat::humanDate($date, $language)], $language), array_keys($longer), $longer)).'.';
+        }
+
         $headline = $this->periodHeadline($run, $window, $language);
         $leads = $this->leads($question, $run, $window, $headline, $language);
         $total = $result->matchesTotal();
@@ -303,6 +315,7 @@ final class SqlAnswerComposer
      */
     private function windowOf(SqlRun $run): array
     {
+        // Общее окно нескольких представлений — по самому короткому: позже него хотя бы у одного из них данных нет.
         $last = null;
         $complete = true;
 
@@ -312,7 +325,7 @@ final class SqlAnswerComposer
 
             if ($date !== null && $date === $last) {
                 $complete = $complete && ($window['last_day_complete'] ?? true);
-            } elseif ($date !== null && ($last === null || $date > $last)) {
+            } elseif ($date !== null && ($last === null || $date < $last)) {
                 $last = $date;
                 $complete = (bool) ($window['last_day_complete'] ?? true);
             }

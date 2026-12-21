@@ -49,6 +49,7 @@ use App\Services\SqlChat\CostProbe;
 use App\Services\SqlChat\DiagnosesEmptyResults;
 use App\Services\SqlChat\Diagnostics\EmptyResultDiagnostics;
 use App\Services\SqlChat\FilterProbes;
+use App\Services\SqlChat\JoinCheck;
 use App\Services\SqlChat\Safety\ClickHouseSqlExecutor;
 use App\Services\SqlChat\Safety\ClickHouseSqlValidator;
 use App\Services\SqlChat\SqlPlanner;
@@ -110,6 +111,7 @@ final class AIServiceProvider extends ServiceProvider
             $app->make(DiagnosesEmptyResults::class),
             $app->make(CostProbe::class),
             $app->make(FilterProbes::class),
+            $app->make(JoinCheck::class),
         ));
 
         // Bind LLM Driver

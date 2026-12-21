@@ -91,15 +91,26 @@ final class SqlChatImprovementsTest extends TestCase
 
     public function test_a_join_between_two_views_runs_through_the_real_validator_and_is_shown(): void
     {
-        $sql = "SELECT s.store AS store, sum(s.revenue) AS revenue_total, max(t.quantity) AS stock_quantity FROM sales AS s INNER JOIN stock AS t ON s.store = t.store WHERE s.date >= '2026-11-01' AND s.date < '2026-12-01' GROUP BY store";
-        $result = FakeSqlExecutor::result(['store', 'revenue_total', 'stock_quantity'], ['String', 'Float64', 'Float64'], [['store' => 'Амид-1', 'revenue_total' => '100', 'stock_quantity' => '7']]);
-        $reply = (string) json_encode(['interpretation' => 'Выручка и остаток по магазинам.', 'sql' => $sql, 'period' => ['start' => '2026-11-01', 'end' => '2026-11-30', 'named' => null], 'result_columns' => [['name' => 'store', 'title' => 'Магазин', 'source' => null, 'kind' => 'label'], ['name' => 'revenue_total', 'title' => 'Выручка', 'source' => 'sales.revenue', 'kind' => 'money'], ['name' => 'stock_quantity', 'title' => 'Остаток', 'source' => null, 'kind' => 'number']]], JSON_UNESCAPED_UNICODE);
+        $sql = "SELECT a.store_number AS store_number, a.revenue_total AS revenue_total, b.stock_quantity AS stock_quantity FROM (SELECT store_number, sum(revenue) AS revenue_total FROM sales WHERE date >= '2026-11-01' AND date < '2026-12-01' GROUP BY store_number) AS a INNER JOIN (SELECT store_number, max(quantity) AS stock_quantity FROM stock GROUP BY store_number) AS b ON a.store_number = b.store_number";
+        $result = FakeSqlExecutor::result(['store_number', 'revenue_total', 'stock_quantity'], ['UInt16', 'Float64', 'Float64'], [['store_number' => '1', 'revenue_total' => '100', 'stock_quantity' => '7']]);
+        $reply = (string) json_encode(['interpretation' => 'Выручка и остаток по магазинам.', 'sql' => $sql, 'period' => ['start' => '2026-11-01', 'end' => '2026-11-30', 'named' => null], 'result_columns' => [['name' => 'store_number', 'title' => 'Магазин', 'source' => null, 'kind' => 'label'], ['name' => 'revenue_total', 'title' => 'Выручка', 'source' => 'sales.revenue', 'kind' => 'money'], ['name' => 'stock_quantity', 'title' => 'Остаток', 'source' => null, 'kind' => 'number']]], JSON_UNESCAPED_UNICODE);
 
-        $answer = $this->ask('Выручка и остаток по магазинам', [$reply, 'Амид-1: выручка 100 сомони, остаток 7.'], [$result]);
+        $answer = $this->ask('Выручка и остаток по магазинам', [$reply, 'Магазин 1: выручка 100 сомони, остаток 7.'], [$result]);
 
         $this->assertSame('ok', $answer['done']['status']);
         $this->assertSame(1, $answer['executor']->runs);
-        $this->assertStringContainsString('INNER JOIN stock AS t ON s.store = t.store', $answer['events']);
+        $this->assertStringContainsString('INNER JOIN (SELECT store_number, max(quantity) AS stock_quantity FROM stock GROUP BY store_number) AS b ON a.store_number = b.store_number', $answer['events']);
+    }
+
+    public function test_a_join_of_two_facts_without_collapsing_is_returned_to_the_model_and_nothing_is_run(): void
+    {
+        $bad = "SELECT s.store_number AS store_number, sum(s.revenue) AS revenue_total FROM sales AS s INNER JOIN stock AS t ON s.store_number = t.store_number WHERE s.date >= '2026-11-01' AND s.date < '2026-12-01' GROUP BY store_number";
+        $reply = (string) json_encode(['interpretation' => 'x', 'sql' => $bad, 'period' => ['start' => '2026-11-01', 'end' => '2026-11-30', 'named' => null]], JSON_UNESCAPED_UNICODE);
+
+        $answer = $this->ask('Выручка и остаток по магазинам', [$reply, $reply, $reply], []);
+
+        $this->assertSame(0, $answer['executor']->runs);
+        $this->assertStringContainsString('многие-ко-многим', (string) ($answer['llm']->calls[1][3]['content'] ?? ''));
     }
 
     public function test_a_join_that_would_multiply_rows_is_returned_to_the_model_and_nothing_is_run(): void

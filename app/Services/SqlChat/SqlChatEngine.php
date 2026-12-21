@@ -108,6 +108,17 @@ final class SqlChatEngine
 
         $run = yield from $this->loop->run($request, $scope);
 
+        if ($run->joinFailure !== null) {
+            Log::warning('SQL-чат: соединение размножает строки', ['question' => mb_substr($question->text, 0, 200), 'problems' => $run->problems]);
+
+            return new SqlOutcome(
+                SqlOutcome::DIALOGUE,
+                __('Не могу посчитать это надёжно: соединение двух источников размножает строки, и суммы получаются завышенными. Числа не называю. Разбейте вопрос на два (каждый показатель отдельно) или уточните, по какому ключу их нужно связать.', [], $question->language),
+                AnswerStatus::InsufficientData,
+                extra: ['engine' => 'sql', 'interpretation' => $run->plan->interpretation, 'join_failed' => true],
+            );
+        }
+
         if ($run->missingDimensions !== []) {
             return $this->missingDimension($run, $question);
         }

@@ -21,6 +21,7 @@ final readonly class SqlRun
      * @param  list<string>  $unresolved  слова отбора по названию, которые не подтверждены, а исправить запрос не удалось
      * @param  int|null  $totalRows  сколько строк в результате всего (полный COUNT до предела строк); null — как вернулось
      * @param  list<string>  $notes  пояснения кода к составу ответа: что попало в отбор, какие ещё единицы есть
+     * @param  string|null  $joinFailure  соединение размножило строки и исправить его не удалось: чисел нет, есть объяснение
      * @param  list<array{column: string, exists: bool}>  $missingDimensions  условия вопроса, которых нет в выполненном запросе (exists — колонка в данных есть)
      */
     public function __construct(
@@ -37,6 +38,7 @@ final readonly class SqlRun
         public ?int $totalRows = null,
         public array $notes = [],
         public array $missingDimensions = [],
+        public ?string $joinFailure = null,
     ) {}
 
     public function hasResult(): bool

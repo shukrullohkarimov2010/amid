@@ -20,6 +20,9 @@ return [
     // Соединения между представлениями каталога (INNER/LEFT JOIN с условием): не больше стольких на один SELECT.
     'max_joins' => (int) env('SQLCHAT_MAX_JOINS', 3),
 
+    // Подзапросов в одном запросе модели: не больше (кроме внешнего SELECT).
+    'max_subqueries' => (int) env('SQLCHAT_MAX_SUBQUERIES', 6),
+
     // Предел длины запроса модели, символов, и сложности: вложенность скобок и число слов.
     'max_query_length' => 12000,
     'max_nesting' => 8,
@@ -34,6 +37,8 @@ return [
         'max_execution_time' => (int) env('SQLCHAT_MAX_EXECUTION_TIME', 30),
         'max_memory_usage' => (int) env('SQLCHAT_MAX_MEMORY_USAGE', 4294967296),
         'max_rows_in_join' => (int) env('SQLCHAT_MAX_ROWS_IN_JOIN', 30000000),
+        'max_bytes_in_join' => (int) env('SQLCHAT_MAX_BYTES_IN_JOIN', 2147483648),
+        'join_overflow_mode' => 'throw',
         'max_rows_to_read' => (int) env('SQLCHAT_MAX_ROWS_TO_READ', 800000000),
         'max_ast_elements' => 20000,
     ],

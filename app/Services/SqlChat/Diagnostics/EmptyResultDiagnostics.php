@@ -11,7 +11,9 @@ use App\Services\SqlChat\Contracts\SqlResult;
 use App\Services\SqlChat\Contracts\SqlValidator;
 use App\Services\SqlChat\Contracts\ValidatedSql;
 use App\Services\SqlChat\DiagnosesEmptyResults;
+use App\Services\SqlChat\JoinCheck;
 use App\Services\SqlChat\Safety\SqlTokens;
+use App\Services\SqlChat\SqlClauses;
 use App\Services\SqlChat\SqlExecutionException;
 use App\Services\SqlChat\UnsafeSqlException;
 
@@ -32,6 +34,10 @@ final class EmptyResultDiagnostics implements DiagnosesEmptyResults
         $fallback = [$result->isEmpty()
             ? 'Запрос не вернул строк. По этому результату нельзя судить об отсутствии товара или магазина.'
             : 'Нулевой итог сам по себе не означает отсутствия записей.'];
+        if ($result->isEmpty() && $sql->joins > 0 && ($joinFacts = $this->joinFacts($sql, $scope)) !== []) {
+            return $joinFacts;
+        }
+
         $tokens = SqlTokens::split($sql->sql);
         $words = array_map('strtolower', $tokens);
         $where = array_search('where', $words, true);
@@ -77,6 +83,86 @@ final class EmptyResultDiagnostics implements DiagnosesEmptyResults
         }
 
         return $result->isEmpty() ? $fallback : ['Нулевой итог получен по существующим записям.'];
+    }
+
+    /**
+     * Пустое соединение: у каждой стороны по отдельности строки есть, а по ключу они не сходятся — вероятнее всего, ключ записан по-разному.
+     * Если строки после соединения есть, пустой результат вызван чем-то другим, и пояснение не даём.
+     *
+     * @return list<string>
+     */
+    private function joinFacts(ValidatedSql $sql, ?AccessScope $scope): array
+    {
+        $from = SqlClauses::fromClause($sql->sql);
+
+        if ($from === null || count($sql->joinSources) < 2) {
+            return [];
+        }
+
+        $where = SqlClauses::whereText($sql->sql);
+
+        try {
+            if ($this->count('SELECT count() AS rows_count FROM '.$from.($where === null ? '' : ' WHERE '.$where), $scope) !== 0) {
+                return [];
+            }
+
+            $sides = [];
+
+            foreach ($sql->joinSources as $source) {
+                $own = JoinCheck::ownConditions($sql, $source) ?? [];
+                $filter = $own === [] ? '' : ' WHERE '.implode(' AND ', array_map(static fn (string $text): string => '('.$text.')', $own));
+                $rows = $this->count('SELECT count() AS rows_count FROM '.$source['text'].$filter, $scope);
+                $key = $source['keys'][0] ?? null;
+
+                $sides[] = [
+                    'label' => $this->sideLabel($source),
+                    'rows' => $rows,
+                    'key' => $key,
+                    'examples' => $rows > 0 && $key !== null ? $this->keyExamples($source['text'], $key, $filter, $scope) : [],
+                ];
+            }
+        } catch (UnsafeSqlException|SqlExecutionException) {
+            return [];
+        }
+
+        $empty = array_values(array_filter($sides, static fn (array $side): bool => ($side['rows'] ?? 0) === 0));
+
+        if ($empty !== []) {
+            return array_map(static fn (array $side): string => 'Источник «'.$side['label'].'» сам по себе не даёт строк при этих отборах, поэтому соединение пустое.', $empty);
+        }
+
+        $facts = ['Каждая сторона соединения даёт строки по отдельности ('.implode('; ', array_map(static fn (array $side): string => $side['label'].': '.$side['rows'], $sides)).'), но по ключу они не пересекаются: вероятно, ключ записан по-разному.'];
+
+        foreach ($sides as $side) {
+            if ($side['examples'] !== []) {
+                $facts[] = 'Примеры ключа «'.$side['key'].'» у «'.$side['label'].'»: '.implode(', ', $side['examples']).'.';
+            }
+        }
+
+        return $facts;
+    }
+
+    /**
+     * @param  array{text: string, alias: string}  $source
+     */
+    private function sideLabel(array $source): string
+    {
+        return in_array($source['text'], $this->catalog->viewNames(), true) ? $this->catalog->viewTitle($source['text']) : 'подзапрос '.$source['alias'];
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function keyExamples(string $source, string $key, string $filter, ?AccessScope $scope): array
+    {
+        $rows = $this->executor->run($this->validator->validate("SELECT {$key} AS key_value FROM {$source}{$filter} GROUP BY key_value ORDER BY key_value LIMIT 3"), $scope)->rows;
+
+        return array_values(array_map(static fn (array $row): string => '«'.(string) ($row['key_value'] ?? '').'»', $rows));
+    }
+
+    private function count(string $sql, ?AccessScope $scope): int
+    {
+        return (int) ($this->executor->run($this->validator->validate($sql), $scope)->rows[0]['rows_count'] ?? 0);
     }
 
     /**

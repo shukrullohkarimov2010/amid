@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\SqlChat\Safety;
 
 use App\Services\Data\ReadOnlyQueryGuard;
+use App\Services\SqlChat\Catalog\JoinGraph;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\Contracts\SqlValidator;
 use App\Services\SqlChat\Contracts\ValidatedSql;
@@ -47,6 +48,12 @@ final class ClickHouseSqlValidator implements SqlValidator
     /** Виды соединений, которые запрещены: без условия, с произведением и «умные» ClickHouse. */
     private const JOIN_FORBIDDEN = ['cross', 'full', 'right', 'asof', 'any', 'all', 'semi', 'anti', 'array', 'global', 'paste', 'natural'];
 
+    /** Форма последнего разобранного SELECT: по каким столбцам он сгруппирован (нужно, чтобы понять зерно подзапроса при соединении). */
+    private array $lastShape = ['group' => []];
+
+    /** Соединения последнего разобранного SELECT: число и источники (для контрольной сверки после выполнения). */
+    private array $lastJoin = ['joins' => 0, 'sources' => []];
+
     public function __construct(private readonly SemanticCatalog $catalog, private readonly ReadOnlyQueryGuard $guard) {}
 
     public function validate(string $sql): ValidatedSql
@@ -69,8 +76,14 @@ final class ClickHouseSqlValidator implements SqlValidator
             $prefix = array_splice($tokens, 0, $end + 1);
         }
 
+        if (count(array_filter($tokens, static fn (string $token): bool => strtolower($token) === 'select')) > max(1, (int) config('sqlchat.max_subqueries', 6)) + 1) {
+            throw new UnsafeSqlException('Слишком много вложенных запросов: не больше '.config('sqlchat.max_subqueries', 6).' подзапросов.');
+        }
+
         $branches = $this->splitUnion($tokens);
+        $this->lastJoin = ['joins' => 0, 'sources' => []];
         $this->statement($tokens, $columns, $cte ?? []);
+        $join = count($branches) === 1 ? $this->lastJoin : ['joins' => 0, 'sources' => []];
 
         // Объединение оборачивается в подзапрос: предел строк тогда относится ко всему результату, а не к последней ветке.
         if (count($branches) > 1) {
@@ -86,7 +99,7 @@ final class ClickHouseSqlValidator implements SqlValidator
             $tokens[] = (string) $limit;
         }
 
-        return new ValidatedSql(implode(' ', [...($prefix ?? []), ...$tokens]), array_keys($columns), $columns, $limit);
+        return new ValidatedSql(implode(' ', [...($prefix ?? []), ...$tokens]), array_keys($columns), $columns, $limit, $join['joins'], $join['sources']);
     }
 
     /**
@@ -203,6 +216,7 @@ final class ClickHouseSqlValidator implements SqlValidator
         $aliases = [];
         $skip = [];
         $subFields = [];
+        $subShape = [];
         $level = 0;
         $group = [];
         $aggregateQuantity = false;
@@ -213,6 +227,7 @@ final class ClickHouseSqlValidator implements SqlValidator
             if ($word === '(' && ($words[$i + 1] ?? '') === 'select') {
                 $end = $this->closing($tokens, $i);
                 $subFields[$i] = $this->statement(array_slice($tokens, $i + 1, $end - $i - 1), $columns, $cte);
+                $subShape[$i] = $this->lastShape;
                 $skip[$i] = $end;
                 $i = $end;
 
@@ -263,8 +278,9 @@ final class ClickHouseSqlValidator implements SqlValidator
         $ignore = [];
         $sources = [];
         $using = [];
+        $onColumns = [];
         $position = $from + 1;
-        $sources[] = $this->source($tokens, $words, $subFields, $position, $columns, $cte, $ignore);
+        $sources[] = $this->source($tokens, $words, $subFields, $subShape, $position, $columns, $cte, $ignore);
         $joins = 0;
 
         while (true) {
@@ -292,7 +308,8 @@ final class ClickHouseSqlValidator implements SqlValidator
             }
 
             $ignore[$position++] = true;
-            $joined = $this->source($tokens, $words, $subFields, $position, $columns, $cte, $ignore);
+            $joined = $this->source($tokens, $words, $subFields, $subShape, $position, $columns, $cte, $ignore);
+            $joined['type'] = $kind === 'left' ? 'left' : 'inner';
             $known = array_merge(...array_map(static fn (array $source): array => $source['cols'], $sources));
 
             if (($words[$position] ?? '') === 'on') {
@@ -309,6 +326,15 @@ final class ClickHouseSqlValidator implements SqlValidator
                 }
 
                 $this->assertJoinKey($tokens, $start, $position, [...$sources, $joined]);
+
+                foreach ($this->joinPairs($tokens, $start, $position) as [$leftAlias, $leftColumn, $rightAlias, $rightColumn]) {
+                    if (! JoinGraph::allowsPair($leftColumn, $rightColumn)) {
+                        throw new UnsafeSqlException("Соединять по {$leftAlias}.{$leftColumn} = {$rightAlias}.{$rightColumn} нельзя: ключи соединения — ".implode(', ', array_keys(JoinGraph::KEYS)).' (одно и то же имя с обеих сторон; перемещения: store_number с from_store_number и to_store_number).');
+                    }
+
+                    $onColumns[$leftAlias][] = $leftColumn;
+                    $onColumns[$rightAlias][] = $rightColumn;
+                }
             } elseif (($words[$position] ?? '') === 'using') {
                 $ignore[$position++] = true;
 
@@ -330,6 +356,9 @@ final class ClickHouseSqlValidator implements SqlValidator
                     if (($k - $position) % 2 === 1 && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', $tokens[$k]) === 1) {
                         if (! in_array($tokens[$k], $known, true) || ! in_array($tokens[$k], $joined['cols'], true)) {
                             throw new UnsafeSqlException("Столбец {$tokens[$k]} в USING должен быть в обоих соединяемых источниках.");
+                        }
+                        if (! JoinGraph::isKey($tokens[$k])) {
+                            throw new UnsafeSqlException("Столбец {$tokens[$k]} не ключ соединения: ключи — ".implode(', ', array_keys(JoinGraph::KEYS)).'.');
                         }
                         $using[] = $tokens[$k];
                     } elseif (($k - $position) % 2 === 1 || $tokens[$k] !== ',') {
@@ -362,6 +391,10 @@ final class ClickHouseSqlValidator implements SqlValidator
         }
         $available = array_values(array_unique(array_merge(...array_map(static fn (array $source): array => $source['cols'], $sources))));
         $single = count($sources) === 1 ? $sources[0] : null;
+
+        if (count($sources) > 1) {
+            $this->assertGrain($sources, $onColumns, $using);
+        }
 
         $output = $aliases;
         for ($i = 1; $i < count($tokens); $i++) {
@@ -438,6 +471,16 @@ final class ClickHouseSqlValidator implements SqlValidator
 
         unset($single);
 
+        $this->lastShape = ['group' => array_values(array_filter($group, static fn (string $item): bool => $item !== 'by' && preg_match('/^[a-z_][a-z0-9_.]*$/', $item) === 1))];
+        $this->lastJoin = ['joins' => $joins, 'sources' => $joins === 0 ? [] : array_map(static fn (array $source): array => [
+            'alias' => $source['alias'],
+            'text' => $source['text'],
+            'cols' => $source['cols'],
+            'many' => $source['many'] ?? false,
+            'type' => $source['type'] ?? 'first',
+            'keys' => array_values(array_unique($source['keys'] ?? [])),
+        ], $sources)];
+
         return array_unique($output);
     }
 
@@ -450,13 +493,17 @@ final class ClickHouseSqlValidator implements SqlValidator
      * @param  array<string,list<string>>  $columns
      * @param  array<string,list<string>>  $cte
      * @param  array<int,bool>  $ignore
-     * @return array{alias: string, cols: list<string>, view: string|null, named: bool}
+     * @param  array<int, array{group: list<string>}>  $subShape  форма проверенных подзапросов
+     * @return array{alias: string, cols: list<string>, view: string|null, named: bool, text: string, group: list<string>, derived: bool}
      */
-    private function source(array $tokens, array $words, array $subFields, int &$position, array &$columns, array $cte, array &$ignore): array
+    private function source(array $tokens, array $words, array $subFields, array $subShape, int &$position, array &$columns, array $cte, array &$ignore): array
     {
         $token = $tokens[$position] ?? '';
         $view = null;
         $name = '';
+        $text = '';
+        $group = [];
+        $derived = false;
 
         if ($token === '(') {
             if (! isset($subFields[$position])) {
@@ -465,6 +512,9 @@ final class ClickHouseSqlValidator implements SqlValidator
 
             $end = $this->closing($tokens, $position);
             $cols = array_values($subFields[$position]);
+            $text = implode(' ', array_slice($tokens, $position, $end - $position + 1));
+            $group = $subShape[$position]['group'] ?? [];
+            $derived = true;
 
             for ($k = $position; $k <= $end; $k++) {
                 $ignore[$k] = true;
@@ -474,11 +524,14 @@ final class ClickHouseSqlValidator implements SqlValidator
         } elseif (in_array($token, $this->catalog->viewNames(), true)) {
             $view = $token;
             $name = $token;
+            $text = $token;
             $cols = $this->catalog->columnsOf($token);
             $columns[$token] ??= [];
             $ignore[$position++] = true;
         } elseif (isset($cte[$token])) {
             $name = $token;
+            $text = $token;
+            $derived = true;
             $cols = $cte[$token];
             $ignore[$position++] = true;
         } else {
@@ -497,7 +550,7 @@ final class ClickHouseSqlValidator implements SqlValidator
             $ignore[$position++] = true;
         }
 
-        return ['alias' => $alias ?? $name, 'cols' => array_values($cols), 'view' => $view, 'named' => $alias !== null];
+        return ['alias' => $alias ?? $name, 'cols' => array_values($cols), 'view' => $view, 'named' => $alias !== null, 'text' => $text, 'group' => array_map('strtolower', $group), 'derived' => $derived];
     }
 
     /**
@@ -526,6 +579,65 @@ final class ClickHouseSqlValidator implements SqlValidator
         }
 
         throw new UnsafeSqlException('Соединение без условия запрещено: в ON нужно равенство столбцов двух источников (a.ключ = b.ключ).');
+    }
+
+    /**
+     * Пары столбцов из ON (структура уже проверена assertJoinKey): [псевдоним, столбец, псевдоним, столбец].
+     *
+     * @param  list<string>  $tokens
+     * @return list<array{0: string, 1: string, 2: string, 3: string}>
+     */
+    private function joinPairs(array $tokens, int $start, int $end): array
+    {
+        $pairs = [];
+
+        for ($i = $start; $i < $end; $i += 4) {
+            [$leftAlias, $leftColumn] = explode('.', $tokens[$i], 2);
+            [$rightAlias, $rightColumn] = explode('.', $tokens[$i + 2], 2);
+            $pairs[] = [$leftAlias, $leftColumn, $rightAlias, $rightColumn];
+        }
+
+        return $pairs;
+    }
+
+    /**
+     * Зерно соединения: «много» может быть не больше одной стороны.
+     *
+     * Справочник (товары, поставщики, магазины) даёт одну строку на ключ при соединении по своему ключу. Подзапрос с GROUP BY даёт одну
+     * строку на ключ, если все столбцы группировки входят в ключи соединения. Всё остальное — «много»; две стороны «много» — это
+     * произведение строк (многие-ко-многим), его требуют свести подзапросом GROUP BY до ключа.
+     *
+     * @param  list<array<string, mixed>>  $sources
+     * @param  array<string, list<string>>  $onColumns
+     * @param  list<string>  $using
+     */
+    private function assertGrain(array &$sources, array $onColumns, array $using): void
+    {
+        $many = [];
+
+        foreach ($sources as $index => $source) {
+            $keys = array_values(array_unique([...($onColumns[$source['alias']] ?? []), ...$using]));
+            $lowerKeys = array_map('strtolower', $keys);
+            $one = false;
+
+            if ($source['view'] !== null && ($dimension = JoinGraph::dimensionKey($source['view'])) !== null) {
+                $one = in_array($dimension, $keys, true);
+            } elseif ($source['derived'] && $source['group'] !== []) {
+                $one = array_diff($source['group'], $lowerKeys) === [];
+            }
+
+            $sources[$index]['keys'] = $keys;
+            $sources[$index]['many'] = ! $one;
+
+            if (! $one) {
+                $many[] = $source['alias'];
+            }
+        }
+
+        if (count($many) > 1) {
+            throw new UnsafeSqlException('Соединение многие-ко-многим запрещено (строки размножатся): источники '.implode(' и ', $many)
+                .' дают много строк на ключ. Сведи каждый подзапросом SELECT ключ, агрегат … GROUP BY ключ(и соединения) и соединяй результаты; справочники products, suppliers, stores соединяются по своему ключу напрямую.');
+        }
     }
 
     private function alias(string $name): string

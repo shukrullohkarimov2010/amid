@@ -153,6 +153,40 @@ final class SqlClauses
     }
 
     /**
+     * Текст предложения FROM со всеми соединениями (без слова FROM) или null.
+     */
+    public static function fromClause(string $sql): ?string
+    {
+        $parsed = self::parse($sql);
+
+        if ($parsed === null) {
+            return null;
+        }
+
+        $tokens = $parsed['tokens'];
+        $words = array_map('strtolower', $tokens);
+        $depth = 0;
+        $fromAt = null;
+        $end = count($tokens);
+
+        foreach ($tokens as $index => $token) {
+            $depth += $token === ')' ? -1 : 0;
+
+            if ($depth === 0 && $fromAt === null && $words[$index] === 'from') {
+                $fromAt = $index;
+            } elseif ($depth === 0 && $fromAt !== null && in_array($words[$index], ['where', ...self::WHERE_END, 'having'], true)) {
+                $end = $index;
+
+                break;
+            }
+
+            $depth += $token === '(' ? 1 : 0;
+        }
+
+        return $fromAt === null ? null : self::join(array_slice($tokens, $fromAt + 1, $end - $fromAt - 1));
+    }
+
+    /**
      * Текст условия WHERE целиком (без слова WHERE) или null, если условия нет.
      */
     public static function whereText(string $sql): ?string

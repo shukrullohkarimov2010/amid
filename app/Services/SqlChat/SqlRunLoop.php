@@ -30,6 +30,7 @@ final class SqlRunLoop
         private readonly ?DiagnosesEmptyResults $diagnostics = null,
         private readonly ?CostProbe $costProbe = null,
         private readonly ?FilterProbes $probes = null,
+        private readonly ?JoinCheck $joinCheck = null,
     ) {}
 
     /**
@@ -178,7 +179,18 @@ final class SqlRunLoop
                         }
                     }
 
-                    if (($partsError = $this->partsError($plan, $request->question, $result)) !== null) {
+                    $multiplied = $this->joinCheck?->multiplication($validated, $scope);
+
+                    if ($multiplied !== null) {
+                        $message = "Соединение размножило строки: после JOIN {$multiplied['joined']} строк, а у стороны «много» ({$multiplied['source']}) их {$multiplied['base']} при тех же отборах, значит суммы завышены. "
+                            .'Сначала агрегируй каждую сторону подзапросом GROUP BY до ключа соединения и соединяй уже свёрнутые результаты.';
+
+                        if ($final) {
+                            return new SqlRun($plan, $validated, problems: [...$problems, ['kind' => 'join', 'error' => $message]], joinFailure: $message);
+                        }
+
+                        $errors[] = ['kind' => 'join', 'error' => $message];
+                    } elseif (($partsError = $this->partsError($plan, $request->question, $result)) !== null) {
                         $errors[] = ['kind' => 'parts', 'error' => $partsError];
                     } else {
                         return new SqlRun(
