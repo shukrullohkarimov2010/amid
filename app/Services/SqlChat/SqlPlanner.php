@@ -94,7 +94,10 @@ final class SqlPlanner
         $through = SqlPeriod::lastCompleteDate($sales, $request->today);
         $from = SqlPeriod::shift($through, -83);
         $defaultFrom = SqlPeriod::shift($through, -29);
-        $withRule = config('sqlchat.allow_with') ? 'Разрешён один блок WITH имя AS (SELECT …).' : 'WITH запрещён.';
+        $withRule = config('sqlchat.allow_with')
+            ? 'Разрешены блоки WITH имя AS (SELECT …), следующий AS (SELECT …) SELECT … (не больше '.max(1, (int) config('sqlchat.max_ctes', 4)).'; следующий блок может читать предыдущий; рекурсии нет). '
+                .'Составной вопрос (итог, список и доля в одном ответе) решай блоками WITH, а долю от общего считай оконной функцией sum(x) OVER () или скалярным подзапросом (SELECT … FROM блок); CROSS JOIN запрещён.'
+            : 'WITH запрещён.';
 
         return <<<PROMPT
 Ты — аналитик данных розничной сети. Твоя работа — превратить вопрос человека в ОДИН запрос SQL (ClickHouse) к представлениям, описанным ниже, и вернуть его одним JSON-объектом. Чисел сам не называй и ничего не выдумывай: запрос исполнит приложение и покажет результат.

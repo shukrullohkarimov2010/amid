@@ -311,7 +311,11 @@ final class SqlChatEngine
 
         [$class, $checked] = match (true) {
             $run->joinFailure !== null => [GapLog::JOIN_FAILED, ['problems' => $problems]],
-            $run->missingDimensions !== [] => [GapLog::MISSING_DIMENSION, ['dimensions' => array_column($run->missingDimensions, 'column')]],
+            $run->missingDimensions !== [] => [GapLog::MISSING_DIMENSION, [
+                'dimensions' => array_column($run->missingDimensions, 'column'),
+                'filters' => $plan->filters,
+                'sql' => mb_substr((string) $plan->sql, 0, 1500),
+            ]],
             $run->unresolved !== [] => [GapLog::UNRESOLVED_WORD, ['words' => $run->unresolved]],
             $run->failure !== null => [GapLog::FIX_BUDGET_EXHAUSTED, ['problems' => $problems, 'failure' => $run->failure]],
             $plan->refusal !== null && $plan->refusal['kind'] !== SqlPlan::REFUSAL_FORECAST => [GapLog::REFUSAL_AFTER_CHECK, [

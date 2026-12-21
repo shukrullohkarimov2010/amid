@@ -51,6 +51,9 @@ final class ClickHouseSqlValidator implements SqlValidator
     /** Форма последнего разобранного SELECT: по каким столбцам он сгруппирован (нужно, чтобы понять зерно подзапроса при соединении). */
     private array $lastShape = ['group' => []];
 
+    /** Форма (столбцы группировки) блоков WITH: нужна, чтобы понять зерно блока при соединении. @var array<string, array{group: list<string>}> */
+    private array $cteShape = [];
+
     /** Соединения последнего разобранного SELECT: число и источники (для контрольной сверки после выполнения). */
     private array $lastJoin = ['joins' => 0, 'sources' => []];
 
@@ -64,16 +67,12 @@ final class ClickHouseSqlValidator implements SqlValidator
             throw new UnsafeSqlException('Разрешён только запрос чтения без настроек и внешних источников.');
         }
         $columns = [];
+        $this->cteShape = [];
         $limit = max(1, min(1000, (int) config('sqlchat.row_limit')));
         $cte = null;
         if (strtolower($tokens[0]) === 'with') {
-            if (! config('sqlchat.allow_with') || strtolower($tokens[2] ?? '') !== 'as' || ($tokens[3] ?? '') !== '(') {
-                throw new UnsafeSqlException('Используй один SELECT без WITH.');
-            }
-            $name = $this->alias($tokens[1]);
-            $end = $this->closing($tokens, 3);
-            $cte = [$name => $this->statement(array_slice($tokens, 4, $end - 4), $columns)];
-            $prefix = array_splice($tokens, 0, $end + 1);
+            ['cte' => $cte, 'end' => $definitionsEnd] = $this->definitions($tokens, $columns);
+            $prefix = array_splice($tokens, 0, $definitionsEnd);
         }
 
         if (count(array_filter($tokens, static fn (string $token): bool => strtolower($token) === 'select')) > max(1, (int) config('sqlchat.max_subqueries', 6)) + 1) {
@@ -100,6 +99,54 @@ final class ClickHouseSqlValidator implements SqlValidator
         }
 
         return new ValidatedSql(implode(' ', [...($prefix ?? []), ...$tokens]), array_keys($columns), $columns, $limit, $join['joins'], $join['sources']);
+    }
+
+    /**
+     * Блоки WITH name AS (SELECT …), … в начале запроса: каждый — полный запрос к представлениям каталога или к блокам,
+     * объявленным выше (читать блок, объявленный ниже, нельзя: он ещё неизвестен). Скалярные выражения WITH и рекурсия не допускаются.
+     *
+     * @param  list<string>  $tokens
+     * @param  array<string,list<string>>  $columns
+     * @return array{cte: array<string,list<string>>, end: int} поля каждого блока и позиция первого слова после всех блоков
+     */
+    private function definitions(array $tokens, array &$columns): array
+    {
+        if (! config('sqlchat.allow_with')) {
+            throw new UnsafeSqlException('Используй один SELECT без WITH.');
+        }
+
+        $maximum = max(1, (int) config('sqlchat.max_ctes', 4));
+        $cte = [];
+        $position = 1;
+
+        while (true) {
+            if (strtolower($tokens[$position] ?? '') === 'recursive') {
+                throw new UnsafeSqlException('Рекурсивный WITH не допускается: нужны обычные блоки WITH имя AS (SELECT …).');
+            }
+            if (strtolower($tokens[$position + 1] ?? '') !== 'as' || ($tokens[$position + 2] ?? '') !== '(') {
+                throw new UnsafeSqlException('Блок WITH пишется так: WITH имя AS (SELECT …), следующий_блок AS (SELECT …) SELECT …');
+            }
+
+            $name = $this->alias($tokens[$position]);
+            if (isset($cte[$name])) {
+                throw new UnsafeSqlException("Блок WITH «{$name}» объявлен дважды: дай блокам разные имена.");
+            }
+            if (count($cte) >= $maximum) {
+                throw new UnsafeSqlException("Блоков WITH не больше {$maximum}: объедини промежуточные запросы.");
+            }
+
+            $end = $this->closing($tokens, $position + 2);
+            $cte[$name] = $this->statement(array_slice($tokens, $position + 3, $end - $position - 3), $columns, $cte);
+            $this->cteShape[$name] = $this->lastShape;
+            $position = $end + 1;
+
+            if (($tokens[$position] ?? '') !== ',') {
+                break;
+            }
+            $position++;
+        }
+
+        return ['cte' => $cte, 'end' => $position];
     }
 
     /**
@@ -146,9 +193,16 @@ final class ClickHouseSqlValidator implements SqlValidator
     {
         $fields = null;
 
-        foreach ($this->splitUnion($tokens) as $branch) {
+        $branches = $this->splitUnion($tokens);
+
+        foreach ($branches as $branch) {
             $branchFields = $this->select($branch, $columns, $cte);
             $fields ??= $branchFields;
+        }
+
+        // Объединение не даёт одной строки на ключ, даже если последняя ветка сгруппирована.
+        if (count($branches) > 1) {
+            $this->lastShape = ['group' => []];
         }
 
         return $fields ?? [];
@@ -540,6 +594,7 @@ final class ClickHouseSqlValidator implements SqlValidator
             $text = $token;
             $derived = true;
             $cols = $cte[$token];
+            $group = $this->cteShape[$token]['group'] ?? [];
             $ignore[$position++] = true;
         } else {
             throw new UnsafeSqlException('FROM допускает только представление каталога или проверенный подзапрос.');

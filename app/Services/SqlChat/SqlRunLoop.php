@@ -6,6 +6,7 @@ namespace App\Services\SqlChat;
 
 use App\Exceptions\DataSourceUnavailableException;
 use App\Services\Authorization\AccessScope;
+use App\Services\SqlChat\Catalog\Fragments;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\Contracts\SqlExecutor;
 use App\Services\SqlChat\Contracts\SqlResult;
@@ -438,12 +439,38 @@ final class SqlRunLoop
             if ($column === 'unit' && array_intersect(['quantity_kg', 'quantity_pcs', 'quantity_real_kg', 'quantity_real_pcs'], array_merge(...array_values($validated->columns))) !== []) {
                 continue;
             }
+            if ($column === 'is_internal_supplier' && $this->excludesInternalSupplierByName($validated->sql, $predicates)) {
+                continue;
+            }
             if (array_intersect($alternatives, $predicates) === []) {
                 $unapplied[] = ['column' => $name, 'exists' => array_intersect($alternatives, $known) !== []];
             }
         }
 
         return $unapplied;
+    }
+
+    /**
+     * Внутренний поставщик назван в условии по имени («поставщик != 'Амид РЦ'»): это тот же отбор, что и признак
+     * is_internal_supplier, потому что признак определён этим именем. Другое имя поставщика отбором по признаку не считается.
+     *
+     * @param  list<string>  $predicates  колонки, которые стоят в условиях запроса
+     */
+    private function excludesInternalSupplierByName(string $sql, array $predicates): bool
+    {
+        if (array_intersect(['supplier', 'supplier_family'], $predicates) === []) {
+            return false;
+        }
+
+        preg_match_all("/'((?:[^'\\\\]|\\\\.)*)'/u", $sql, $literals);
+
+        foreach ($literals[1] as $literal) {
+            if (in_array(mb_strtolower(trim($literal)), Fragments::internalSupplierNames(), true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

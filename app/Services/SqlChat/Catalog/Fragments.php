@@ -112,13 +112,24 @@ final class Fragments
      */
     public static function isInternalSupplier(string $nameColumn): string
     {
-        $names = (array) config('semantic-layer.checks.internal_suppliers.names', ['Амид РЦ']);
         $list = implode(', ', array_map(
-            static fn (mixed $name): string => SqlEscaper::literal(mb_strtolower((string) $name)),
-            $names,
+            static fn (string $name): string => SqlEscaper::literal($name),
+            self::internalSupplierNames(),
         ));
 
         return "toUInt8(lowerUTF8({$nameColumn}) IN ({$list}))";
+    }
+
+    /**
+     * Названия внутренних поставщиков в нижнем регистре — те же, что определяют признак is_internal_supplier.
+     *
+     * @return list<string>
+     */
+    public static function internalSupplierNames(): array
+    {
+        $names = (array) config('semantic-layer.checks.internal_suppliers.names', ['Амид РЦ']);
+
+        return array_values(array_map(static fn (mixed $name): string => mb_strtolower(trim((string) $name)), $names));
     }
 
     /**
