@@ -265,6 +265,52 @@ class AnthropicDriverTest extends TestCase
         Http::assertSent(fn (Request $request): bool => ! array_key_exists('fallbacks', $request->data()));
     }
 
+    /**
+     * У Sonnet 5.6 размышления выключить нельзя: `between_tools` и `disabled` дают 400 —
+     * даже принудительная настройка из .env не должна уходить в запрос.
+     */
+    public function test_sonnet_5_6_is_never_asked_to_stop_thinking(): void
+    {
+        config(['services.anthropic.model' => 'claude-sonnet-5-6']);
+
+        foreach (['auto', 'between_tools', 'disabled'] as $setting) {
+            config(['services.anthropic.thinking' => $setting]);
+            Http::fake(['*' => Http::response($this->ok([['type' => 'text', 'text' => 'ок']]))]);
+
+            $this->driver()->chat([['role' => 'user', 'content' => 'q']]);
+
+            $this->assertArrayNotHasKey('thinking', $this->sentBody(), $setting);
+            $this->assertSame('default', $this->sentBody()['fallbacks'], $setting);
+        }
+    }
+
+    /**
+     * Размышления считаются в max_tokens: короткий лимит вызывающего кода (800 у проверки
+     * товара) иначе ушёл бы на размышления, и ответ пришёл бы пустым или обрезанным.
+     */
+    public function test_a_thinking_model_gets_room_for_thinking_above_the_answer_limit(): void
+    {
+        config(['services.anthropic.model' => 'claude-sonnet-5-6', 'services.anthropic.thinking_reserve' => 4000]);
+        Http::fake(['*' => Http::response($this->ok([
+            ['type' => 'thinking', 'thinking' => '', 'signature' => 'sig'],
+            ['type' => 'text', 'text' => 'Готов.'],
+        ]))]);
+
+        $response = $this->driver()->chat([['role' => 'user', 'content' => 'q']], [], ['max_tokens' => 800]);
+
+        $this->assertSame(4800, $this->sentBody()['max_tokens']);
+        $this->assertSame('Готов.', $response->content);
+    }
+
+    public function test_a_model_without_forced_thinking_keeps_the_callers_limit(): void
+    {
+        Http::fake(['*' => Http::response($this->ok([['type' => 'text', 'text' => 'ок']]))]);
+
+        $this->driver()->chat([['role' => 'user', 'content' => 'q']], [], ['max_tokens' => 800]);
+
+        $this->assertSame(800, $this->sentBody()['max_tokens']);
+    }
+
     public function test_an_overloaded_answer_is_retried_and_then_succeeds(): void
     {
         config(['services.anthropic.retries' => 2]);

@@ -32,8 +32,9 @@ use Illuminate\Support\Facades\Log;
  *  - temperature/top_p НЕ передаются: модели нового поколения отвергают нестандартные
  *    значения ошибкой 400. Детерминированность здесь держится на коде вокруг модели
  *    (инструменты считают, рубежи проверяют), а не на нулевой температуре.
- *  - Размышления выключены (см. config/services.php): история диалога хранится без
- *    блоков размышлений, а у новых моделей они привязаны к диалогу.
+ *  - Размышления выключаются там, где модель это позволяет (см. config/services.php).
+ *    История диалога хранится без блоков размышлений; у моделей, думающих всегда
+ *    (Sonnet 5.6), блоки из ответа пропускаются и обратно не отправляются.
  *  - Ответ с вызовом инструмента, на который не пришёл результат (агент обрывает цикл по
  *    лимиту вызовов), достраивается заглушкой: API отвергает tool_use без tool_result.
  *  - Сбой в потоке — исключение LlmConnectionException, а не строка «event: error» в тексте
@@ -50,6 +51,12 @@ final class AnthropicDriver implements LLMDriver
 
     /** Уровни усилия, при которых размышления выключить нельзя: `between_tools` и `disabled` дают 400. */
     private const THINKING_ONLY_EFFORTS = ['xhigh', 'max'];
+
+    /** Модели, у которых размышления выключить нельзя ни при каком усилии (шаблон по названию). */
+    private const ALWAYS_THINKING_MODELS = '/claude-(sonnet-5-6|opus-5-[56]|fable-5|mythos-5)/';
+
+    /** Наибольший max_tokens, который принимают модели Claude. */
+    private const MAX_OUTPUT_TOKENS = 128000;
 
     /** Статусы, после которых запрос имеет смысл повторить. */
     private const RETRYABLE_STATUSES = [408, 409, 429, 500, 502, 503, 504, 529];
@@ -70,7 +77,7 @@ final class AnthropicDriver implements LLMDriver
     {
         $this->apiKey = (string) config('services.anthropic.api_key', '');
         $this->baseUrl = rtrim((string) config('services.anthropic.base_url', 'https://api.anthropic.com'), '/');
-        $this->model = $model ?? (string) config('services.anthropic.model', 'claude-sonnet-5-5');
+        $this->model = $model ?? (string) config('services.anthropic.model', 'claude-sonnet-5-6');
         $this->maxTokens = (int) config('services.anthropic.max_tokens', 4096);
         $this->timeout = (int) config('services.anthropic.timeout', 120);
         $this->retries = max(0, (int) config('services.anthropic.retries', 2));
@@ -259,7 +266,7 @@ final class AnthropicDriver implements LLMDriver
 
         $payload = [
             'model' => $this->model,
-            'max_tokens' => (int) ($options['max_tokens'] ?? $this->maxTokens),
+            'max_tokens' => $this->outputLimit((int) ($options['max_tokens'] ?? $this->maxTokens)),
             'messages' => $converted,
             // Кэш растёт по ходу цикла «вызов → результат → вызов»: каждый круг
             // отправляет прежнюю историю заново, а прочитанное из кэша стоит в десять раз дешевле.
@@ -316,13 +323,33 @@ final class AnthropicDriver implements LLMDriver
             };
         }
 
-        // При усилии xhigh/max размышления выключить нельзя: такой запрос API отвергает целиком.
+        // При усилии xhigh/max, а у части моделей всегда, размышления выключить нельзя:
+        // такой запрос API отвергает целиком.
         if (in_array($setting, ['disabled', 'between_tools'], true)
-            && in_array((string) config('services.anthropic.effort', 'low'), self::THINKING_ONLY_EFFORTS, true)) {
+            && ($this->alwaysThinks()
+                || in_array((string) config('services.anthropic.effort', 'low'), self::THINKING_ONLY_EFFORTS, true))) {
             return null;
         }
 
         return in_array($setting, ['disabled', 'between_tools', 'adaptive'], true) ? ['type' => $setting] : null;
+    }
+
+    private function alwaysThinks(): bool
+    {
+        return preg_match(self::ALWAYS_THINKING_MODELS, $this->model) === 1;
+    }
+
+    /**
+     * Размышления считаются в max_tokens. Вызывающий код задаёт длину самого ответа, поэтому
+     * модели, которая думает всегда, сверху добавляется запас; неизрасходованный не оплачивается.
+     */
+    private function outputLimit(int $answerTokens): int
+    {
+        if (! $this->alwaysThinks()) {
+            return $answerTokens;
+        }
+
+        return min(self::MAX_OUTPUT_TOKENS, $answerTokens + max(0, (int) config('services.anthropic.thinking_reserve', 4000)));
     }
 
     private function refusalFallbackEnabled(): bool
@@ -331,7 +358,7 @@ final class AnthropicDriver implements LLMDriver
 
         // Форму `fallbacks: "default"` принимают только эти модели; старые Opus 4.x отвергли бы запрос.
         if ($setting === 'auto') {
-            return preg_match('/claude-(sonnet-5-5|opus-5|fable-5)/', $this->model) === 1;
+            return preg_match('/claude-(sonnet-5-[56]|opus-5|fable-5)/', $this->model) === 1;
         }
 
         return filter_var($setting, FILTER_VALIDATE_BOOL);

@@ -85,7 +85,7 @@ final class LlmRouter implements LLMDriver
         ]];
 
         if ((string) config('services.anthropic.api_key', '') !== '') {
-            $primary = (string) config('services.anthropic.model', 'claude-sonnet-5-5');
+            $primary = (string) config('services.anthropic.model', 'claude-sonnet-5-6');
             $models = array_unique([$primary, ...(array) config('services.anthropic.models', [])]);
             foreach ($models as $model) {
                 if (! is_string($model) || $model === '') {
