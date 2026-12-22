@@ -805,7 +805,8 @@ class ClickHouseService
                 cost Float64,
                 margin Float64,
                 document_id String,
-                line_id UInt64 DEFAULT 0
+                line_id UInt64 DEFAULT 0,
+                hour Nullable(UInt8)
             ) ENGINE = MergeTree()
             -- Партиция на месяц.
             --
@@ -837,6 +838,9 @@ class ClickHouseService
         // дубли по содержанию нельзя, а по Id их можно отличить. Для таблиц,
         // созданных до появления столбца, он добавляется здесь же.
         $this->command("ALTER TABLE {$this->database}.sales ADD COLUMN IF NOT EXISTS line_id UInt64 DEFAULT 0");
+
+        // Час продажи по времени чека (0–23, местное время источника); NULL — источник времени не отдаёт.
+        $this->command("ALTER TABLE {$this->database}.sales ADD COLUMN IF NOT EXISTS hour Nullable(UInt8)");
 
         // Магазины: справочник складов с городом, форматом и площадью.
         $this->command("

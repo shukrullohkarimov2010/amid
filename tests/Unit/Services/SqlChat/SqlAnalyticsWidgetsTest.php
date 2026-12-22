@@ -163,4 +163,27 @@ final class SqlAnalyticsWidgetsTest extends TestCase
 
         $this->assertSame(['Продано весового'], array_column(array_filter($widgets, static fn (array $widget): bool => $widget['type'] === 'kpi'), 'title'));
     }
+
+    public function test_hours_keep_the_order_of_the_day_and_are_all_shown(): void
+    {
+        $meanings = [
+            'hour' => new ColumnMeaning('hour', 'Час', ColumnMeaning::LABEL, null, null),
+            'revenue' => new ColumnMeaning('revenue', 'Выручка', ColumnMeaning::MONEY, 'сомони', null),
+        ];
+        // Пик вечером: по убыванию выручки порядок суток был бы потерян.
+        $rows = array_map(static fn (int $hour): array => ['hour' => $hour, 'revenue' => $hour === 17 ? 9000 : 100 + $hour * 10], range(7, 23));
+
+        $widgets = $this->build($meanings, array_reverse($rows));
+        $types = array_column($widgets, 'type');
+        $chart = $widgets[array_search('bar', $types, true)];
+
+        $this->assertCount(17, $chart['labels']);
+        $this->assertSame(['07:00', '08:00'], array_slice($chart['labels'], 0, 2));
+        $this->assertSame('23:00', $chart['labels'][16]);
+        $this->assertNotContains('hbar', $types);
+        $this->assertContains('top-list', $types);
+        foreach (['pareto', 'abc-classes', 'treemap'] as $type) {
+            $this->assertNotContains($type, $types);
+        }
+    }
 }

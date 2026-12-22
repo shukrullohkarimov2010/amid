@@ -66,7 +66,7 @@ function retailSource(): object
 
             if (str_contains($sql, 'AS sale_day')) {
                 yield [[
-                    'sale_day' => '2026-12-01', 'doc' => 'ABC  ', 'store_ref' => 'S1', 'op_ref' => RETAIL_SALE,
+                    'sale_day' => '2026-12-01', 'sale_hour' => '17', 'doc' => 'ABC  ', 'store_ref' => 'S1', 'op_ref' => RETAIL_SALE,
                     'status_ref' => RETAIL_STATUS, 'nom_ref' => RETAIL_SOLD_REF, 'quantity' => '2.000', 'revenue' => '300.00',
                 ]];
             }
@@ -261,6 +261,7 @@ it('reads check lines of a period from 1C with the join done on the 1C side, shi
         ->salesChunkQuery(new DateTimeImmutable('2026-11-27 15:30'), new DateTimeImmutable('2026-12-03'));
 
     expect($sql)
+        ->toContain('DATEPART(hour, h._Date_Time) AS sale_hour')
         ->toContain("h._Date_Time >= '4026-11-27T00:00:00'")
         ->toContain("h._Date_Time < '4026-12-04T00:00:00'")
         ->toContain('h._Posted = 0x01')
@@ -362,6 +363,20 @@ it('turns a return check into negative quantity and revenue and counts only vali
         ->toContain('if(op_ref = \'AF25C99A-2E75-8749-4F08-7740D1C06FE7\', -revenue, revenue) AS rev')
         ->toContain("status_ref IN ('F17AF589-7D60-E302-48AA-4420D45671C8', '9407BCA5-0D15-5943-4A2D-ACE5EDBD2DDA')")
         ->toContain('ASOF LEFT JOIN');
+});
+
+it('writes the hour of the check and accepts more than a hundred days in one insert', function (): void {
+    $clickHouse = retailClickHouse();
+
+    retailLoader(retailSource(), $clickHouse)->load(retailSettings(), 1, new DateTimeImmutable('2026-12-03'), null, ['sales']);
+
+    $insert = implode("\n", array_filter($clickHouse->commands, fn (string $c): bool => str_contains($c, 'INSERT INTO') && str_contains($c, 'sales_new')));
+
+    // Продажи разбиты по дням: окно длиннее 100 дней без снятия предела ClickHouse обрывает на сборке, после часов чтения.
+    expect($insert)
+        ->toContain('line_id, hour) SETTINGS max_partitions_per_insert_block = 0 SELECT')
+        ->toContain('a.sale_hour AS sale_hour')
+        ->and($clickHouse->inserted['src_sales'][0]['sale_hour'])->toBe('17');
 });
 
 it('loads only the stock without reading checks or cost, and keeps the origin untouched', function (): void {

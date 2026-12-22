@@ -312,5 +312,6 @@
     "Покажи последние цены продажи товаров категории": "Show the latest sale prices of products in a category",
     "Вопрос допускал несколько вариантов, они дают почти одинаковые числа: показан первый — «:option».": "The question allowed several options, they give almost the same numbers: the first one is shown — «:option».",
     "Продавалось только в одном магазине: :store. Чеков: :receipts.": "Sold in one store only: :store. Receipts: :receipts.",
-    "Продавалось всего в :count магазинах: :list. Чеков: :receipts.": "Sold in only :count stores: :list. Receipts: :receipts."
+    "Продавалось всего в :count магазинах: :list. Чеков: :receipts.": "Sold in only :count stores: :list. Receipts: :receipts.",
+    "час продажи :value": "sale hour :value"
 }

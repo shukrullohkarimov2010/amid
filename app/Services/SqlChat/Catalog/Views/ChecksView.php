@@ -38,6 +38,7 @@ final class ChecksView extends ViewSpec
         return [
             new Column('date', 'Date', 'дата чека'),
             new Column('day_complete', 'UInt8', '1 — день загружен целиком, 0 — последний день данных загружен частично'),
+            new Column('hour', 'Nullable(UInt8)', 'час чека 0–23 (местное время); NULL — время не загружено'),
             ...$this->storeColumnsFor(),
             new Column('document_id', 'String', 'номер чека'),
             new Column('lines', 'UInt64', 'число позиций в чеке', 'шт'),
@@ -55,8 +56,8 @@ final class ChecksView extends ViewSpec
     {
         $sales = Fragments::table('sales');
 
-        return 'SELECT t_date AS date, toUInt8(t_date <= '.Fragments::completeThroughSales().') AS day_complete, store, store_number, document_id, lines, distinct_items, revenue '
-            .'FROM (SELECT t.date AS t_date, '.Fragments::storeName('t.warehouse').' AS store, '
+        return 'SELECT t_date AS date, toUInt8(t_date <= '.Fragments::completeThroughSales().') AS day_complete, hour, store, store_number, document_id, lines, distinct_items, revenue '
+            .'FROM (SELECT t.date AS t_date, any(t.hour) AS hour, '.Fragments::storeName('t.warehouse').' AS store, '
             .Fragments::storeNumber('t.warehouse').' AS store_number, t.document_id AS document_id, count() AS lines, '
             ."uniqExact(t.sku) AS distinct_items, sum(t.revenue) AS revenue FROM {$sales} AS t WHERE {$where} "
             .'GROUP BY t.date, t.warehouse, t.document_id)';

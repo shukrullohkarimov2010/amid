@@ -221,7 +221,7 @@ final class SqlChatEngine
         $names = implode(', ', array_map(static fn (array $item): string => '«'.$item['column'].'»', $run->missingDimensions));
         $views = $run->validated?->views ?? [];
         $dimensions = [];
-        $titles = ['store' => 'магазин', 'category' => 'категория', 'product_name' => 'товар', 'supplier' => 'поставщик', 'unit' => 'единица измерения', 'date' => 'дата'];
+        $titles = ['store' => 'магазин', 'category' => 'категория', 'product_name' => 'товар', 'supplier' => 'поставщик', 'unit' => 'единица измерения', 'date' => 'дата', 'hour' => 'час'];
 
         foreach ($views as $view) {
             foreach ($titles as $column => $title) {

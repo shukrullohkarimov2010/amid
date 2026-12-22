@@ -26,6 +26,9 @@ final readonly class ColumnMeaning
 
     public const LABEL = 'label';
 
+    /** Колонка с часом суток: это разрез (ось), а не величина. */
+    public const HOUR_NAME = '/^(hour|sale_hour|check_hour|hour_of_day)$/iu';
+
     public function __construct(
         public string $name,
         public string $title,

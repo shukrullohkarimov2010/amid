@@ -87,6 +87,7 @@ final class Measures
         'month' => 'Месяц',
         'week' => 'Неделя',
         'day' => 'День',
+        'hour' => 'Час',
         'quarter' => 'Квартал',
         'sku' => 'Артикул',
         'product_name' => 'Наименование товара',

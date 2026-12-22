@@ -35,6 +35,9 @@ final class SqlAnalyticsWidgets
     /** Порядок важности для ряда во времени. */
     private const SERIES_ORDER = ['trend-badge', 'stat-summary', 'extremes', 'growth-bars', 'moving-average', 'weekday-profile', 'calendar-heatmap', 'cumulative', 'waterfall', 'correlation', 'trend-line'];
 
+    /** Часы суток: сводка, самые загруженные и отклонение от среднего часа; «80/20 по часам» ничего не значит. */
+    private const HOUR_ORDER = ['stat-summary', 'top-list', 'diverging-bar', 'quadrant'];
+
     /** По неполной выдаче («топ-5») можно только сравнивать показанное между собой. */
     private const SAMPLE_ORDER = ['top-list', 'quadrant'];
 
@@ -86,6 +89,7 @@ final class SqlAnalyticsWidgets
         $order = match (true) {
             ! $complete => $isTime ? [] : self::SAMPLE_ORDER,
             $isTime => self::SERIES_ORDER,
+            preg_match(ColumnMeaning::HOUR_NAME, $dimension->name) === 1 => self::HOUR_ORDER,
             default => self::CATEGORY_ORDER,
         };
         $byType = [];
@@ -227,7 +231,7 @@ final class SqlAnalyticsWidgets
             return true;
         }
         if (preg_match('/receipt|check|чек/u', $text) === 1) {
-            return $isTime || preg_match('/store|warehouse|shop|магазин|склад/u', mb_strtolower($dimension->name.' '.$dimension->title)) === 1;
+            return $isTime || preg_match('/store|warehouse|shop|hour|магазин|склад|час/u', mb_strtolower($dimension->name.' '.$dimension->title)) === 1;
         }
 
         // Число разных покупателей, товаров, поставщиков, магазинов и дней по строкам не складывается.

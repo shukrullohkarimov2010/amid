@@ -106,7 +106,9 @@ final class RepartitionSales extends Command
                 revenue Float64,
                 cost Float64,
                 margin Float64,
-                document_id String
+                document_id String,
+                line_id UInt64 DEFAULT 0,
+                hour Nullable(UInt8)
             ) ENGINE = MergeTree()
             -- День, а не месяц: размер партиции задаёт цену ночного
             -- прогона. С месячной приходилось тянуть из 1С весь месяц ради
@@ -141,7 +143,8 @@ final class RepartitionSales extends Command
             $stamp = $month->format('Ym');
 
             $clickHouse->command(
-                "INSERT INTO {$database}.sales_new SELECT * FROM {$database}.sales "
+                'INSERT INTO '.$database.'.sales_new (date, sku, product_name, category, warehouse, quantity, revenue, cost, margin, document_id, line_id, hour) '
+                    .'SELECT date, sku, product_name, category, warehouse, quantity, revenue, cost, margin, document_id, line_id, hour FROM '.$database.'.sales '
                     ."WHERE toYYYYMM(date) = {$stamp}"
             );
 

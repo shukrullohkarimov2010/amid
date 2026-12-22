@@ -41,6 +41,7 @@ final class SalesView extends ViewSpec
         return [
             new Column('date', 'Date', 'дата продажи'),
             new Column('day_complete', 'UInt8', '1 — день загружен целиком, 0 — последний день данных загружен частично (его итоги занижены)'),
+            new Column('hour', 'Nullable(UInt8)', 'час продажи 0–23 по времени чека (местное); NULL — время не загружено'),
             ...$this->goodsColumns(),
             ...$this->storeColumnsFor(),
             new Column('document_id', 'String', 'номер чека (документа продажи)'),
@@ -88,11 +89,11 @@ final class SalesView extends ViewSpec
         $ratio = Fragments::COST_RATIO;
         $complete = Fragments::completeThroughSales();
 
-        return 'SELECT date, day_complete, sku, product_name, category, unit, store, store_number, document_id, quantity, '
+        return 'SELECT date, day_complete, hour, sku, product_name, category, unit, store, store_number, document_id, quantity, '
             .$this->quantitySplitSql().', revenue, cost_known, '
             .'cost_raw AS cost, margin_raw AS margin, if(cost_known = 1, margin_raw, NULL) AS margin_known, '
             .'if(cost_known = 1, revenue, 0) AS revenue_with_cost, revenue / nullIf(quantity, 0) AS unit_price '
-            .'FROM (SELECT t.date AS date, toUInt8(t.date <= '.$complete.') AS day_complete, t.sku AS sku, t.product_name AS product_name, '
+            .'FROM (SELECT t.date AS date, toUInt8(t.date <= '.$complete.') AS day_complete, t.hour AS hour, t.sku AS sku, t.product_name AS product_name, '
             ."t.category AS category, {$unit} AS unit, ".Fragments::storeName('t.warehouse').' AS store, '
             .Fragments::storeNumber('t.warehouse').' AS store_number, t.document_id AS document_id, t.quantity AS quantity, '
             ."t.revenue AS revenue, toUInt8(abs(t.cost) > abs(t.revenue) * {$ratio}) AS cost_known, t.cost AS cost_raw, t.margin AS margin_raw "

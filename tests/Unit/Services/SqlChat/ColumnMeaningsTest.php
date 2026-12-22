@@ -98,4 +98,13 @@ final class ColumnMeaningsTest extends TestCase
         $this->assertNull($meanings['products_total']->unit, '58 товаров — не 58 штук');
         $this->assertSame('шт', $meanings['stock_quantity']->unit);
     }
+
+    public function test_the_hour_of_a_sale_is_an_axis_not_a_quantity(): void
+    {
+        $result = new SqlResult(['hour'], ['Nullable(UInt8)'], [['hour' => 17]], 0.1, false);
+        $meanings = $this->resolve([['name' => 'hour', 'source' => null, 'kind' => 'number', 'title' => null]], $result);
+
+        $this->assertSame(ColumnMeaning::LABEL, $meanings['hour']->kind);
+        $this->assertSame('Час', $meanings['hour']->title);
+    }
 }

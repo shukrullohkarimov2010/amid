@@ -76,6 +76,7 @@ final class SqlWidgetBuilder
     {
         $visible = array_filter($meanings, fn (ColumnMeaning $meaning): bool => preg_match(self::SERVICE, $meaning->name) !== 1 && ! $this->isFlag($meaning, $result));
         $visible = $this->withoutRepeats($visible, $result->rows);
+        $result = $this->withClockHours($result, $visible);
         $total = $result->matchesTotal();
         $summary = [];
         if ($total !== null && isset($visible['matches_total']) && $visible['matches_total']->isNumeric()) {
@@ -138,6 +139,32 @@ final class SqlWidgetBuilder
         return $shown < $query->limit
             && preg_match('/\b(?:QUALIFY|HAVING|UNION)\b|\bLIMIT\s+\d+\s+BY\b/i', $query->sql) !== 1
             && preg_match_all('/\bLIMIT\s+\d+/i', $query->sql) <= 1;
+    }
+
+    /**
+     * Час суток подписывается временем («17:00»): голое «17» на оси читается как количество.
+     *
+     * @param  array<string, ColumnMeaning>  $visible
+     */
+    private function withClockHours(SqlResult $result, array $visible): SqlResult
+    {
+        $names = array_filter(array_keys($visible), static fn (string $name): bool => preg_match(ColumnMeaning::HOUR_NAME, $name) === 1);
+
+        if ($names === []) {
+            return $result;
+        }
+
+        $rows = array_map(static function (array $row) use ($names): array {
+            foreach ($names as $name) {
+                if (is_numeric($row[$name] ?? null) && $row[$name] >= 0 && $row[$name] <= 23) {
+                    $row[$name] = sprintf('%02d:00', (int) $row[$name]);
+                }
+            }
+
+            return $row;
+        }, $result->rows);
+
+        return new SqlResult($result->columns, $result->types, $rows, $result->seconds, $result->truncated);
     }
 
     /**
@@ -387,6 +414,11 @@ final class SqlWidgetBuilder
      */
     private function isFlag(ColumnMeaning $meaning, SqlResult $result): bool
     {
+        // Часы 0 и 1 — это полночь и час ночи, а не признак «да/нет».
+        if (preg_match(ColumnMeaning::HOUR_NAME, $meaning->name) === 1) {
+            return false;
+        }
+
         if (! in_array($meaning->kind, [ColumnMeaning::NUMBER, ColumnMeaning::LABEL], true) || count($result->rows) < 2) {
             return false;
         }
@@ -570,16 +602,20 @@ final class SqlWidgetBuilder
         $values = array_map(static fn (array $row): float => (float) ($row[$lead] ?? 0), $rows);
         $ascending = $values === $this->sorted($values, false);
         $descending = $values === $this->sorted($values, true);
+        // Часы идут по порядку суток и показываются все: пик виден по форме, а не по месту в рейтинге.
+        $byHour = preg_match(ColumnMeaning::HOUR_NAME, $dimension->name) === 1;
 
-        if (! $ascending && ! $descending) {
+        if ($byHour) {
+            usort($rows, static fn (array $a, array $b): int => strcmp((string) ($a[$dimension->name] ?? ''), (string) ($b[$dimension->name] ?? '')));
+        } elseif (! $ascending && ! $descending) {
             usort($rows, static fn (array $a, array $b): int => (float) ($b[$lead] ?? 0) <=> (float) ($a[$lead] ?? 0));
         }
 
         $total = count($rows);
-        $rows = array_slice($rows, 0, self::MAX_BARS);
+        $rows = array_slice($rows, 0, $byHour ? 24 : self::MAX_BARS);
         $labels = array_map(static fn (array $row): string => (string) ($row[$dimension->name] ?? ''), $rows);
         $datasets = $this->datasets($rows, $group);
-        $title = $this->titles($group).' · '.mb_strtolower($dimension->title).($total > self::MAX_BARS ? ' (первые '.self::MAX_BARS.' из '.$total.')' : '');
+        $title = $this->titles($group).' · '.mb_strtolower($dimension->title).($total > count($rows) ? ' (первые '.count($rows).' из '.$total.')' : '');
 
         if (count($group) === 1 && $this->isWholeShare($group[$lead], $rows, $total)) {
             return [
@@ -596,7 +632,7 @@ final class SqlWidgetBuilder
         $long = count(array_filter($labels, static fn (string $label): bool => mb_strlen($label) > 14)) > 0;
 
         return [
-            'type' => $long || count($labels) > 8 ? 'hbar' : 'bar',
+            'type' => ! $byHour && ($long || count($labels) > 8) ? 'hbar' : 'bar',
             'label_is_time' => false,
             'title' => $title,
             'label_field' => $dimension->name,

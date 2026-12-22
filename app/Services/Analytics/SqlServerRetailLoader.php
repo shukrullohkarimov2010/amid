@@ -62,7 +62,7 @@ final class SqlServerRetailLoader
 
     private const COST_COLUMNS = ['cost_day', 'store_ref', 'nom_ref', 'price'];
 
-    private const SALES_COLUMNS = ['sale_day', 'doc', 'store_ref', 'op_ref', 'status_ref', 'nom_ref', 'quantity', 'revenue'];
+    private const SALES_COLUMNS = ['sale_day', 'sale_hour', 'doc', 'store_ref', 'op_ref', 'status_ref', 'nom_ref', 'quantity', 'revenue'];
 
     private const STOCK_COLUMNS = ['wh_ref', 'nom_ref', 'quantity', 'reserved'];
 
@@ -346,7 +346,7 @@ final class SqlServerRetailLoader
         $end = $to->setTime(0, 0)->modify('+1 day')->modify(sprintf('+%d years', $offset));
 
         return sprintf(
-            'SELECT CONVERT(varchar(10), DATEADD(year, -%d, h.%s), 23) AS sale_day, '
+            'SELECT CONVERT(varchar(10), DATEADD(year, -%d, h.%s), 23) AS sale_day, DATEPART(hour, h.%s) AS sale_hour, '
             .'CONVERT(varchar(36), CONVERT(uniqueidentifier, h.%s)) AS doc, '
             .'CONVERT(varchar(36), CONVERT(uniqueidentifier, h.%s)) AS store_ref, '
             .'CONVERT(varchar(36), CONVERT(uniqueidentifier, h.%s)) AS op_ref, '
@@ -356,6 +356,7 @@ final class SqlServerRetailLoader
             .'FROM %s AS h INNER REMOTE JOIN %s AS l ON h.%s = l.%s '
             ."WHERE h.%s >= '%s' AND h.%s < '%s' AND h.%s = 0x01 AND h.%s = 0x00",
             $offset,
+            $h['date'],
             $h['date'],
             $h['id'],
             $h['store'],
@@ -742,15 +743,16 @@ final class SqlServerRetailLoader
         // Себестоимость берётся последней записью на дату продажи или раньше (ASOF JOIN);
         // продажа без записи получает ноль, и такие строки считаются ниже отдельно.
         $this->clickHouse->command("
-            INSERT INTO {$db}.sales_new (date, sku, product_name, category, warehouse, quantity, revenue, cost, margin, document_id, line_id)
+            INSERT INTO {$db}.sales_new (date, sku, product_name, category, warehouse, quantity, revenue, cost, margin, document_id, line_id, hour)
+            SETTINGS max_partitions_per_insert_block = 0
             SELECT s.sale_day, n.sku, n.name, ifNull(cat.name, ''), st.name, s.qty, s.rev,
                    s.unit_cost * s.qty, s.rev - s.unit_cost * s.qty,
-                   lower(s.doc), cityHash64(concat(s.doc, '#', n.sku, '#', toString(s.qty), '#', toString(s.rev)))
+                   lower(s.doc), cityHash64(concat(s.doc, '#', n.sku, '#', toString(s.qty), '#', toString(s.rev))), s.sale_hour
             FROM (
-                SELECT a.sale_day AS sale_day, a.doc AS doc, a.store_ref AS store_ref, a.nom_ref AS nom_ref,
+                SELECT a.sale_day AS sale_day, a.sale_hour AS sale_hour, a.doc AS doc, a.store_ref AS store_ref, a.nom_ref AS nom_ref,
                        a.qty AS qty, a.rev AS rev, c.price AS unit_cost
                 FROM (
-                    SELECT sale_day, doc, store_ref, nom_ref,
+                    SELECT sale_day, sale_hour, doc, store_ref, nom_ref,
                            if(op_ref = {$lit['return']}, -quantity, quantity) AS qty,
                            if(op_ref = {$lit['return']}, -revenue, revenue) AS rev
                     FROM {$db}.src_sales
@@ -988,7 +990,7 @@ final class SqlServerRetailLoader
         $this->clickHouse->command("CREATE TABLE {$db}.src_stores (ref String, code String, name String, area Float64) ENGINE = MergeTree ORDER BY ref");
         $this->clickHouse->command("CREATE TABLE {$db}.src_warehouses (ref String, name String, store_ref String) ENGINE = MergeTree ORDER BY ref");
         $this->clickHouse->command("CREATE TABLE {$db}.src_cost (cost_day Date, store_ref String, nom_ref String, price Float64) ENGINE = MergeTree ORDER BY (store_ref, nom_ref, cost_day)");
-        $this->clickHouse->command("CREATE TABLE {$db}.src_sales (sale_day Date, doc String, store_ref String, op_ref String, status_ref String, nom_ref String, quantity Float64, revenue Float64) ENGINE = MergeTree ORDER BY (sale_day, doc)");
+        $this->clickHouse->command("CREATE TABLE {$db}.src_sales (sale_day Date, sale_hour UInt8, doc String, store_ref String, op_ref String, status_ref String, nom_ref String, quantity Float64, revenue Float64) ENGINE = MergeTree ORDER BY (sale_day, doc)");
         $this->clickHouse->command("CREATE TABLE {$db}.src_stock (wh_ref String, nom_ref String, quantity Float64, reserved Float64) ENGINE = MergeTree ORDER BY (wh_ref, nom_ref)");
         $this->clickHouse->command("CREATE TABLE {$db}.src_stock_cost (nom_ref String, store_ref String, cost_from Date, unit_cost Float64) ENGINE = MergeTree ORDER BY (nom_ref, store_ref)");
     }

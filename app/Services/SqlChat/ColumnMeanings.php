@@ -46,6 +46,9 @@ final class ColumnMeanings
 
             $info = $this->catalogInfo($name, $plain['source'] ?? null, $sql);
             $kind = $this->kindOf($plain['kind'] ?? null, $numeric, $date, $info, $result, (int) $index);
+            // Час суток — разрез, а не величина: его не складывают и не усредняют.
+            $hour = preg_match(ColumnMeaning::HOUR_NAME, $name) === 1;
+            $kind = $hour && $numeric ? ColumnMeaning::LABEL : $kind;
 
             $currency = $kind === ColumnMeaning::MONEY ? ($info['currency'] ?? (string) config('chat.sql.currency', 'сомони')) : null;
             $unit = $kind === ColumnMeaning::QUANTITY ? ($info['unit'] ?? null) : null;
@@ -55,7 +58,7 @@ final class ColumnMeanings
 
             $meanings[$name] = new ColumnMeaning(
                 name: $name,
-                title: $this->titleOf($name, $plain['title'] ?? null),
+                title: $hour && trim((string) ($plain['title'] ?? '')) === '' ? 'Час' : $this->titleOf($name, $plain['title'] ?? null),
                 kind: $kind,
                 currency: $currency,
                 unit: $unit,

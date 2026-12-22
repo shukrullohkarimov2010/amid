@@ -767,6 +767,7 @@ PROMPT;
             $column === 'available_real' && $op === '>=' && $value === '0' => __('без отрицательных остатков', [], $language),
             $column === 'days_without_sales' && $op === '>=' => __('без продаж :value дней и дольше', $list, $language),
             $column === 'day_complete' && $value === '1' => __('только полные дни', [], $language),
+            $column === 'hour' => __('час продажи :value', ['value' => trim($filter['op'].' '.$value)], $language),
             $column === 'cost_known' && $value === '1' => __('только строки с известной себестоимостью', [], $language),
             $column === 'unit' && $op === '=' => __('единица: :value', $list, $language),
             default => trim($column.' '.$filter['op'].' '.$value),
