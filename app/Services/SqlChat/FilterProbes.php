@@ -17,12 +17,16 @@ use App\Support\NumberFormat;
  *
  * Состав отбора по подстроке: какие товары и категории попали под слово («молоко» зацепило и «Молочко для купания»).
  * Единицы: результат ограничен кг (или шт), а у тех же товаров есть и другая единица — она называется отдельной строкой.
+ * Охват магазинов: спросили о товаре без разбивки по точкам, а был он лишь в нескольких — эти магазины и число чеков названы.
  * Любой сбой зонда — просто отсутствие строки: на ответ он не влияет.
  */
 final class FilterProbes
 {
     /** Сколько категорий названо в строке о составе отбора. */
     private const CATEGORIES_SHOWN = 8;
+
+    /** До скольких магазинов продажи считаются узкими и называются поимённо. */
+    private const NARROW_STORES = 5;
 
     public function __construct(
         private readonly SqlValidator $validator,
@@ -35,20 +39,63 @@ final class FilterProbes
      */
     public function notes(SqlPlan $plan, ValidatedSql $validated, SqlResult $result, ?AccessScope $scope, string $language): array
     {
-        if ($plan->forecast !== null || count($validated->views) !== 1 || $result->isEmpty()) {
+        if ($plan->forecast !== null || $result->isEmpty()) {
             return [];
         }
 
         $parsed = SqlClauses::parse((string) $plan->sql);
 
-        if ($parsed === null || $parsed['from'] === null || $parsed['from'] !== $validated->views[0]) {
+        if ($parsed === null || $parsed['from'] === null) {
             return [];
         }
 
-        return array_values(array_filter([
-            $this->composition($plan, $parsed['from'], $scope, $language),
-            $this->units($plan, $validated, $parsed['from'], $scope, $language),
-        ]));
+        $others = count($validated->views) === 1 && $parsed['from'] === $validated->views[0]
+            ? [$this->composition($plan, $parsed['from'], $scope, $language), $this->units($plan, $validated, $parsed['from'], $scope, $language)]
+            : [];
+
+        // Охват магазинов считается и при соединении со справочником товаров, остальные зонды — только по одному представлению.
+        return array_values(array_filter([$this->spread($plan, $validated, $parsed, $scope, $language), ...$others]));
+    }
+
+    /**
+     * «Продано 0,148 кг» по всей сети читается как «продаётся везде»: если точки не названы ни в отборе, ни в разбивке,
+     * код сам считает, где были эти товары, и называет магазины, когда их всего несколько.
+     *
+     * @param  array{from: string|null, splittable: bool, conditions: list<array{text: string}>}  $parsed
+     */
+    private function spread(SqlPlan $plan, ValidatedSql $validated, array $parsed, ?AccessScope $scope, string $language): ?string
+    {
+        // Отбор «кроме пакетов» товар не выбирает: нужен хотя бы один отбор «именно эти товары».
+        $goods = preg_grep('/(?<![A-Za-z_])not(?![A-Za-z_])|!=|<>|=\s*0\s*$/i', preg_grep('/\b(?:product_name|sku)\b/i', array_column($parsed['conditions'], 'text')), PREG_GREP_INVERT);
+
+        if ($parsed['from'] !== 'sales' || ! $parsed['splittable'] || $goods === []
+            || array_intersect(['store', 'store_number', 'warehouse'], $validated->columns['sales'] ?? []) !== []) {
+            return null;
+        }
+
+        // Псевдоним основной таблицы и справочника товаров для этих колонок не нужен; остальное без соединения не проверить.
+        $where = preg_replace('/\b[A-Za-z_]\w*\.(?=(?:product_name|sku|category|unit|date|day_complete)\b)/', '', (string) SqlClauses::whereText((string) $plan->sql));
+
+        try {
+            $rows = $this->executor->run($this->validator->validate(
+                "SELECT store AS probe_store, uniqExact(document_id) AS probe_receipts, count() OVER () AS probe_stores, sum(uniqExact(document_id)) OVER () AS probe_total FROM sales WHERE {$where} GROUP BY probe_store ORDER BY probe_receipts DESC, probe_store LIMIT ".self::NARROW_STORES
+            ), $scope)->rows;
+        } catch (\Throwable) {
+            return null;
+        }
+
+        $stores = (int) ($rows[0]['probe_stores'] ?? 0);
+
+        if ($stores < 1 || $stores > self::NARROW_STORES) {
+            return null;
+        }
+
+        $receipts = NumberFormat::number((float) ($rows[0]['probe_total'] ?? 0), 0, $language, "\u{00A0}");
+        $names = implode(', ', array_column($rows, 'probe_store'));
+
+        return $stores === 1
+            ? __('Продавалось только в одном магазине: :store. Чеков: :receipts.', ['store' => $names, 'receipts' => $receipts], $language)
+            : __('Продавалось всего в :count магазинах: :list. Чеков: :receipts.', ['count' => $stores, 'list' => $names, 'receipts' => $receipts], $language);
     }
 
     /**

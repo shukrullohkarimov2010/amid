@@ -279,3 +279,27 @@ it('lets through the aliases the warehouse resolves to the same thing', function
     'alias with another name' => "SELECT pr.category AS product_category, sum(p.amount) AS total FROM purchases AS p INNER JOIN products AS pr ON p.sku = pr.sku WHERE p.date >= '2026-11-01' GROUP BY product_category ORDER BY total DESC",
     'repeated name without grouping' => 'SELECT a.month AS month, b.return_amount AS return_amount FROM (SELECT toStartOfMonth(date) AS month, sum(amount) AS purchase_amount FROM purchases GROUP BY month) AS a LEFT JOIN (SELECT toStartOfMonth(date) AS month, sum(amount) AS return_amount FROM supplier_returns GROUP BY month) AS b ON a.month = b.month ORDER BY month',
 ]);
+
+it('says in how many shops the asked goods were sold when the question names no shop', function (): void {
+    $sql = "SELECT s.product_name AS product_title, sum(s.quantity_kg) AS sold_kg, sum(s.quantity_pcs * p.weight_g) AS packed FROM sales AS s LEFT JOIN products AS p ON s.sku = p.sku WHERE s.date >= '2026-11-01' AND s.date < '2026-12-01' AND positionCaseInsensitiveUTF8(s.product_name, 'зефир') > 0 GROUP BY product_title";
+    $executor = recordingExecutor([FakeSqlExecutor::result([], [], [['probe_store' => 'Амид-4', 'probe_receipts' => '1', 'probe_stores' => '1', 'probe_total' => '1']])]);
+    $validator = app(SqlValidator::class);
+    $result = FakeSqlExecutor::result(['sold_kg'], ['Float64'], [['sold_kg' => 0.148]]);
+    $notes = (new FilterProbes($validator, $executor, app(SemanticCatalog::class)))->notes(SqlPlanner::parse(joinPlan($sql)), $validator->validate($sql), $result, null, 'ru');
+
+    expect($notes)->toBe(['Продавалось только в одном магазине: Амид-4. Чеков: 1.'])
+        ->and($executor->seen[0])->toContain("positionCaseInsensitiveUTF8 ( product_name , 'зефир' )", 'GROUP BY probe_store');
+});
+
+it('keeps silent about shops for a ranking and for a breakdown by shop', function (string $sql): void {
+    $executor = recordingExecutor([]);
+    $validator = app(SqlValidator::class);
+    $result = FakeSqlExecutor::result(['total'], ['Float64'], [['total' => 1]]);
+    $notes = (new FilterProbes($validator, $executor, app(SemanticCatalog::class)))->notes(SqlPlanner::parse(joinPlan($sql)), $validator->validate($sql), $result, null, 'ru');
+
+    expect(implode(' ', $notes))->not->toContain('магазин')
+        ->and(implode(' ', $executor->seen))->not->toContain('probe_store');
+})->with([
+    'ranking that only leaves out bags' => ["SELECT product_name, sum(revenue) AS total FROM sales WHERE date >= '2026-11-01' AND positionCaseInsensitiveUTF8(product_name, 'Пакет') = 0 GROUP BY product_name ORDER BY total DESC LIMIT 5"],
+    'already broken down by shop' => ["SELECT store, sum(revenue) AS total FROM sales WHERE date >= '2026-11-01' AND product_name = 'Сыр' GROUP BY store"],
+]);
