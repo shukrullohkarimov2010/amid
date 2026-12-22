@@ -733,6 +733,7 @@ PROMPT;
                     'diagnostics' => $this->factsOf($run),
                     'total_rows' => $run->totalRows ?? ($result->truncated ? null : count($result->rows)),
                     'currency' => $currencies[0] ?? null,
+                    'data_first_available_date' => $this->firstDate($run),
                     'data_last_available_date' => $window['last'],
                     'partial_last_day' => $window['last'] !== null && ! $window['last_complete'] && $period !== null && $period['end'] >= $window['last'],
                     'answer_appendix' => $appendix,

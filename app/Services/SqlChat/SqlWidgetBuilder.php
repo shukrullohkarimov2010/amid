@@ -7,14 +7,17 @@ namespace App\Services\SqlChat;
 use App\Enums\AnswerStatus;
 use App\Services\Charts\RequestedChartType;
 use App\Services\SqlChat\Contracts\SqlResult;
+use App\Services\SqlChat\Contracts\ValidatedSql;
 
 /**
  * Виджеты для ответа по SQL: из таблицы результата, в том же формате, что отдаёт `WidgetBuilder`.
  *
- * Форма данных выбирает вид: одна строка — карточки (KPI) с единицей и валютой; колонка даты и число — линия;
- * категория и число — столбцы (до 15, по убыванию значения); доли, дающие 100 %, — кольцо. Таблица результата есть
- * всегда, если есть видимые данные. От 3 до 18 виджетов. Служебные колонки (идентификаторы, ранги,
- * признаки) не показываются; рисуется только то, что вернул запрос, — «Маржа», о которой не спрашивали, не появится.
+ * Виды выбирает код по форме данных, модель их не видит. Одна строка — карточки (KPI) с единицей и валютой; колонка
+ * даты и число — линия; категория и число — столбцы (до 15, по убыванию значения); доли, дающие 100 %, — кольцо.
+ * К графику добавляется разбор {@see SqlAnalyticsWidgets}: сводка, лидеры, структура, отклонения, ритм во времени.
+ * Тип, названный в вопросе («круговой диаграммой»), применяется, если данные его выдерживают. Таблица результата есть
+ * всегда, если есть видимые данные. Служебные колонки (идентификаторы, ранги, признаки) не показываются; рисуется
+ * только то, что вернул запрос, — «Маржа», о которой не спрашивали, не появится.
  */
 final class SqlWidgetBuilder
 {
@@ -37,11 +40,11 @@ final class SqlWidgetBuilder
      * @param  array<string,mixed>  $context
      * @return list<array<string, mixed>>
      */
-    public function build(SqlResult $result, array $meanings, ?array $period, ?string $dataLast, string $currency = 'сомони', ?int $totalRows = null, array $context = []): array
+    public function build(SqlResult $result, array $meanings, ?array $period, ?string $dataLast, string $currency = 'сомони', ?int $totalRows = null, array $context = [], ?string $question = null, ?ValidatedSql $query = null): array
     {
         $widgets = $result->rows === []
             ? $this->guidance(AnswerStatus::NoData, $period === null ? 'По заданным условиям совпадений нет.' : 'Нет подходящих строк за '.$this->periodCaption($period).'.')
-            : $this->widgetsFor($result, $meanings, $period, $totalRows);
+            : $this->widgetsFor($result, $meanings, $period, [$context['data_first_available_date'] ?? null, $dataLast], $totalRows, $this->isComplete($result, $totalRows, $query), RequestedChartType::fromQuestion($question));
 
         $widgets = self::complete($widgets, $context + [
             'period_text' => $period === null ? null : $this->periodCaption($period),
@@ -66,11 +69,13 @@ final class SqlWidgetBuilder
     /**
      * @param  array<string, ColumnMeaning>  $meanings
      * @param  array{start: string, end: string, named: string|null}|null  $period
+     * @param  array{0: string|null, 1: string|null}  $window  первый и последний день данных
      * @return list<array<string, mixed>>
      */
-    private function widgetsFor(SqlResult $result, array $meanings, ?array $period, ?int $totalRows): array
+    private function widgetsFor(SqlResult $result, array $meanings, ?array $period, array $window, ?int $totalRows, bool $complete, ?string $requested): array
     {
         $visible = array_filter($meanings, fn (ColumnMeaning $meaning): bool => preg_match(self::SERVICE, $meaning->name) !== 1 && ! $this->isFlag($meaning, $result));
+        $visible = $this->withoutRepeats($visible, $result->rows);
         $total = $result->matchesTotal();
         $summary = [];
         if ($total !== null && isset($visible['matches_total']) && $visible['matches_total']->isNumeric()) {
@@ -102,7 +107,7 @@ final class SqlWidgetBuilder
                 $measures = array_filter($measures, static fn (ColumnMeaning $column): bool => $column->kind !== ColumnMeaning::QUANTITY || $column->unit !== null);
             }
             $measures = array_filter($measures, static fn (ColumnMeaning $column): bool => array_filter(array_column($rows, $column->name), 'is_numeric') !== []);
-            $widgets = $this->charts($rows, $dimension, $measures);
+            $widgets = $this->analysed($rows, $dimension, $measures, $period, $window, $complete, $requested);
         }
 
         if ($widgets === [] && $summary === []) {
@@ -112,6 +117,162 @@ final class SqlWidgetBuilder
         $widgets[] = $this->table($result, $visible, $totalRows);
 
         return $widgets;
+    }
+
+    /**
+     * Показаны ли все строки, по которым судят о целом: выдача не обрезана ни пределом строк, ни «топ-N» запроса,
+     * ни отбором групп. По неполной выдаче доли и итоги не строятся.
+     */
+    private function isComplete(SqlResult $result, ?int $totalRows, ?ValidatedSql $query): bool
+    {
+        $shown = count($result->rows);
+        $matches = $result->matchesTotal();
+
+        if ($result->truncated || ($totalRows !== null && $totalRows > $shown) || ($matches !== null && $matches > $shown)) {
+            return false;
+        }
+        if ($query === null) {
+            return true;
+        }
+
+        return $shown < $query->limit
+            && preg_match('/\b(?:QUALIFY|HAVING|UNION)\b|\bLIMIT\s+\d+\s+BY\b/i', $query->sql) !== 1
+            && preg_match_all('/\bLIMIT\s+\d+/i', $query->sql) <= 1;
+    }
+
+    /**
+     * Убирает точные повторы: две колонки с одной подписью и теми же числами — это две одинаковые карточки.
+     *
+     * @param  array<string, ColumnMeaning>  $visible
+     * @param  list<array<string, scalar|null>>  $rows
+     * @return array<string, ColumnMeaning>
+     */
+    private function withoutRepeats(array $visible, array $rows): array
+    {
+        $seen = [];
+
+        foreach ($visible as $name => $meaning) {
+            if (! $meaning->isNumeric()) {
+                continue;
+            }
+
+            $repeat = json_encode([$meaning->title, $meaning->kind, $meaning->unit, array_map(static fn (array $row): mixed => $row[$name] ?? null, $rows)]);
+
+            if (isset($seen[$repeat])) {
+                unset($visible[$name]);
+            }
+
+            $seen[$repeat] = true;
+        }
+
+        return $visible;
+    }
+
+    /**
+     * Основные графики и разбор вокруг них: значок динамики — перед графиком, остальное — после.
+     *
+     * @param  list<array<string, scalar|null>>  $rows
+     * @param  array<string, ColumnMeaning>  $measures
+     * @param  array{start: string, end: string, named: string|null}|null  $period
+     * @param  array{0: string|null, 1: string|null}  $window
+     * @return list<array<string, mixed>>
+     */
+    private function analysed(array $rows, ColumnMeaning $dimension, array $measures, ?array $period, array $window, bool $complete, ?string $requested): array
+    {
+        $isTime = $this->isTime($dimension);
+        $charts = $this->charts($rows, $dimension, $measures, $period, $window);
+
+        if ($charts !== [] && $requested !== null && isset($charts[0]['labels'])) {
+            $charts[0] = $this->asRequested($charts[0], $requested, $rows, $dimension, $measures, $complete);
+        }
+
+        // Составная подпись («дата · категория») — не разрез: доли и ритм по таким парам ничего не значат.
+        $analysis = $dimension->name === '__chart_label'
+            ? []
+            : (new SqlAnalyticsWidgets)->build($rows, $dimension, $measures, $isTime, $complete, $period, ...$window);
+        $types = array_column($analysis, 'type');
+
+        // Круг и полоса долей говорят одно и то же.
+        if (array_intersect(array_column($charts, 'type'), ['pie', 'doughnut', 'polar-area']) !== []) {
+            $analysis = array_values(array_filter($analysis, static fn (array $widget): bool => $widget['type'] !== 'share-bar'));
+        }
+        // Сводка уже показывает минимум, среднее и максимум; по неполной выдаче среднее и минимум не говорят о целом.
+        if (! $complete || in_array('stat-summary', $types, true)) {
+            $charts = array_values(array_filter($charts, static fn (array $widget): bool => $widget['type'] !== 'range'));
+        }
+
+        $before = array_values(array_filter($analysis, static fn (array $widget): bool => $widget['type'] === 'trend-badge'));
+        $after = array_values(array_filter($analysis, static fn (array $widget): bool => $widget['type'] !== 'trend-badge'));
+
+        return [...$before, ...$charts, ...$after];
+    }
+
+    private function isTime(ColumnMeaning $dimension): bool
+    {
+        return $dimension->kind === ColumnMeaning::DATE || preg_match(self::TIME_NAMES, $dimension->name) === 1;
+    }
+
+    /**
+     * Вид графика, названный в вопросе. Круг из многих частей складывается в «пять крупнейших и прочее»,
+     * если выдача полная; если данные вид не выдерживают, под графиком сказано почему.
+     *
+     * @param  array<string, mixed>  $chart
+     * @param  list<array<string, scalar|null>>  $rows
+     * @param  array<string, ColumnMeaning>  $measures
+     * @return array<string, mixed>
+     */
+    private function asRequested(array $chart, string $requested, array $rows, ColumnMeaning $dimension, array $measures, bool $complete): array
+    {
+        if (RequestedChartType::satisfies($requested, $chart['type'])) {
+            return $chart;
+        }
+
+        $isTime = (bool) $chart['label_is_time'];
+        $round = in_array($requested, ['pie', 'doughnut', 'polar-area'], true);
+
+        if (! $round || $isTime) {
+            $reason = RequestedChartType::unfitReason($requested, $chart['labels'], $chart['datasets'], $isTime);
+
+            return $reason === null ? ['type' => $requested] + $chart : $this->unfit($chart, $requested, $reason);
+        }
+
+        $lead = $chart['datasets'][0]['label'];
+        $additive = (new SqlAnalyticsWidgets)->isAdditive($measures[$lead], $dimension, false);
+        usort($rows, static fn (array $a, array $b): int => (float) ($b[$lead] ?? 0) <=> (float) ($a[$lead] ?? 0));
+        $values = array_map(static fn (array $row): float => (float) ($row[$lead] ?? 0), $rows);
+        $labels = array_map(static fn (array $row): string => (string) ($row[$dimension->name] ?? ''), $rows);
+
+        if (count($values) < 2 || min($values) < 0) {
+            return $this->unfit($chart, $requested, count($values) < 2 ? 'для круга нужно хотя бы две части' : 'есть отрицательные значения, а доля не бывает отрицательной');
+        }
+        if (! $additive) {
+            return $this->unfit($chart, $requested, 'эти значения не складываются в целое');
+        }
+        if (count($values) > RequestedChartType::MAX_SLICES) {
+            if (! $complete) {
+                return $this->unfit($chart, $requested, 'показана только часть списка, и остальное сложить не из чего');
+            }
+
+            $kept = RequestedChartType::MAX_SLICES - 1;
+            $labels = [...array_slice($labels, 0, $kept), 'Прочее ('.(count($values) - $kept).')'];
+            $values = [...array_slice($values, 0, $kept), array_sum(array_slice($values, $kept))];
+        }
+
+        return [
+            'type' => $requested,
+            'title' => $measures[$lead]->title.' · '.mb_strtolower($dimension->title).($complete ? '' : ' (доли среди показанных)'),
+            'labels' => $labels,
+            'datasets' => [['data' => array_map(static fn (float $value): float => round($value, 3), $values)] + $chart['datasets'][0]],
+        ] + $chart;
+    }
+
+    /**
+     * @param  array<string, mixed>  $chart
+     * @return array<string, mixed>
+     */
+    private function unfit(array $chart, string $requested, string $reason): array
+    {
+        return ['partial_note' => 'Вид «'.RequestedChartType::nameOf($requested).'» здесь не подходит: '.$reason.'.'] + $chart;
     }
 
     /**
@@ -137,13 +298,8 @@ final class SqlWidgetBuilder
                 'column_titles' => ['name' => 'Параметр', 'value' => 'Значение'], 'rows' => $details, 'units' => [], 'footer' => null,
             ];
         }
-        $hints = [
-            ['type' => 'empty', 'title' => 'Сравнение', 'caption' => 'Укажите второй период, чтобы увидеть изменение показателя.'],
-            ['type' => 'empty', 'title' => 'Детализация', 'caption' => 'Для разбивки укажите товары, магазины или категории.'],
-            ['type' => 'empty', 'title' => 'Период', 'caption' => 'Укажите даты начала и конца расчёта.'],
-        ];
 
-        return [...$widgets, ...array_slice($hints, 0, self::MIN_WIDGETS - count($widgets))];
+        return $widgets;
     }
 
     /**
@@ -264,9 +420,20 @@ final class SqlWidgetBuilder
         }
 
         $cards = [];
+        $filled = [];
+
+        foreach ($measures as $name => $meaning) {
+            if ($meaning->kind === ColumnMeaning::QUANTITY && (float) ($row[$name] ?? 0) !== 0.0) {
+                $filled[] = $meaning->unit;
+            }
+        }
 
         foreach ($measures as $name => $meaning) {
             if (count($cards) >= self::MAX_WIDGETS - 1 || ! is_numeric($row[$name] ?? null)) {
+                continue;
+            }
+            // «Продано штучного 0» рядом с килограммами — шум: товар весовой. В таблице колонка остаётся.
+            if ($meaning->kind === ColumnMeaning::QUANTITY && (float) $row[$name] === 0.0 && array_filter($filled, static fn (?string $unit): bool => $unit !== $meaning->unit) !== []) {
                 continue;
             }
 
@@ -292,11 +459,13 @@ final class SqlWidgetBuilder
     /**
      * @param  list<array<string, scalar|null>>  $rows
      * @param  array<string, ColumnMeaning>  $measures
+     * @param  array{start: string, end: string, named: string|null}|null  $period
+     * @param  array{0: string|null, 1: string|null}  $window
      * @return list<array<string, mixed>>
      */
-    private function charts(array $rows, ColumnMeaning $dimension, array $measures): array
+    private function charts(array $rows, ColumnMeaning $dimension, array $measures, ?array $period, array $window): array
     {
-        $isTime = $dimension->kind === ColumnMeaning::DATE || preg_match(self::TIME_NAMES, $dimension->name) === 1;
+        $isTime = $this->isTime($dimension);
         $groups = [];
 
         foreach ($measures as $name => $meaning) {
@@ -319,7 +488,7 @@ final class SqlWidgetBuilder
         $ranges = [];
         foreach ($nonzero ?: $groups as $group) {
             foreach (array_chunk($group, 3, true) as $series) {
-                $widget = $isTime ? $this->timeChart($rows, $dimension, $series) : $this->categoryChart($rows, $dimension, $series);
+                $widget = $isTime ? $this->timeChart($rows, $dimension, $series, $period, $window) : $this->categoryChart($rows, $dimension, $series);
                 if ($widget !== null) {
                     $widgets[] = $widget;
                 }
@@ -360,14 +529,21 @@ final class SqlWidgetBuilder
     /**
      * @param  list<array<string, scalar|null>>  $rows
      * @param  array<string, ColumnMeaning>  $group
+     * @param  array{start: string, end: string, named: string|null}|null  $period
+     * @param  array{0: string|null, 1: string|null}  $window
      * @return array<string, mixed>|null
      */
-    private function timeChart(array $rows, ColumnMeaning $dimension, array $group): ?array
+    private function timeChart(array $rows, ColumnMeaning $dimension, array $group, ?array $period, array $window): ?array
     {
         usort($rows, static fn (array $a, array $b): int => strcmp((string) ($a[$dimension->name] ?? ''), (string) ($b[$dimension->name] ?? '')));
         $raw = array_map(static fn (array $row): string => (string) ($row[$dimension->name] ?? ''), $rows);
         $grain = $this->grainOf($raw);
         $labels = array_map(fn (string $value): string => $this->readable($value, $grain), $raw);
+
+        $dates = array_values(array_filter(array_map(static fn (string $value): string => substr($value, 0, 10), $raw), static fn (string $value): bool => preg_match('/^\d{4}-\d{2}-\d{2}$/', $value) === 1));
+        $partial = count($dates) === count($raw)
+            ? array_map(fn (string $value): string => $this->readable($value, $grain), SqlAnalyticsWidgets::partialSteps($dates, $period, ...$window))
+            : [];
 
         return [
             'type' => count($rows) >= 3 ? 'line' : 'bar',
@@ -377,7 +553,10 @@ final class SqlWidgetBuilder
             'labels' => $labels,
             'label_titles' => [],
             'datasets' => $this->datasets($rows, $group),
-        ];
+        ] + ($partial === [] ? [] : [
+            'partial_labels' => $partial,
+            'partial_note' => 'Пунктир — неполные периоды ('.implode(', ', $partial).'): в них вошли не все дни, поэтому они ниже соседних.',
+        ]);
     }
 
     /**

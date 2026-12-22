@@ -33,6 +33,21 @@ final class SqlWidgetBuilderTest extends TestCase
     }
 
     /**
+     * @param  list<array<string, mixed>>  $widgets
+     * @return array<string, mixed>
+     */
+    private function first(array $widgets, string $type): array
+    {
+        foreach ($widgets as $widget) {
+            if ($widget['type'] === $type) {
+                return $widget;
+            }
+        }
+
+        $this->fail('Нет виджета '.$type.': '.implode(', ', array_column($widgets, 'type')));
+    }
+
+    /**
      * @param  list<string>  $columns
      * @param  list<array<string, scalar|null>>  $rows
      */
@@ -97,21 +112,19 @@ final class SqlWidgetBuilderTest extends TestCase
             ['day' => '2026-11-02', 'revenue' => 20],
         ]);
 
-        $this->assertSame('line', $widgets[0]['type']);
-        $this->assertTrue($widgets[0]['label_is_time']);
-        $this->assertSame(['01.11.2026', '02.11.2026', '03.11.2026'], $widgets[0]['labels']);
-        $this->assertSame([10.0, 20.0, 30.0], $widgets[0]['datasets'][0]['data']);
-        $this->assertSame('money', $widgets[0]['datasets'][0]['unit']);
-        $this->assertSame('range', $widgets[1]['type']);
-        $this->assertSame(20.0, $widgets[1]['avg']);
-        $this->assertSame('table', $widgets[2]['type']);
+        $this->assertSame(['trend-badge', 'line', 'stat-summary', 'table'], array_column($widgets, 'type'));
+        $this->assertTrue($widgets[1]['label_is_time']);
+        $this->assertSame(['01.11.2026', '02.11.2026', '03.11.2026'], $widgets[1]['labels']);
+        $this->assertSame([10.0, 20.0, 30.0], $widgets[1]['datasets'][0]['data']);
+        $this->assertSame('money', $widgets[1]['datasets'][0]['unit']);
+        $this->assertSame(20.0, $widgets[2]['mean']);
     }
 
     public function test_months_on_the_first_day_are_named_as_months(): void
     {
         $widgets = $this->build(['day', 'revenue'], [['day' => '2026-10-01', 'revenue' => 1], ['day' => '2026-11-01', 'revenue' => 2], ['day' => '2026-12-01', 'revenue' => 3]]);
 
-        $this->assertSame(['октябрь 2026', 'ноябрь 2026', 'декабрь 2026'], $widgets[0]['labels']);
+        $this->assertSame(['октябрь 2026', 'ноябрь 2026', 'декабрь 2026'], $this->first($widgets, 'line')['labels']);
     }
 
     public function test_a_category_and_a_number_make_bars_sorted_by_value_and_cut_to_fifteen(): void
@@ -131,7 +144,7 @@ final class SqlWidgetBuilderTest extends TestCase
         rsort($sorted);
         $this->assertSame($sorted, $data);
         $this->assertStringContainsString('первые 15 из 20', $widgets[0]['title']);
-        $this->assertCount(20, $widgets[2]['rows']);
+        $this->assertCount(20, end($widgets)['rows']);
     }
 
     public function test_an_already_ranked_result_keeps_its_order(): void
@@ -185,7 +198,7 @@ final class SqlWidgetBuilderTest extends TestCase
         ];
         $widgets = (new SqlWidgetBuilder)->build(new SqlResult(array_keys($meanings), ['Date', 'Float64', 'UInt8', 'UInt8'], $rows, 0.1, false), $meanings, null, null);
 
-        $this->assertSame(['revenue'], array_column($widgets[0]['datasets'], 'label'));
+        $this->assertSame(['revenue'], array_column($this->first($widgets, 'line')['datasets'], 'label'));
         $this->assertSame(['day', 'revenue'], end($widgets)['columns']);
     }
 
@@ -199,7 +212,7 @@ final class SqlWidgetBuilderTest extends TestCase
         $rows = [['day' => '2026-12-08', 'revenue' => 10, 'day_status' => '1'], ['day' => '2026-12-09', 'revenue' => 20, 'day_status' => '1'], ['day' => '2026-12-10', 'revenue' => 5, 'day_status' => '0']];
         $widgets = (new SqlWidgetBuilder)->build(new SqlResult(array_keys($meanings), ['Date', 'Float64', 'String'], $rows, 0.1, false), $meanings, null, null);
 
-        $this->assertSame('line', $widgets[0]['type']);
+        $this->assertContains('line', array_column($widgets, 'type'));
         $this->assertSame(['day', 'revenue'], end($widgets)['columns']);
     }
 

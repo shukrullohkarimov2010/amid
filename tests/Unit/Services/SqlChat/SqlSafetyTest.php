@@ -136,7 +136,7 @@ it('does not turn an unknown result into a zero on a chart', function (): void {
     expect($widgets[0]['datasets'][0]['data'])->toBe([100.0, null]);
 });
 
-it('builds charts and a table with the chosen period', function (string $kind, string $chart): void {
+it('builds charts and a table with the chosen period', function (string $kind, array $types): void {
     $values = $kind === 'date' ? ['2026-10-01', '2026-10-02', '2026-10-03'] : ['А', 'Б', 'В'];
     $meanings = [
         'key' => new ColumnMeaning('key', 'Группа', $kind, null, null),
@@ -145,5 +145,8 @@ it('builds charts and a table with the chosen period', function (string $kind, s
     $rows = array_map(fn (string $key, int $value): array => compact('key') + ['total' => $value], $values, [10, 20, 30]);
     $period = ['start' => '2026-10-01', 'end' => '2026-10-03', 'named' => null];
     $widgets = app(SqlWidgetBuilder::class)->build(new SqlResult(['key', 'total'], ['String', 'Float64'], $rows, 0, false), $meanings, $period, null);
-    expect(array_column($widgets, 'type'))->toBe([$chart, 'range', 'table'])->and($widgets[0]['period']['start'])->toBe($period['start']);
-})->with([['label', 'bar'], ['date', 'line']]);
+    expect(array_column($widgets, 'type'))->toBe($types)->and($widgets[0]['period']['start'])->toBe($period['start']);
+})->with([
+    ['label', ['bar', 'stat-summary', 'top-list', 'share-bar', 'treemap', 'table']],
+    ['date', ['trend-badge', 'line', 'stat-summary', 'table']],
+]);

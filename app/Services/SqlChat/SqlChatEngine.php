@@ -182,7 +182,7 @@ final class SqlChatEngine
         $composed = $this->composer->compose($question->text, $run, $meanings, $question->language);
         $data = $composed->toolCall->result['data'] ?? [];
 
-        $widgets = $this->widgets->build($run->result, $meanings, $this->panelPeriod($plan), $data['data_last_available_date'] ?? null, (string) ($data['currency'] ?? ''), $run->totalRows, $data);
+        $widgets = $this->widgets->build($run->result, $meanings, $this->panelPeriod($plan), $data['data_last_available_date'] ?? null, (string) ($data['currency'] ?? ''), $run->totalRows, $data, $question->text, $run->validated);
 
         return new SqlOutcome(
             SqlOutcome::ANSWER,
