@@ -83,6 +83,65 @@ final class SqlRunLoopMechanismsTest extends TestCase
         return FakeSqlExecutor::result(['revenue'], ['Float64'], [['revenue' => $value]]);
     }
 
+    /** Зонды отбора, которым здесь нечего показать. */
+    private function empty(): SqlResult
+    {
+        return FakeSqlExecutor::result([], [], []);
+    }
+
+    private function categories(string ...$names): SqlResult
+    {
+        return FakeSqlExecutor::result(['category', 'category_weight'], ['String', 'Float64'], array_map(
+            static fn (string $name): array => ['category' => $name, 'category_weight' => '1'],
+            $names,
+        ));
+    }
+
+    public function test_a_group_glued_from_word_roots_goes_back_with_what_it_caught(): void
+    {
+        $pattern = $this->reply('SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES." AND match(lowerUTF8(category), 'фрукт|овощ')");
+        $exact = $this->reply('SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES." AND category IN ('Банан', 'помидор')");
+        $llm = new ScriptedLlm([$pattern, $exact]);
+        $executor = new FakeSqlExecutor([$this->revenue('2000'), $this->categories('Ягодно-фруктовые газированные', 'Ассорти овощные конс.'), $this->revenue('900'), $this->empty(), $this->empty()]);
+
+        $run = $this->answer('Выручка отдела свежей продукции за ноябрь', $llm, $executor);
+
+        $this->assertSame('categories', $run->problems[0]['kind']);
+        $this->assertStringContainsString('«Ягодно-фруктовые газированные», «Ассорти овощные конс»', $llm->calls[1][3]['content']);
+        $this->assertStringContainsString("category IN ('Банан', 'помидор')", (string) $run->plan->sql);
+        $this->assertSame('900', $run->result?->rows[0]['revenue']);
+    }
+
+    public function test_the_answer_names_the_categories_a_name_pattern_caught(): void
+    {
+        $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES." AND category ILIKE '%колбас%'";
+        $executor = new FakeSqlExecutor([$this->revenue(), $this->categories('Колбаса вареная', 'Колбаса полукопченая'), $this->empty(), $this->empty()]);
+
+        $run = $this->answer('Выручка по колбасам за ноябрь', new ScriptedLlm([$this->reply($sql)]), $executor);
+
+        $this->assertNull($run->failure);
+        $this->assertSame([], $run->problems);
+        $this->assertStringContainsString('«Колбаса вареная», «Колбаса полукопченая»', implode(' ', $run->notes));
+    }
+
+    public function test_leaving_the_unfinished_last_day_out_of_the_query_is_not_sent_back_to_the_model(): void
+    {
+        $reply = (string) json_encode([
+            'interpretation' => 'Считаем декабрь по полным дням.',
+            'sql' => "SELECT sum(revenue) AS revenue FROM sales WHERE date >= '2026-12-01' AND date < '2026-12-22'",
+            'period' => ['start' => '2026-12-01', 'end' => '2026-12-22', 'named' => null],
+        ], JSON_UNESCAPED_UNICODE);
+        $catalog = new FakeSqlCatalog;
+        $catalog->salesLast = '2026-12-22';
+        $catalog->salesLastComplete = false;
+        $loop = new SqlRunLoop(new SqlPlanner(new ScriptedLlm([$reply])), $this->validator, new FakeSqlExecutor([$this->revenue()]), $catalog);
+
+        $run = $this->finish($loop->run(new SqlPlanRequest('Выручка за декабрь', '2026-12-22', 'sales'), null));
+
+        $this->assertSame([], $run->problems);
+        $this->assertSame('2026-12-21', $run->plan->period['end']);
+    }
+
     public function test_a_form_word_is_dropped_with_a_note_and_the_rest_of_the_query_runs(): void
     {
         $sql = 'SELECT avg(unit_price) AS price FROM sales WHERE '.self::DATES." AND positionCaseInsensitiveUTF8(product_name, 'кукуруз') > 0 AND positionCaseInsensitiveUTF8(product_name, 'банк') > 0";

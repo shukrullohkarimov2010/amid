@@ -39,7 +39,9 @@ final class TopicCheck
      */
     private static function falseTrend(string $text, SqlResult $result, array $meanings): ?string
     {
-        $claim = '/(раст[её]т|растут|увеличива|снижа|пада|уменьша)\p{L}*\s+(?:от\s+(?:месяца|недели|дня)|из\s+(?:месяца|недели)|кажд(?:ый|ую)\s+(?:месяц|неделю|день))|(?:стабильн|постоянн|неуклонн)\p{L}*\s+(раст|увелич|сниж|пада|уменьш)/iu';
+        $verb = '(?:раст[её]т|растут|росл\p{L}+|(?<![\p{L}])рос(?![\p{L}])|увеличива\p{L}+|снижа\p{L}+|пада\p{L}+|уменьша\p{L}+)';
+        $everyPeriod = '(?:от\s+(?:месяца|недели|дня)|из\s+(?:месяца|недели)|кажд(?:ый|ую)\s+(?:месяц|неделю|день)|по\s+(?:месяцам|неделям|дням)(?!\s+недели))';
+        $claim = '/'.$verb.'(?:\s+\p{L}+)?\s+'.$everyPeriod.'|'.$everyPeriod.'(?:\s+\p{L}+)?\s+'.$verb.'|(?:стабильн|постоянн|неуклонн)\p{L}*\s+(?:раст|увелич|сниж|пада|уменьш)/iu';
 
         if (preg_match($claim, $text, $match) !== 1 || count($result->rows) < 3) {
             return null;
@@ -60,7 +62,7 @@ final class TopicCheck
 
         $values = array_map('floatval', array_column($rows, $measure));
         $ordered = $values;
-        preg_match('/раст|увелич/iu', $match[0]) === 1 ? sort($ordered) : rsort($ordered);
+        preg_match('/раст|росл|(?<![\p{L}])рос(?![\p{L}])|увелич/iu', $match[0]) === 1 ? sort($ordered) : rsort($ordered);
 
         return $values === $ordered ? null
             : 'Значения в таблице идут не в одну сторону: не пиши, что показатель растёт или падает от периода к периоду; назови, где он больше и где меньше.';

@@ -127,6 +127,8 @@ class TopicFocusTest extends TestCase
 
         $this->assertNotNull(TopicCheck::contradiction('сравни по месяцам', 'Выручка растёт от месяца к месяцу.', $series, $months));
         $this->assertNull(TopicCheck::contradiction('сравни по месяцам', 'Больше всего выручки в ноябре.', $series, $months));
+        $this->assertNotNull(TopicCheck::contradiction('сравни по месяцам', 'Выручка по месяцам падала: в октябре 79, в декабре 83.', $series, $months));
+        $this->assertNull(TopicCheck::contradiction('сравни по месяцам', 'Выручка по месяцам: больше всего в ноябре.', $series, $months));
 
         $meanings = ['category' => $this->column('category', 'Категория', ColumnMeaning::LABEL), 'change' => $this->column('change', 'Изменение', ColumnMeaning::MONEY), 'percent' => $this->column('percent', 'Изменение, %', ColumnMeaning::PERCENT)];
         $ranking = new SqlResult(array_keys($meanings), [], [

@@ -26,6 +26,9 @@ use Throwable;
  */
 final class SqlRunLoop
 {
+    /** Сколько категорий из подобранных шаблоном называется в ответе и в исправлении. */
+    private const CATEGORIES_SHOWN = 30;
+
     public function __construct(
         private readonly SqlPlanner $planner,
         private readonly SqlValidator $validator,
@@ -151,6 +154,51 @@ final class SqlRunLoop
     }
 
     /**
+     * Что попало под отбор категорий по куску названия. Одна категория под простым шаблоном неоднозначности не даёт.
+     *
+     * @return array{categories: list<string>, homeMade: bool}|null
+     */
+    private function patternCategories(ValidatedSql $validated, SqlPlan $plan, ?AccessScope $scope): ?array
+    {
+        $patterns = CategoryPatterns::in((string) $plan->sql);
+        $probe = CategoryPatterns::probe($patterns, $plan->period, self::CATEGORIES_SHOWN + 1, in_array('sales', $validated->views, true));
+
+        if ($probe === null) {
+            return null;
+        }
+
+        try {
+            $rows = $this->executor->run($this->validator->validate($probe), $scope)->rows;
+        } catch (UnsafeSqlException|SqlExecutionException) {
+            return null;
+        }
+
+        $categories = array_values(array_map(static fn (array $row): string => (string) $row['category'], $rows));
+
+        return count($categories) < 2 ? null : ['categories' => $categories, 'homeMade' => CategoryPatterns::isHomeMadeGroup($patterns)];
+    }
+
+    /**
+     * @param  list<string>  $categories
+     */
+    private static function categoryNote(array $categories, string $language): string
+    {
+        $items = self::quoted(array_slice($categories, 0, self::CATEGORIES_SHOWN));
+
+        return count($categories) > self::CATEGORIES_SHOWN
+            ? __('Категории отобраны по словам в названии; крупнейшие из них: :items.', ['items' => $items], $language)
+            : __('Категории отобраны по словам в названии: :items.', ['items' => $items], $language);
+    }
+
+    /**
+     * @param  list<string>  $names
+     */
+    private static function quoted(array $names): string
+    {
+        return implode(', ', array_map(static fn (string $name): string => '«'.rtrim($name, '.').'»', $names));
+    }
+
+    /**
      * @return Generator<int, array{id: string, title: string, status: string}, mixed, SqlRun>
      */
     private function attempts(SqlPlanRequest $request, ?AccessScope $scope, ?SqlRun &$accepted): Generator
@@ -234,8 +282,10 @@ final class SqlRunLoop
             }
 
             if ($periodError !== null) {
-                if ($final && ! $periodError['hard']) {
-                    $plan = $plan->withPeriod(SqlPeriod::derivedFrom((string) $plan->sql));
+                $derived = $periodError['hard'] ? null : SqlPeriod::derivedFrom((string) $plan->sql);
+
+                if (! $periodError['hard'] && ($final || $this->leavesOutOnlyUnfinishedDay($plan, $derived, $validated))) {
+                    $plan = $plan->withPeriod($derived);
                 } else {
                     $errors[] = ['kind' => 'period', 'error' => $periodError['message']];
                 }
@@ -341,6 +391,18 @@ final class SqlRunLoop
                     } elseif (($partsError = $this->partsError($plan, $request->question, $result)) !== null) {
                         $errors[] = ['kind' => 'parts', 'error' => $partsError];
                     } else {
+                        $picked = $this->patternCategories($validated, $plan, $scope);
+
+                        if ($picked !== null && $picked['homeMade'] && ! $final) {
+                            $errors[] = ['kind' => 'categories', 'error' => 'Категории отобраны шаблоном из нескольких корней: в названия категорий попадают посторонние, а нужные пропускаются. Под отбор попали (крупнейшие по выручке первыми): '
+                                .self::quoted($picked['categories']).'. Оставь только те, что по смыслу отвечают на вопрос, добавь недостающие из подсказки и перепиши отбор как category IN (точные названия), без шаблона.'];
+                            $lastError = implode(' ', array_column($errors, 'error'));
+                            array_push($problems, ...$errors);
+                            $corrections[] = ['raw' => $raw, 'error' => $lastError];
+
+                            continue;
+                        }
+
                         $run = new SqlRun(
                             $plan,
                             $validated,
@@ -350,7 +412,7 @@ final class SqlRunLoop
                             dropped: $dropped,
                             probes: $this->costProbe?->probe($plan, $validated, $scope, $request->language) ?? [],
                             totalRows: $this->totalRows($validated, $result, $scope),
-                            notes: [...($this->probes?->notes($plan, $validated, $result, $scope, $request->language) ?? []), ...($this->attributes?->notes($plan, $validated, $result, $scope, $request->language) ?? [])],
+                            notes: [...($picked === null ? [] : [self::categoryNote($picked['categories'], $request->language)]), ...($this->probes?->notes($plan, $validated, $result, $scope, $request->language) ?? []), ...($this->attributes?->notes($plan, $validated, $result, $scope, $request->language) ?? [])],
                             reviews: $reviews,
                         );
 
@@ -644,6 +706,30 @@ final class SqlRunLoop
         }
 
         return is_numeric($row['total_rows'] ?? null) && (int) $row['total_rows'] >= $shown ? (int) $row['total_rows'] : null;
+    }
+
+    /**
+     * Запрос не берёт последний загруженный день, потому что он загружен не полностью, а период плана его называет.
+     * Это не ошибка модели, а тот же отрезок без неполного дня: период берётся из запроса, переспрашивать незачем.
+     *
+     * @param  array{start: string, end: string}|null  $derived
+     */
+    private function leavesOutOnlyUnfinishedDay(SqlPlan $plan, ?array $derived, ?ValidatedSql $validated): bool
+    {
+        if ($derived === null || $plan->period === null || $validated === null || $derived['start'] !== $plan->period['start']
+            || $derived['end'] !== SqlPeriod::shift($plan->period['end'], -1)) {
+            return false;
+        }
+
+        foreach ($validated->views as $view) {
+            $window = $this->catalog->dataWindow($view);
+
+            if (($window['last_date'] ?? null) === $plan->period['end'] && ! ($window['last_day_complete'] ?? true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
