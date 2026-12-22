@@ -462,7 +462,7 @@ final class SqlRunLoop
                             dropped: $dropped,
                             probes: $this->costProbe?->probe($plan, $validated, $scope, $request->language) ?? [],
                             totalRows: $this->totalRows($validated, $result, $scope, $request->question),
-                            notes: [...($picked === null ? [] : [self::categoryNote($picked['categories'], $request->language)]), ...($this->probes?->notes($plan, $validated, $result, $scope, $request->language) ?? []), ...($this->attributes?->notes($plan, $validated, $result, $scope, $request->language) ?? [])],
+                            notes: [...array_filter([(new StoreCohort($this->validator, $this->executor))->note($request->question, $plan, $validated, $scope, $request->language)]), ...($picked === null ? [] : [self::categoryNote($picked['categories'], $request->language)]), ...($this->probes?->notes($plan, $validated, $result, $scope, $request->language) ?? []), ...($this->attributes?->notes($plan, $validated, $result, $scope, $request->language) ?? [])],
                             reviews: $reviews,
                         );
 

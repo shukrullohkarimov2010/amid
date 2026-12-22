@@ -365,6 +365,24 @@ final class SqlRunLoopMechanismsTest extends TestCase
         $this->assertFalse(SqlClauses::countsBeforeFilter('SELECT sku, count() OVER () AS matches_total FROM (SELECT sku FROM stock WHERE quantity > 0) AS t ORDER BY sku'));
     }
 
+    public function test_a_store_that_opened_inside_the_period_is_named_with_the_same_store_change(): void
+    {
+        $period = ['start' => '2026-10-01', 'end' => '2026-11-30'];
+        $sql = "SELECT toStartOfMonth(date) AS month, sum(revenue) AS revenue FROM sales WHERE date >= '2026-10-01' AND date < '2026-12-01' GROUP BY month";
+        $months = FakeSqlExecutor::result(['month', 'revenue'], ['Date', 'Float64'], [['month' => '2026-10-01', 'revenue' => 100], ['month' => '2026-11-01', 'revenue' => 150]]);
+        $cohort = FakeSqlExecutor::result(['store', 'month', 'days', 'month_revenue'], ['String', 'Date', 'UInt64', 'Float64'], [
+            ['store' => 'Амид-1', 'month' => '2026-10-01', 'days' => 31, 'month_revenue' => 100],
+            ['store' => 'Амид-1', 'month' => '2026-11-01', 'days' => 30, 'month_revenue' => 90],
+            ['store' => 'Амид-19', 'month' => '2026-10-01', 'days' => 10, 'month_revenue' => 20],
+            ['store' => 'Амид-19', 'month' => '2026-11-01', 'days' => 30, 'month_revenue' => 60],
+        ]);
+
+        $run = $this->answer('Почему выросла выручка в ноябре к октябрю?', new ScriptedLlm([$this->reply($sql, ['period' => $period])]), new FakeSqlExecutor([$months, $cohort]));
+
+        $this->assertStringContainsString('«Амид-19» (октябрь — 10 из 31 дней)', $run->notes[0]);
+        $this->assertStringContainsString('работавшим весь отрезок, −10,0 %, по всей сети +25,0 %', $run->notes[0]);
+    }
+
     public function test_the_composition_probe_names_what_a_substring_filter_caught(): void
     {
         $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES." AND positionCaseInsensitiveUTF8(product_name, 'сыр') > 0";

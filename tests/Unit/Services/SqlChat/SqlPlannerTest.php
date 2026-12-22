@@ -150,6 +150,21 @@ final class SqlPlannerTest extends TestCase
         $this->assertStringContainsString("<<<\nвыручка по сети за ноябрь\n>>>", $user);
     }
 
+    public function test_a_clarification_after_a_query_turn_stays_visible(): void
+    {
+        $planner = new SqlPlanner(new ScriptedLlm);
+        $user = $planner->messages($this->request([
+            'turns' => [['question' => 'выручка за ноябрь', 'interpretation' => 'Выручка.', 'sql' => 'SELECT 1', 'period' => null]],
+            'history' => [
+                ['role' => 'user', 'content' => 'сколько продали яблок'],
+                ['role' => 'assistant', 'content' => 'Какие яблоки: свежие или сок?'],
+            ],
+        ]))[1]['content'];
+
+        $this->assertStringContainsString('Пользователь: сколько продали яблок', $user);
+        $this->assertStringContainsString('Ассистент: Какие яблоки: свежие или сок?', $user);
+    }
+
     public function test_without_structured_turns_the_last_replies_are_given_without_code_blocks(): void
     {
         $planner = new SqlPlanner(new ScriptedLlm);

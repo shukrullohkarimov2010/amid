@@ -349,5 +349,8 @@
     "За весь отрезок (:first → :last): :percent.": "Over the whole span (:first → :last): :percent.",
     ":month — :percent": ":month — :percent",
     "В закупках есть отрицательные записи (возврат поставщику или сторно): они вычтены из сумм, поэтому итог может быть отрицательным.": "Purchases include negative entries (returns to the supplier or reversals): they are subtracted from the totals, so a total can be negative.",
-    "Изменение «:measure» к предыдущему месяцу: :items.": "Change in “:measure” from the previous month: :items."
+    "Изменение «:measure» к предыдущему месяцу: :items.": "Change in “:measure” from the previous month: :items.",
+    "«:store» (:month — :days из :full дней)": "“:store” (:month — :days of :full days)",
+    "Не все магазины работали весь отрезок: :stores. Часть изменения по сети связана с этим, а не с продажами в остальных магазинах.": "Not every store traded over the whole period: :stores. Part of the network change comes from that, not from sales in the other stores.",
+    "Выручка (:first → :last): по магазинам, работавшим весь отрезок, :same, по всей сети :network.": "Revenue (:first → :last): :same in the stores that traded the whole period, :network across the network."
 }

@@ -254,10 +254,24 @@ PROMPT;
         }
 
         if ($lines !== []) {
-            return implode("\n", $lines);
+            // Уточнение и отказ ходом запроса не становятся: без последних реплик «первый вариант» не к чему отнести.
+            $recent = $this->replies(array_slice($request->history, -2));
+
+            return implode("\n", $recent === [] ? $lines : [...$lines, 'Последние реплики диалога (они могли идти после этих ходов):', ...$recent]);
         }
 
-        foreach (array_slice($request->history, -6) as $message) {
+        return implode("\n", $this->replies(array_slice($request->history, -6)));
+    }
+
+    /**
+     * @param  array<int, array{role?: string, content?: string}>  $history
+     * @return list<string>
+     */
+    private function replies(array $history): array
+    {
+        $lines = [];
+
+        foreach ($history as $message) {
             $role = ($message['role'] ?? '') === 'user' ? 'Пользователь' : 'Ассистент';
             $text = (string) preg_replace('/```[\s\S]*?```/u', '', (string) ($message['content'] ?? ''));
             $text = trim((string) preg_replace('/\s+/u', ' ', $text));
@@ -267,7 +281,7 @@ PROMPT;
             }
         }
 
-        return implode("\n", $lines);
+        return $lines;
     }
 
     private function quoted(string $text): string
