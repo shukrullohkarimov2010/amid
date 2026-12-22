@@ -148,9 +148,44 @@ final class SalesAdviceWidgets
             }
         }
 
-        $widgets = SqlWidgetBuilder::complete($widgets, ['period_text' => $period, 'view_titles' => empty($facts['stock']) ? ['Продажи'] : ['Продажи', 'Запасы']]);
+        foreach ($facts['sections'] ?? [] as $section) {
+            if ($section['title'] !== BusinessFacts::TOTALS) {
+                $widgets[] = $this->sectionTable($section);
+            }
+        }
+
+        $widgets = SqlWidgetBuilder::complete($widgets, ['period_text' => $period, 'view_titles' => $facts['view_titles'] ?? (empty($facts['stock']) ? ['Продажи'] : ['Продажи', 'Запасы'])]);
 
         return array_map(static fn (array $widget): array => $widget + ['currency' => 'сомони'], $widgets);
+    }
+
+    /**
+     * Таблица с теми же строками, по которым написан совет: человек может проверить каждое число.
+     *
+     * @param  array{title: string, note: string|null, rows: list<array<string, scalar|null>>}  $section
+     * @return array<string,mixed>
+     */
+    private function sectionTable(array $section): array
+    {
+        $columns = array_keys($section['rows'][0]);
+        $days = [1 => 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота', 'Воскресенье'];
+        $rows = array_map(static function (array $row) use ($days): array {
+            foreach ($row as $column => $value) {
+                if ($column === 'weekday') {
+                    $row[$column] = $days[(int) $value] ?? $value;
+                } elseif (is_numeric($value) && ! in_array($column, ['product_name', 'category', 'store', 'operation'], true)) {
+                    $row[$column] = $value + 0;
+                }
+            }
+
+            return $row;
+        }, $section['rows']);
+        $titles = array_map(static fn (string $column): string => mb_ucfirst(BusinessFacts::COLUMNS[$column] ?? $column), $columns);
+        $money = array_intersect($columns, ['revenue_total', 'revenue_now', 'revenue_before', 'difference', 'value_at_cost', 'amount_total', 'revenue_per_day']);
+
+        $units = array_fill_keys($money, 'money') + array_fill_keys(array_intersect($columns, ['margin_percent']), 'percent');
+
+        return $this->table($section['title'], array_combine($columns, $titles), $rows, $units);
     }
 
     /**

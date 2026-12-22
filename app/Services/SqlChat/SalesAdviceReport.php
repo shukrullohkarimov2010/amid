@@ -28,7 +28,9 @@ final readonly class SalesAdviceReport
             $op = match (strtolower($filter['op'])) {
                 'contains' => ' содержит ', '!=' => ' исключает ', default => ' ',
             };
-            $labels[] = $titles[$filter['column']].$op.$this->label((string) $filter['value']);
+            // Название точки из базы уже начинается со слова «Магазин».
+            $named = $op === ' ' && $filter['column'] === 'store' && mb_stripos((string) $filter['value'], 'магазин') === 0;
+            $labels[] = ($named ? '' : $titles[$filter['column']].$op).$this->label((string) $filter['value']);
         }
 
         return $labels ?: ['все доступные продажи'];

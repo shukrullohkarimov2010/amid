@@ -177,6 +177,50 @@ it('reconsiders a blanket refusal and never executes model SQL for advice', func
         ->and($executor->runs)->toBe(0);
 });
 
+it('asks only for what the topic needs and skips the old report queries when advice is written', function (): void {
+    config(['chat.sql.advice' => true]);
+    $totals = static fn (string $name, int $receipts): array => [
+        'period_name' => $name, 'revenue_total' => 1000, 'receipts' => $receipts, 'avg_receipt' => 50,
+        'lines_per_receipt' => 2, 'margin_percent' => 15, 'without_cost_percent' => 1,
+    ];
+    $executor = new FakeSqlExecutor([
+        FakeSqlExecutor::result([], [], [$totals('выбранный период', 20), $totals('период сравнения', 25)]),
+        FakeSqlExecutor::result([], [], [['operation' => 'Списание ФРОВ', 'amount_total' => 300]]),
+        FakeSqlExecutor::result([], [], [['store' => 'Магазин Амид-4', 'amount_total' => 200]]),
+        FakeSqlExecutor::result([], [], [['product_name' => 'Банан', 'amount_total' => 90]]),
+        FakeSqlExecutor::result([], [], [['last_date' => '2026-12-05']]),
+    ]);
+    app()->instance(SqlExecutor::class, $executor);
+    app()->instance(LLMDriver::class, new ScriptedLlm(['Больше всего списывают в Амид-4: проверьте приёмку.']));
+    $plan = SqlPlanner::parse('{"consultation":{"goal":"writeoffs","scope":"network"}}');
+    $answer = app(SalesConsultation::class)->answer(salesAdviceRequest([], 'Как уменьшить списания?'), $plan, AccessScope::unrestricted());
+
+    expect($executor->runs)->toBe(5)
+        ->and($answer->content)->toContain('Амид-4', 'Что проверено', 'списания в базе есть только по 05.12.2026')
+        ->and(array_column($answer->widgets, 'title'))->toContain('Списания по магазинам', 'Списания по видам')
+        ->and($answer->extra['sql_turn']['sql'])->toContain('period_name')
+        ->and($answer->toolCalls[0]->result['data']['views'])->toBe(['sales', 'writeoffs'])
+        ->and(app(NumericProvenanceChecker::class)->findUnsourced($answer->content, $answer->toolCalls))->toBeEmpty();
+});
+
+it('treats goods that do not sell as stale stock, not as the lowest twenty by revenue', function (): void {
+    config(['chat.sql.advice' => true]);
+    $idle = ['product_name' => 'Торт', 'store' => 'Магазин Амид-2', 'days_without_sales' => 40, 'cost_value' => 500, 'total_value' => 900, 'total_positions' => 3];
+    $executor = new FakeSqlExecutor([
+        FakeSqlExecutor::result([], [], []), FakeSqlExecutor::result([], [], []), FakeSqlExecutor::result([], [], [$idle]),
+    ]);
+    app()->instance(SqlExecutor::class, $executor);
+    app()->instance(LLMDriver::class, new ScriptedLlm(['Начните с товара Торт в Амид-2.']));
+    $plan = SqlPlanner::parse('{"consultation":{"goal":"sales","scope":"lowest"}}');
+    $answer = app(SalesConsultation::class)->answer(salesAdviceRequest([], 'Что делать с товаром который не продается?'), $plan, AccessScope::unrestricted());
+    $data = $answer->toolCalls[0]->result['data'];
+
+    expect($executor->runs)->toBe(3)
+        ->and($data['consultation']['goal'])->toBe('stock')
+        ->and($data['advice_facts'][0]['rows'][0])->toBe(['value_at_cost' => 900, 'positions' => 3])
+        ->and($data['answer_appendix'])->not->toContain('LIMIT 20');
+});
+
 it('limits an unspecified product ranking and respects explicit full lists and limits', function (): void {
     $query = 'SELECT product_name, sum(revenue) AS total FROM sales GROUP BY product_name ORDER BY total';
     $plan = SqlPlanner::parse(json_encode(['interpretation' => 'Продажи', 'sql' => $query], JSON_THROW_ON_ERROR));

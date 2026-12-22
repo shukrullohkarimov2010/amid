@@ -43,6 +43,21 @@ final class AdviceWriterTest extends TestCase
         $this->assertNull($this->write(new ScriptedLlm(['Экономия 500 000 сомони.', 'Экономия 700 000 сомони.'])));
     }
 
+    public function test_a_store_the_facts_do_not_name_is_sent_back(): void
+    {
+        $llm = new ScriptedLlm(['Проверьте магазины Амид-4 и Амид-19.', 'Проверьте сроки годности.']);
+
+        $this->assertSame('Проверьте сроки годности.', $this->write($llm));
+        $this->assertStringContainsString('Амид-4, Амид-19', $llm->calls[1][3]['content']);
+    }
+
+    public function test_a_store_named_in_the_question_is_allowed(): void
+    {
+        $writer = new AdviceWriter(new ScriptedLlm(['По Амид-5 разбивки нет: проверьте сроки годности.']), new NumericProvenanceChecker(new AnswerExtractor));
+
+        $this->assertNotNull($writer->write('списания в Амид-5', 'полные дни продаж', self::SECTIONS, 'ru'));
+    }
+
     public function test_an_unavailable_model_gives_up(): void
     {
         $this->assertNull($this->write(new ScriptedLlm));

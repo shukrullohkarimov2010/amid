@@ -12,33 +12,60 @@ use App\Support\NumberFormat;
 use Illuminate\Support\Facades\Log;
 
 /**
- * Факты для рекомендации: код сам считает по отбору продажи, динамику, запас, списания и маржу.
+ * Факты для рекомендации: код сам считает по отбору то, что относится к теме вопроса.
  *
  * Каждый раздел — отдельный запрос под правами пользователя: раздел, который роли недоступен или не выполнился,
  * просто отсутствует и называется среди непроверенного. Модель рекомендации пишет только по этим строкам.
+ * Разделы не по теме не считаются: это лишние секунды ожидания и повод перенести вывод из чужих цифр.
  */
 final readonly class BusinessFacts
 {
+    public const TOTALS = 'Итоги продаж';
+
+    public const COLUMNS = [
+        'period_name' => 'период', 'revenue_total' => 'выручка', 'receipts' => 'чеков', 'avg_receipt' => 'средний чек',
+        'lines_per_receipt' => 'позиций в чеке', 'margin_percent' => 'маржа %', 'without_cost_percent' => 'выручка без себестоимости %',
+        'category' => 'категория', 'revenue_now' => 'выручка сейчас', 'revenue_before' => 'выручка раньше', 'difference' => 'изменение',
+        'store' => 'магазин', 'product_name' => 'товар', 'available' => 'остаток', 'days_of_supply' => 'дней запаса',
+        'value_at_cost' => 'стоимость по себестоимости', 'positions' => 'позиций', 'days_without_sales' => 'дней без продаж',
+        'operation' => 'вид списания', 'amount_total' => 'сумма', 'weekday' => 'день недели', 'revenue_per_day' => 'выручка в день',
+        'receipts_per_day' => 'чеков в день',
+    ];
+
+    /** Что считать по каждой теме, кроме общих итогов продаж. */
+    private const PARTS = [
+        'sales' => ['categories', 'stores', 'top', 'shortage', 'weekdays'],
+        'basket' => ['categories', 'top', 'weekdays'],
+        'margin' => ['categories', 'top', 'low_margin', 'writeoffs'],
+        'price' => ['categories', 'top', 'low_margin'],
+        'stock' => ['shortage', 'idle'],
+        'writeoffs' => ['writeoffs'],
+        'general' => ['categories', 'stores', 'low_margin', 'shortage', 'idle', 'writeoffs', 'weekdays'],
+    ];
+
     public function __construct(private SqlValidator $validator, private SqlExecutor $executor) {}
 
     /**
      * @param  string  $filter  условия отбора вида ' AND …' по общим колонкам (store, category, product_name, unit)
      * @param  array{start: string, end: string, baseline: string|null, base_end: string|null}  $window
-     * @return array{sections: list<array{title: string, note: string|null, rows: list<array<string, scalar|null>>}>, skipped: list<string>, queries: list<string>}
+     * @return array{sections: list<array{title: string, note: string|null, rows: list<array<string, scalar|null>>}>, skipped: list<string>, warnings: list<string>, queries: list<string>}
      */
-    public function collect(string $filter, array $window, ?AccessScope $scope): array
+    public function collect(string $filter, array $window, ?AccessScope $scope, string $goal = 'general'): array
     {
+        $parts = self::PARTS[$goal] ?? self::PARTS['general'];
         $sections = [];
         $skipped = [];
+        $warnings = [];
         $queries = [];
-        $add = function (string $title, string $sql, ?string $note = null) use (&$sections, &$skipped, &$queries, $scope): void {
-            $rows = $this->read($sql, $scope, $queries);
-
+        $add = function (string $title, ?array $rows, ?string $note = null) use (&$sections, &$skipped): void {
             if ($rows === null) {
                 $skipped[] = $title;
             } elseif ($rows !== []) {
                 $sections[] = ['title' => $title, 'note' => $note, 'rows' => $rows];
             }
+        };
+        $read = function (string $sql) use (&$queries, $scope): ?array {
+            return $this->read($sql, $scope, $queries);
         };
 
         $current = "date >= '{$window['start']}' AND date <= '{$window['end']}'";
@@ -47,58 +74,128 @@ final readonly class BusinessFacts
         $sales = "FROM sales WHERE day_complete = 1 AND {$current}{$filter}";
         $both = "FROM sales WHERE day_complete = 1 AND {$range}{$filter}";
 
-        $totals = $this->read("SELECT if(date >= '{$window['start']}', 'выбранный период', 'период сравнения') AS period_name,
+        $totals = $read("SELECT if(date >= '{$window['start']}', 'выбранный период', 'период сравнения') AS period_name,
             round(sum(revenue), 2) AS revenue_total, uniqExact(document_id) AS receipts,
             round(sum(revenue) / nullIf(uniqExact(document_id), 0), 2) AS avg_receipt,
             round(count() / nullIf(uniqExact(document_id), 0), 2) AS lines_per_receipt,
             round(100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0), 2) AS margin_percent,
             round(100 * sumIf(revenue, cost_known = 0) / nullIf(sum(revenue), 0), 2) AS without_cost_percent
-            {$both} GROUP BY period_name ORDER BY period_name", $scope, $queries);
+            {$both} GROUP BY period_name ORDER BY period_name");
+        $add(self::TOTALS, $totals === null || $totals === [] ? $totals : [...$totals, ...$this->changes($totals)], 'margin_percent — только по строкам с известной себестоимостью');
 
-        if ($totals === null) {
-            $skipped[] = 'итоги продаж';
-        } elseif ($totals !== []) {
-            $sections[] = ['title' => 'Итоги продаж', 'note' => 'margin_percent — только по строкам с известной себестоимостью', 'rows' => [...$totals, ...$this->changes($totals)]];
+        if ($compare && in_array('categories', $parts, true)) {
+            $rows = $read("SELECT category, round(sumIf(revenue, date >= '{$window['start']}'), 2) AS revenue_now,
+                round(sumIf(revenue, date < '{$window['start']}'), 2) AS revenue_before, round(revenue_now - revenue_before, 2) AS difference,
+                row_number() OVER (ORDER BY difference, category) AS fall_rank, row_number() OVER (ORDER BY difference DESC, category) AS rise_rank
+                {$both} GROUP BY category QUALIFY fall_rank <= 6 OR rise_rank <= 4 ORDER BY difference, category");
+
+            if ($rows === null) {
+                $skipped[] = 'изменение по категориям';
+            } else {
+                $plain = static fn (array $row): array => array_diff_key($row, ['fall_rank' => 0, 'rise_rank' => 0]);
+                $falls = array_filter($rows, static fn (array $row): bool => (float) $row['difference'] < 0 && (int) ($row['fall_rank'] ?? 1) <= 6);
+                $rises = array_filter($rows, static fn (array $row): bool => (float) $row['difference'] > 0 && (int) ($row['rise_rank'] ?? 1) <= 4);
+                $add('Категории с самым большим падением выручки', array_values(array_map($plain, $falls)));
+                $add('Категории с самым большим ростом выручки', array_values(array_reverse(array_map($plain, $rises))));
+            }
         }
 
-        if ($compare) {
-            $categories = "SELECT category, round(sumIf(revenue, date >= '{$window['start']}'), 2) AS revenue_now,
+        if ($compare && in_array('stores', $parts, true)) {
+            $add('Магазины: изменение выручки', $read("SELECT store, round(sumIf(revenue, date >= '{$window['start']}'), 2) AS revenue_now,
                 round(sumIf(revenue, date < '{$window['start']}'), 2) AS revenue_before, round(revenue_now - revenue_before, 2) AS difference
-                {$both} GROUP BY category";
-            $add('Категории с самым большим падением выручки', "{$categories} HAVING difference < 0 ORDER BY difference, category LIMIT 6");
-            $add('Категории с самым большим ростом выручки', "{$categories} HAVING difference > 0 ORDER BY difference DESC, category LIMIT 4");
-            $add('Магазины: изменение выручки', "SELECT store, round(sumIf(revenue, date >= '{$window['start']}'), 2) AS revenue_now,
-                round(sumIf(revenue, date < '{$window['start']}'), 2) AS revenue_before, round(revenue_now - revenue_before, 2) AS difference
-                {$both} AND store_number IS NOT NULL GROUP BY store ORDER BY difference, store LIMIT 25");
+                {$both} AND store_number IS NOT NULL GROUP BY store ORDER BY difference, store LIMIT 25"));
         }
 
-        $add('Самые продаваемые товары', "SELECT product_name, round(sum(revenue), 2) AS revenue_total,
-            round(100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0), 2) AS margin_percent
-            {$sales} GROUP BY product_name ORDER BY revenue_total DESC, product_name LIMIT 8");
-        $add('Крупные товары с маржой ниже 5 %', "SELECT product_name, round(sum(revenue), 2) AS revenue_total,
-            round(100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0), 2) AS margin_percent
-            {$sales} AND cost_known = 1 GROUP BY product_name HAVING margin_percent < 5 ORDER BY revenue_total DESC, product_name LIMIT 6");
-        $add('Ходовые товары, которых мало на полке', "SELECT s.product_name AS product_name, s.store AS store, s.revenue_total AS revenue_total,
-            round(c.available, 3) AS available, round(c.supply_days, 1) AS days_of_supply
-            FROM (SELECT store_number, sku, any(store) AS store, any(product_name) AS product_name, round(sum(revenue), 2) AS revenue_total
-                {$sales} AND store_number IS NOT NULL GROUP BY store_number, sku ORDER BY revenue_total DESC LIMIT 300) AS s
-            INNER JOIN (SELECT store_number, sku, any(available_real) AS available, any(days_of_supply) AS supply_days
-                FROM stock_coverage WHERE is_shortage = 1 AND available_real >= 0 GROUP BY store_number, sku) AS c
-                ON s.store_number = c.store_number AND s.sku = c.sku
-            ORDER BY s.revenue_total DESC, s.product_name LIMIT 8", 'выручка — за выбранный период, остаток — на дату последней выгрузки; отрицательные остатки сюда не входят, это ошибки учёта');
-        $add('Товары без продаж 30 дней и больше: всего', "SELECT round(sum(value_at_cost), 2) AS value_at_cost, count() AS positions
-            FROM stock_coverage WHERE store_number IS NOT NULL AND available_real > 0 AND days_without_sales >= 30{$filter}");
-        $add('Товары без продаж 30 дней и больше: самые дорогие', "SELECT product_name, store, days_without_sales, round(value_at_cost, 2) AS value_at_cost
-            FROM stock_coverage WHERE store_number IS NOT NULL AND available_real > 0 AND days_without_sales >= 30{$filter}
-            ORDER BY value_at_cost DESC NULLS LAST, product_name, store LIMIT 6", 'для скоропортящихся товаров такой срок скорее означает ошибку учёта остатка');
-        $add('Списания по видам', "SELECT operation, round(sum(amount), 2) AS amount_total FROM writeoffs WHERE {$current}{$filter}
-            GROUP BY operation ORDER BY amount_total DESC, operation LIMIT 6", '«Инвентаризация-недостача» — пропажа при пересчёте, а не порча');
-        $add('Списания по товарам', "SELECT product_name, round(sum(amount), 2) AS amount_total FROM writeoffs WHERE {$current}{$filter}
-            GROUP BY product_name ORDER BY amount_total DESC, product_name LIMIT 6");
-        $add('По дням недели, в среднем за день', "SELECT toDayOfWeek(date) AS weekday, round(sum(revenue) / uniqExact(date), 2) AS revenue_per_day,
-            round(uniqExact(document_id) / uniqExact(date), 0) AS receipts_per_day {$sales} GROUP BY weekday ORDER BY weekday", '1 — понедельник, 7 — воскресенье');
+        if (in_array('top', $parts, true)) {
+            $add('Самые продаваемые товары', $read("SELECT product_name, round(sum(revenue), 2) AS revenue_total,
+                round(100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0), 2) AS margin_percent
+                {$sales} GROUP BY product_name ORDER BY revenue_total DESC, product_name LIMIT 8"));
+        }
 
-        return ['sections' => $sections, 'skipped' => $skipped, 'queries' => $queries];
+        if (in_array('low_margin', $parts, true)) {
+            $add('Крупные товары с маржой ниже 5 %', $read("SELECT product_name, round(sum(revenue), 2) AS revenue_total,
+                round(100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0), 2) AS margin_percent
+                {$sales} AND cost_known = 1 GROUP BY product_name HAVING margin_percent < 5 ORDER BY revenue_total DESC, product_name LIMIT 6"));
+        }
+
+        if (in_array('shortage', $parts, true)) {
+            $add('Ходовые товары, которых мало на полке', $read("SELECT s.product_name AS product_name, s.store AS store, s.revenue_total AS revenue_total,
+                round(c.available, 3) AS available, round(c.supply_days, 1) AS days_of_supply
+                FROM (SELECT store_number, sku, any(store) AS store, any(product_name) AS product_name, round(sum(revenue), 2) AS revenue_total
+                    {$sales} AND store_number IS NOT NULL GROUP BY store_number, sku ORDER BY revenue_total DESC LIMIT 300) AS s
+                INNER JOIN (SELECT store_number, sku, any(available_real) AS available, any(days_of_supply) AS supply_days
+                    FROM stock_coverage WHERE is_shortage = 1 AND available_real >= 0 GROUP BY store_number, sku) AS c
+                    ON s.store_number = c.store_number AND s.sku = c.sku
+                ORDER BY s.revenue_total DESC, s.product_name LIMIT 8"), 'выручка — за выбранный период, остаток — на дату последней выгрузки; отрицательные остатки сюда не входят, это ошибки учёта');
+        }
+
+        if (in_array('idle', $parts, true)) {
+            // Один проход по запасам: итог по всем позициям считается окном вместе с самыми дорогими.
+            $rows = $read("SELECT product_name, store, days_without_sales, round(value_at_cost, 2) AS cost_value,
+                round(sum(value_at_cost) OVER (), 2) AS total_value, count() OVER () AS total_positions
+                FROM stock_coverage WHERE store_number IS NOT NULL AND available_real > 0 AND days_without_sales >= 30{$filter}
+                ORDER BY cost_value DESC NULLS LAST, product_name, store LIMIT 6");
+
+            if ($rows === null) {
+                $skipped[] = 'товары без продаж';
+            } elseif ($rows !== []) {
+                $add('Товары без продаж 30 дней и больше: всего', [['value_at_cost' => $rows[0]['total_value'] ?? null, 'positions' => $rows[0]['total_positions'] ?? null]]);
+                $add('Товары без продаж 30 дней и больше: самые дорогие', array_map(static fn (array $row): array => [
+                    'product_name' => $row['product_name'] ?? null, 'store' => $row['store'] ?? null,
+                    'days_without_sales' => $row['days_without_sales'] ?? null, 'value_at_cost' => $row['cost_value'] ?? null,
+                ], $rows), 'для скоропортящихся товаров такой срок скорее означает ошибку учёта остатка');
+            }
+        }
+
+        if (in_array('writeoffs', $parts, true)) {
+            $before = count($sections);
+            $lost = "FROM writeoffs WHERE {$current}{$filter}";
+            $add('Списания по видам', $read("SELECT operation, round(sum(amount), 2) AS amount_total {$lost}
+                GROUP BY operation ORDER BY amount_total DESC, operation LIMIT 6"), '«Инвентаризация-недостача» — пропажа при пересчёте, а не порча');
+            $add('Списания по магазинам', $read("SELECT store, round(sum(amount), 2) AS amount_total {$lost} AND store_number IS NOT NULL
+                GROUP BY store ORDER BY amount_total DESC, store LIMIT 25"));
+            $add('Списания по товарам', $read("SELECT product_name, round(sum(amount), 2) AS amount_total {$lost}
+                GROUP BY product_name ORDER BY amount_total DESC, product_name LIMIT 6"));
+
+            // Списания выгружаются отдельно от продаж и могут отставать: об этом человек должен знать.
+            $last = count($sections) > $before ? ($read('SELECT max(date) AS last_date FROM writeoffs')[0]['last_date'] ?? null) : null;
+
+            if (is_string($last) && $last < $window['end']) {
+                $warnings[] = 'списания в базе есть только по '.NumberFormat::date($last, 'ru');
+            }
+        }
+
+        if (in_array('weekdays', $parts, true)) {
+            $add('По дням недели, в среднем за день', $read("SELECT toDayOfWeek(date) AS weekday, round(sum(revenue) / uniqExact(date), 2) AS revenue_per_day,
+                round(uniqExact(document_id) / uniqExact(date), 0) AS receipts_per_day {$sales} GROUP BY weekday ORDER BY weekday"), '1 — понедельник, 7 — воскресенье');
+        }
+
+        return ['sections' => $sections, 'skipped' => $skipped, 'warnings' => $warnings, 'queries' => $queries];
+    }
+
+    /**
+     * Итоги выбранного периода и периода сравнения в виде, который читают виджеты.
+     *
+     * @param  list<array{title: string, note: string|null, rows: list<array<string, scalar|null>>}>  $sections
+     * @return array{array<string, int|float>|null, array<string, int|float>|null}
+     */
+    public static function periods(array $sections): array
+    {
+        $rows = [];
+
+        foreach ($sections as $section) {
+            if ($section['title'] === self::TOTALS) {
+                $rows = array_column($section['rows'], null, 'period_name');
+            }
+        }
+
+        $period = static fn (?array $row): ?array => $row === null ? null : [
+            'turnover' => (float) ($row['revenue_total'] ?? 0),
+            'receipts' => (int) ($row['receipts'] ?? 0),
+            'per_receipt' => (float) ($row['avg_receipt'] ?? 0),
+        ];
+
+        return [$period($rows['выбранный период'] ?? null), $period($rows['период сравнения'] ?? null)];
     }
 
     /**
@@ -133,21 +230,12 @@ final readonly class BusinessFacts
      */
     public static function asText(array $sections, string $language): string
     {
-        $titles = [
-            'period_name' => 'период', 'revenue_total' => 'выручка', 'receipts' => 'чеков', 'avg_receipt' => 'средний чек',
-            'lines_per_receipt' => 'позиций в чеке', 'margin_percent' => 'маржа %', 'without_cost_percent' => 'выручка без себестоимости %',
-            'category' => 'категория', 'revenue_now' => 'выручка сейчас', 'revenue_before' => 'выручка раньше', 'difference' => 'изменение',
-            'store' => 'магазин', 'product_name' => 'товар', 'available' => 'остаток', 'days_of_supply' => 'дней запаса',
-            'value_at_cost' => 'стоимость по себестоимости', 'positions' => 'позиций', 'days_without_sales' => 'дней без продаж',
-            'operation' => 'вид списания', 'amount_total' => 'сумма', 'weekday' => 'день недели', 'revenue_per_day' => 'выручка в день',
-            'receipts_per_day' => 'чеков в день',
-        ];
         $blocks = [];
 
         foreach ($sections as $section) {
             $columns = array_keys($section['rows'][0]);
             $lines = ['## '.$section['title'].($section['note'] === null ? '' : ' ('.$section['note'].')')];
-            $lines[] = implode(' | ', array_map(static fn (string $column): string => $titles[$column] ?? $column, $columns));
+            $lines[] = implode(' | ', array_map(static fn (string $column): string => self::COLUMNS[$column] ?? $column, $columns));
 
             foreach ($section['rows'] as $row) {
                 $lines[] = implode(' | ', array_map(static fn (string $column): string => self::cell($row[$column] ?? null, $language), $columns));

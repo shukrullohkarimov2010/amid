@@ -25,8 +25,10 @@ final readonly class SalesConsultation
     {
         $advice = $plan->consultation;
         $last = $request->turns[array_key_last($request->turns)] ?? [];
-        $lowest = $advice['scope'] === 'lowest' || (empty($last['selection']) && $advice['goal'] === 'sales'
-            && preg_match('/товар\p{L}*.{0,25}(?:меньше|хуже)\s+всего\s+прода/iu', $request->question));
+        // «Не продаётся» — это залежавшийся запас, а не двадцать позиций с наименьшей выручкой.
+        $stale = $advice['scope'] !== 'previous' && preg_match('/не\s+прода[ёею]тся|залежал|неликвид|без\s+продаж/iu', $request->question);
+        $lowest = ! $stale && ($advice['scope'] === 'lowest' || (empty($last['selection']) && $advice['goal'] === 'sales'
+            && preg_match('/товар\p{L}*.{0,25}(?:меньше|хуже)\s+всего\s+прода/iu', $request->question)));
         $previous = ! $lowest && $advice['scope'] === 'previous';
         $selection = $previous ? ($last['selection'] ?? null) : ['rows' => [], 'filters' => []];
         if ($selection === null || (! $previous && ! $lowest && preg_match('/\b(?:они|их|ним|них|эти(?:х|м|ми)?|этот|этого|этой|those|these|them)\b/iu', $request->question))) {
@@ -95,7 +97,58 @@ final readonly class SalesConsultation
             $filter .= ' AND '.SalesSelection::rowCondition($selection['rows']);
         }
         $where = "day_complete = 1 AND {$range}".$filter;
-        $goal = $advice['goal'];
+        $goal = $stale && ! array_intersect(['product_name', 'sku'], array_column($selection['filters'], 'column')) ? 'stock' : $advice['goal'];
+        $periodText = SqlValueFormat::rangeText($start, $end, $request->language);
+        $report = new SalesAdviceReport($request->language);
+        $labels = $report->labels($selection);
+        if ($lowest) {
+            $labels[0] = 'позиций с наименьшей выручкой — '.count($products).' (только с продажами)';
+        }
+        $interval = ['start' => $start, 'end' => $end, 'named' => null];
+        $common = [
+            'period' => $interval, 'period_text' => $periodText, 'filters_text' => $labels, 'currency' => 'сомони',
+            'data_last_available_date' => $window['last_date'], 'partial_last_day' => false, 'consultation_selection' => $selection,
+        ];
+        $basis = [
+            'goal' => $goal, 'period_text' => $periodText, 'selected_rows' => count($selection['rows']),
+            'clipped' => $period !== null && ($start !== $period['start'] || $end !== $period['end']),
+            'test_days' => 14, 'demand_days' => 30,
+        ];
+
+        // Совет по фактам идёт первым: тяжёлые запросы прежнего отчёта нужны, только если совет не получился.
+        if (config('chat.sql.advice', true)) {
+            $collected = $this->businessFacts->collect($filter, ['start' => $start, 'end' => $end, 'baseline' => $compare ? $baseline : null, 'base_end' => $compare ? $baseEnd : null], $scope, $goal);
+            $sections = $collected['sections'];
+            $heading = 'полные дни продаж за '.$periodText
+                .($compare ? ', сравнение с '.SqlValueFormat::rangeText($baseline, $baseEnd, $request->language) : '')
+                .'; отбор: '.implode(', ', $labels)
+                .($collected['warnings'] === [] ? '' : '; '.implode(', ', $collected['warnings']))
+                .($collected['skipped'] === [] ? '' : '; не удалось проверить: '.implode(', ', $collected['skipped']));
+            $text = $this->writer->write($request->question, $heading, $sections, $request->language);
+
+            if ($text !== null) {
+                if ($previous && array_intersect(['product_name', 'sku'], array_keys($selection['rows'][0] ?? []))) {
+                    $products = $this->productSales($dates, $filter, 100, $scope, $queries);
+                }
+                [$current, $before] = BusinessFacts::periods($sections);
+                array_push($queries, ...$collected['queries']);
+                $used = implode(' ', $queries);
+                $views = array_values(array_filter(['sales', 'stock_coverage', 'writeoffs'], static fn (string $view): bool => str_contains($used, 'FROM '.$view)));
+                $titles = array_map($this->catalog->viewTitle(...), $views);
+                $facts = $basis + [
+                    'products' => $products, 'current' => $current, 'previous' => $before,
+                    'comparison_text' => $before ? SqlValueFormat::rangeText($baseline, $baseEnd, $request->language) : null,
+                ];
+                // Первый раздел — итоги продаж.
+                $rows = $sections[0]['rows'] ?? [];
+
+                return $this->answered($request, $plan, "**Что проверено:** {$heading}.\n\n{$text}", $common + [
+                    'rows' => $rows, 'row_count' => count($rows), 'total_rows' => count($rows),
+                    'columns' => array_keys($rows[0] ?? []), 'truncated' => false, 'views' => $views, 'view_titles' => $titles,
+                    'consultation' => $facts, 'advice_facts' => $sections,
+                ], $queries, $facts + ['sections' => $sections, 'view_titles' => $titles], $collected['queries'][0] ?? '', $selection['filters']);
+            }
+        }
 
         $totals = "SELECT if(date >= '{$start}', 1, 0) AS current_window, uniqExact(document_id) AS receipts,
             uniqExact(store) AS locations, uniqExact(sku) AS items, uniqExact(product_name) AS names_count,
@@ -171,63 +224,44 @@ final readonly class SalesConsultation
             }
         }
 
-        if ($current !== null && $previous && array_intersect(['product_name', 'sku'], array_keys($selection['rows'][0] ?? []))) {
+        if ($current !== null && $previous && $products === [] && array_intersect(['product_name', 'sku'], array_keys($selection['rows'][0] ?? []))) {
             $products = $this->productSales($dates, $filter, 100, $scope, $queries);
         }
-        $periodText = SqlValueFormat::rangeText($start, $end, $request->language);
-        $facts = [
+        $facts = $basis + [
             'products' => $products,
-            'goal' => $goal, 'period_text' => $periodText, 'selected_rows' => count($selection['rows']),
-            'clipped' => $period !== null && ($start !== $period['start'] || $end !== $period['end']),
             'comparison_text' => $before ? SqlValueFormat::rangeText($baseline, $baseEnd, $request->language) : null,
-            'current' => $current, 'previous' => $before, 'stock' => $stock, 'spot' => $spot,
-            'pair' => $pair, 'test_days' => 14, 'demand_days' => 30,
+            'current' => $current, 'previous' => $before, 'stock' => $stock, 'spot' => $spot, 'pair' => $pair,
         ];
-        $report = new SalesAdviceReport($request->language);
-        $labels = $report->labels($selection);
-        if ($lowest) {
-            $labels[0] = 'позиций с наименьшей выручкой — '.count($products).' (только с продажами)';
-        }
-        $interval = ['start' => $start, 'end' => $end, 'named' => null];
         $views = $stock === null ? ['sales'] : ['sales', 'stock_coverage'];
 
-        $advice = null;
-        $sections = [];
-
-        if (config('chat.sql.advice', true)) {
-            $collected = $this->businessFacts->collect($filter, ['start' => $start, 'end' => $end, 'baseline' => $compare ? $baseline : null, 'base_end' => $compare ? $baseEnd : null], $scope);
-            $sections = $collected['sections'];
-            $heading = 'полные дни продаж за '.$periodText
-                .($compare ? ', сравнение с '.SqlValueFormat::rangeText($baseline, $baseEnd, $request->language) : '')
-                .'; отбор: '.implode(', ', $labels)
-                .($collected['skipped'] === [] ? '' : '; не удалось проверить: '.implode(', ', $collected['skipped']));
-            $advice = $this->writer->write($request->question, $heading, $sections, $request->language);
-
-            if ($advice !== null) {
-                $advice = '**Что проверено:** '.$heading.".\n\n".$advice;
-                array_push($queries, ...$collected['queries']);
-            }
-        }
-        $data = [
+        return $this->answered($request, $plan, $report->compose($facts, $labels), $common + [
             'rows' => $summary, 'row_count' => count($summary), 'total_rows' => count($summary),
             'columns' => array_keys($summary[0] ?? []), 'truncated' => false, 'views' => $views,
             'view_titles' => array_map($this->catalog->viewTitle(...), $views),
-            'period' => $interval, 'period_text' => $periodText, 'filters_text' => $labels, 'currency' => 'сомони',
-            'data_last_available_date' => $window['last_date'], 'partial_last_day' => false,
-            'consultation' => $facts, 'consultation_selection' => $selection,
-            'advice_facts' => $advice === null ? [] : $sections,
-            'answer_appendix' => "**Как получено.** Проверены полные дни продаж. Снимок запасов относится к дате последней выгрузки.\n\n"
-                .implode("\n\n", array_map(static fn (string $sql): string => "```sqlquery\n{$sql}\n```", $queries)),
-        ];
+            'consultation' => $facts, 'advice_facts' => [],
+        ], $queries, $facts, $totals, $selection['filters']);
+    }
+
+    /**
+     * @param  array<string,mixed>  $data  данные результата, по которым проверяются числа ответа
+     * @param  list<string>  $queries
+     * @param  array<string,mixed>  $widgetFacts
+     * @param  list<array<string,mixed>>  $filters
+     */
+    private function answered(SqlPlanRequest $request, SqlPlan $plan, string $content, array $data, array $queries, array $widgetFacts, string $sql, array $filters): SqlOutcome
+    {
+        $snapshot = in_array('stock_coverage', $data['views'], true) ? ' Снимок запасов относится к дате последней выгрузки.' : '';
+        $data['answer_appendix'] = "**Как получено.** Проверены полные дни продаж.{$snapshot}\n\n"
+            .implode("\n\n", array_map(static fn (string $query): string => "```sqlquery\n{$query}\n```", $queries));
         $call = new ToolCall(
             id: 'sql_'.bin2hex(random_bytes(4)), name: 'sql_query',
-            arguments: ['question' => $request->question, 'filters' => $selection['filters']],
+            arguments: ['question' => $request->question, 'filters' => $filters],
             result: ['success' => true, 'data' => $data],
         );
-        $turn = ['question' => $request->question, 'interpretation' => $plan->interpretation, 'sql' => $totals, 'period' => $interval];
+        $turn = ['question' => $request->question, 'interpretation' => $plan->interpretation, 'sql' => $sql, 'period' => $data['period']];
 
-        return new SqlOutcome(SqlOutcome::ANSWER, $advice ?? $report->compose($facts, $labels), AnswerStatus::Ok,
-            toolCalls: [$call], widgets: $this->widgets->build($facts), extra: ['engine' => 'sql', 'interpretation' => $plan->interpretation, 'sql_turn' => $turn]);
+        return new SqlOutcome(SqlOutcome::ANSWER, $content, AnswerStatus::Ok,
+            toolCalls: [$call], widgets: $this->widgets->build($widgetFacts), extra: ['engine' => 'sql', 'interpretation' => $plan->interpretation, 'sql_turn' => $turn]);
     }
 
     /**
