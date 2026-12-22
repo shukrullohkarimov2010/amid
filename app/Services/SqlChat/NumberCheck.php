@@ -16,7 +16,9 @@ use App\Support\NumberFormat;
  * «чеков», «%», «сомони», «шт», «кг»), сверяется со значениями подходящего столбца, а не любого: «30 дней» при 16 в другом
  * столбце — ошибка. Третье: количества строк («33 позиции», «из 12 магазинов») берутся только из полного числа строк результата
  * (COUNT до предела строк), а не из таблицы-превью. Числа процентов и сумм, прошедшие проверку, переписываются в канонический
- * вид кода (два знака, разряды): модель не диктует точность.
+ * вид кода (два знака, разряды): модель не диктует точность. Подтверждёнными считаются и числа, которые видно не в ячейках:
+ * сколько разных магазинов, категорий или поставщиков перечислено по строкам, номер магазина из вопроса и порог в днях из
+ * самого запроса («за 30 дней», «меньше 14 дней»).
  */
 final class NumberCheck
 {
@@ -29,9 +31,10 @@ final class NumberCheck
 
     /**
      * @param  array<string, ColumnMeaning>  $meanings
+     * @param  list<float>  $dayLimits  сроки в днях из условий запроса и длина периода
      * @return array{bad: list<string>, text: string}
      */
-    public function check(string $text, SqlResult $result, array $meanings, string $question, int $totalRows, string $language, string $totals = ''): array
+    public function check(string $text, SqlResult $result, array $meanings, string $question, int $totalRows, string $language, string $totals = '', array $dayLimits = []): array
     {
         $pools = $this->pools($result, $meanings, $totalRows);
         $any = $pools['any'];
@@ -39,7 +42,10 @@ final class NumberCheck
 
         foreach ($this->extractor->extractNumbers($question) as $number) {
             $exact[] = abs($number);
+            $dayLimits[] = abs($number);
         }
+        $asked = [];
+        preg_match_all('/(?<![\d.,])\d{1,2}(?!\d|[.,]\d)/u', $question, $asked);
 
         $masked = (string) preg_replace_callback([
             '~\b[a-z][a-z0-9+.\-]*://\S+~iu',
@@ -50,7 +56,15 @@ final class NumberCheck
             '/^\s*\d+[.)]\s/mu',
             '/\b(?:19|20)\d{2}\s*(?:год|г\.|г\b)/iu',
             '/\d+\s*(?:-|–)?\s*(?:й|го|м|му|ой|ом)\b/u',
+            // «Амид-9» — название, а не величина.
+            '/амид[\s\-–]*\d{1,2}(?!\d)/iu',
         ], static fn (array $match): string => str_repeat('_', strlen($match[0])), $text);
+        // «В магазине 9 …» при вопросе о магазине 9 — тоже название: число из вопроса сразу после слова «магазин».
+        $masked = (string) preg_replace_callback(
+            '/(?<=магазин |магазина |магазине |магазину )\d{1,2}(?!\d|[.,]\d|[\s\x{00A0}]\d{3})/iu',
+            static fn (array $match): string => in_array($match[0], $asked[0], true) ? str_repeat('_', strlen($match[0])) : $match[0],
+            $masked,
+        );
 
         if (preg_match_all(AnswerExtractor::NUMBER_PATTERN, $masked, $matches, PREG_OFFSET_CAPTURE) === false) {
             return ['bad' => [], 'text' => $text];
@@ -91,6 +105,16 @@ final class NumberCheck
             $number = abs($number);
             $values = $kind === null ? $any : $pools[$kind];
             $prefix = substr($masked, 0, $offset);
+            // «Показаны 10 категорий» говорит о строках перед глазами, а не обо всех найденных.
+            if (in_array($kind, ['rows', 'stores', 'suppliers', 'categories'], true)
+                && preg_match('/(?:показан\p{L}*|перечислен\p{L}*|приведен\p{L}*|первы[хе])[\s:–-]*$/iu', $prefix) === 1) {
+                $values = [...$values, (float) count($result->rows)];
+            }
+            // Срок как условие («за 30 дней», «меньше 14 дней») берётся из запроса, а не из ячеек; «продажи были 30 дней» — из ячеек.
+            if ($kind === 'days'
+                && preg_match('/(?<![\p{L}])(?:за(?: последни[ех])?|последни[ех]|меньше|менее|больше|более|свыше|порог\p{L}*(?: в)?|в течение|горизонт\p{L}*(?: в)?|период\p{L}*(?: в)?)\s*$/iu', $prefix) === 1) {
+                $values = [...$values, ...$dayLimits];
+            }
             $negative = preg_match('/(?:[−-]|(?:снижение|снизил\p{L}*|упал\p{L}*|падение|уменьшил\p{L}*)\s+(?:на\s+)?)$/iu', $prefix) === 1;
             $positive = preg_match('/(?:\+|(?:рост|вырос\p{L}*|увеличил\p{L}*)\s+(?:на\s+)?)$/iu', $prefix) === 1;
             $hit = null;
@@ -193,7 +217,9 @@ final class NumberCheck
                     if (! in_array($meaning?->kind, [ColumnMeaning::COUNT, ColumnMeaning::NUMBER], true)) {
                         continue;
                     }
-                    if (preg_match('/(?:^|[_ ])days?(?:$|[_ ])|дн|день|длительност/u', $label) === 1) {
+                    // Только сроки: «чеков в день» и «день недели» — не количество дней.
+                    if (preg_match('/(?:^|[_ ])days?(?:$|[_ ])|дн|день|длительност/u', $label) === 1
+                        && preg_match('/per[_ ]?day|(?:в|за|на) (?:день|сутки)|день недели|weekday/u', $label) !== 1) {
                         $pools['days'][] = $value;
 
                         continue;
@@ -214,6 +240,23 @@ final class NumberCheck
                     foreach ($this->extractor->extractNumbers($cell) as $number) {
                         $pools['exact'][] = abs($number);
                     }
+                }
+            }
+        }
+
+        // Одна строка — один магазин (категория, поставщик): «из 20 магазинов» — это число строк результата.
+        foreach ($result->columns as $name) {
+            $cells = array_column($result->rows, $name);
+
+            if ($cells === [] || array_filter($cells, static fn (mixed $cell): bool => ! is_string($cell) || $cell === '' || is_numeric($cell)) !== []
+                || count(array_unique($cells)) !== count($cells)) {
+                continue;
+            }
+
+            $label = mb_strtolower($name.' '.($meanings[$name]->title ?? ''));
+            foreach (['stores' => 'store|магазин|точк', 'suppliers' => 'supplier|поставщик', 'categories' => 'categor|катег', 'documents' => 'document|док|накладн'] as $pool => $pattern) {
+                if (preg_match('/'.$pattern.'/u', $label) === 1) {
+                    $pools[$pool][] = (float) $totalRows;
                 }
             }
         }

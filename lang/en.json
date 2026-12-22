@@ -348,5 +348,6 @@
     "Изменение к предыдущему месяцу: :items.": "Change from the previous month: :items.",
     "За весь отрезок (:first → :last): :percent.": "Over the whole span (:first → :last): :percent.",
     ":month — :percent": ":month — :percent",
-    "В закупках есть отрицательные записи (возврат поставщику или сторно): они вычтены из сумм, поэтому итог может быть отрицательным.": "Purchases include negative entries (returns to the supplier or reversals): they are subtracted from the totals, so a total can be negative."
+    "В закупках есть отрицательные записи (возврат поставщику или сторно): они вычтены из сумм, поэтому итог может быть отрицательным.": "Purchases include negative entries (returns to the supplier or reversals): they are subtracted from the totals, so a total can be negative.",
+    "Изменение «:measure» к предыдущему месяцу: :items.": "Change in “:measure” from the previous month: :items."
 }

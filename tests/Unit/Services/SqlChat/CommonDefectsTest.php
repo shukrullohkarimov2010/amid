@@ -125,6 +125,17 @@ final class CommonDefectsTest extends TestCase
         $this->assertSame(['total_oct' => 500.0, 'total_change' => 5.0, 'daily_oct' => 16.1], SqlClauses::constantTotals($chained, $derived));
     }
 
+    public function test_a_total_counted_in_a_subquery_is_still_a_total(): void
+    {
+        $result = new SqlResult(['product', 'revenue', 'network_total'], [], [
+            ['product' => 'Банан', 'revenue' => 10.0, 'network_total' => 2517.0],
+            ['product' => 'Нон', 'revenue' => 7.0, 'network_total' => 2517.0],
+        ], 0.01, false);
+        $sql = 'SELECT t.product, t.revenue, t.network_total FROM (SELECT product, sum(amount) AS revenue, sum(sum(amount)) OVER () AS network_total FROM sales GROUP BY product) AS t';
+
+        $this->assertSame(['network_total' => 2517.0], SqlClauses::constantTotals($sql, $result));
+    }
+
     public function test_the_model_is_told_what_the_reader_already_sees(): void
     {
         $result = new SqlResult(['category', 'revenue', 'all_revenue'], ['String', 'Float64', 'Float64'], [

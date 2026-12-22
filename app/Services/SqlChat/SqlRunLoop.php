@@ -154,6 +154,52 @@ final class SqlRunLoop
     }
 
     /**
+     * Запрос выполнится, но ответит не то: такие ошибки модели известны заранее и возвращаются ей до выполнения.
+     *
+     * @return list<array{kind: string, error: string}>
+     */
+    private function meaningErrors(SqlPlan $plan, ValidatedSql $validated, string $question): array
+    {
+        $sql = (string) $plan->sql;
+        $errors = [];
+
+        if (in_array('sales', $validated->views, true)
+            && preg_match('/как в учёт|по учёт|по всем строк|бухгалтер|(?<![\p{L}\d])1\s?[сc](?![\p{L}])/iu', $question) !== 1
+            && preg_match('/\b(?:sum|avg)(?:If)?\s*\(\s*(?:round\s*\(\s*)?(?:[A-Za-z_]\w*\.)?margin\b|\brevenue\s*-\s*(?:[A-Za-z_]\w*\.)?cost\b/i', $sql) === 1) {
+            $errors[] = ['kind' => 'margin', 'error' => 'sum(margin) и revenue - cost считают и строки без себестоимости, где маржа равна выручке: итог завышен в полтора раза. Бери sum(margin_known), а процент — 100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0).'];
+        }
+
+        if (preg_match('/(?:uniqExact|uniq)(?:If)?\s*\(\s*(?:[A-Za-z_]\w*\.)?date\b|count\s*\(\s*distinct\s+(?:[A-Za-z_]\w*\.)?date\b/i', $sql) === 1
+            && str_contains($sql, '/') && preg_match('/\bday_complete\b/i', $sql) !== 1 && $this->reachesUnfinishedDay($plan, $validated)) {
+            $errors[] = ['kind' => 'average', 'error' => 'Среднее за день захватывает последний день, загруженный не полностью, и занижает последний период. Добавь day_complete = 1 и в сумму, и в число дней.'];
+        }
+
+        if (in_array('writeoffs', $validated->views, true) && preg_match('/\boperation\b/i', $sql) !== 1) {
+            $errors[] = ['kind' => 'writeoffs', 'error' => 'Списания бывают разных видов (operation): брак, просрочка, питание, недостача по инвентаризации — это разные вещи, одной суммой их давать нельзя. Добавь operation в группировку или отбор по смыслу вопроса; «чаще» — это число документов, а не сумма.'];
+        }
+
+        if (SqlClauses::countsBeforeFilter($sql)) {
+            $errors[] = ['kind' => 'count', 'error' => 'count() OVER () посчитан во вложенном запросе, а внешний запрос ещё отбирает строки: общее число не совпадёт со списком. Считай общий итог во внешнем запросе после отбора.'];
+        }
+
+        return $errors;
+    }
+
+    private function reachesUnfinishedDay(SqlPlan $plan, ValidatedSql $validated): bool
+    {
+        foreach ($validated->views as $view) {
+            $window = $this->catalog->dataWindow($view);
+            $last = $window['last_date'] ?? null;
+
+            if ($last !== null && ! ($window['last_day_complete'] ?? true) && ($plan->period === null || $plan->period['end'] >= $last)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Что попало под отбор категорий по куску названия. Одна категория под простым шаблоном неоднозначности не даёт.
      *
      * @return array{categories: list<string>, homeMade: bool}|null
@@ -345,6 +391,10 @@ final class SqlRunLoop
                 $errors[] = ['kind' => 'order', 'error' => 'lag по текстовой подписи периода идёт по алфавиту («Декабрь» раньше «Ноябрь»), и изменение выходит задом наперёд. Посчитай оба периода в одной строке через sumIf и изменение как (новый − старый) / старый.'];
             }
 
+            if ($errors === [] && ! $final && $validated !== null) {
+                array_push($errors, ...$this->meaningErrors($plan, $validated, $request->question));
+            }
+
             if ($errors === [] && $validated !== null) {
                 if ($scope?->isRestricted()) {
                     $this->catalog->withClause($validated->views, $scope);
@@ -411,7 +461,7 @@ final class SqlRunLoop
                             problems: $problems,
                             dropped: $dropped,
                             probes: $this->costProbe?->probe($plan, $validated, $scope, $request->language) ?? [],
-                            totalRows: $this->totalRows($validated, $result, $scope),
+                            totalRows: $this->totalRows($validated, $result, $scope, $request->question),
                             notes: [...($picked === null ? [] : [self::categoryNote($picked['categories'], $request->language)]), ...($this->probes?->notes($plan, $validated, $result, $scope, $request->language) ?? []), ...($this->attributes?->notes($plan, $validated, $result, $scope, $request->language) ?? [])],
                             reviews: $reviews,
                         );
@@ -683,13 +733,14 @@ final class SqlRunLoop
      * Сколько строк в результате всего. Результат, обрезанный пределом строк, пересчитывается COUNT-ом от того же запроса:
      * количества в тексте берутся только отсюда, а не из таблицы-превью. Если модель сама просила немного («топ-5»), это не обрезка.
      */
-    private function totalRows(ValidatedSql $validated, SqlResult $result, ?AccessScope $scope): ?int
+    private function totalRows(ValidatedSql $validated, SqlResult $result, ?AccessScope $scope, string $question): ?int
     {
         $shown = count($result->rows);
         $cap = max(1, min(1000, (int) config('sqlchat.row_limit')));
 
-        // Малый LIMIT модели («топ-5», «топ-20») — просьба показать столько и есть; большой предел — обрезка результата.
-        if (! $result->truncated || ($validated->limit < $cap && $validated->limit < 100)) {
+        // Малый LIMIT — это и есть просьба показать столько («топ-5», «самые продаваемые»); если о числе и рейтинге человек
+        // не говорил, предел придуман моделью, и список из десяти строк не должен выглядеть как всё найденное.
+        if (! $result->truncated || ($validated->limit < $cap && $validated->limit < 100 && self::askedForRanking($question, $validated->limit))) {
             return $shown;
         }
 
@@ -700,12 +751,18 @@ final class SqlRunLoop
         }
 
         try {
-            $row = $this->executor->run($this->validator->validate('SELECT count() AS total_rows FROM ('.$base.')'), $scope)->rows[0] ?? null;
+            $row = $this->executor->run($this->validator->validate(SqlClauses::rowCount($base)), $scope)->rows[0] ?? null;
         } catch (UnsafeSqlException|SqlExecutionException|DataSourceUnavailableException) {
             return null;
         }
 
         return is_numeric($row['total_rows'] ?? null) && (int) $row['total_rows'] >= $shown ? (int) $row['total_rows'] : null;
+    }
+
+    private static function askedForRanking(string $question, int $limit): bool
+    {
+        return preg_match('/(?<![\p{L}])(?:топ|top|сам(?:ый|ая|ое|ые|ых|ую|ым|ыми|ому)|лидер\p{L}*|лучш\p{L}*|худш\p{L}*|перв(?:ые|ых|ая|ый)|крупнейш\p{L}*|популярн\p{L}*|(?:больше|меньше|чаще|реже|дольше|дороже|дешевле) всего)(?![\p{L}])/iu', $question) === 1
+            || preg_match('/(?<![\d.,])'.$limit.'(?![\d.,])/u', $question) === 1;
     }
 
     /**

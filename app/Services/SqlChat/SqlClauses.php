@@ -360,6 +360,70 @@ final class SqlClauses
     }
 
     /**
+     * Запрос «сколько всего строк» от запроса без сортировки и предела. WITH остаётся впереди: внутри FROM его нельзя.
+     */
+    public static function rowCount(string $base): string
+    {
+        $parsed = preg_match('/^\s*with\b/i', $base) === 1 ? self::parse($base) : null;
+        $depth = 0;
+
+        foreach ($parsed['tokens'] ?? [] as $index => $token) {
+            $depth -= $token === ')' ? 1 : 0;
+
+            if ($depth === 0 && strtolower($token) === 'select') {
+                return self::join(array_slice($parsed['tokens'], 0, $index)).' SELECT count() AS total_rows FROM ('.self::join(array_slice($parsed['tokens'], $index)).')';
+            }
+
+            $depth += $token === '(' ? 1 : 0;
+        }
+
+        return 'SELECT count() AS total_rows FROM ('.$base.')';
+    }
+
+    /**
+     * Общее число посчитано окном во вложенном запросе, а внешний запрос после этого ещё отбирает строки.
+     */
+    public static function countsBeforeFilter(string $sql): bool
+    {
+        preg_match_all('/\'(?:[^\'\\\\]|\\\\.)*\'|[A-Za-z_]\w*|[(),]|[^\s\'A-Za-z_(),]+/u', $sql, $found);
+        $tokens = array_map('strtolower', $found[0]);
+        $count = count($tokens);
+
+        for ($start = 0; $start < $count - 1; $start++) {
+            if ($tokens[$start] !== '(' || $tokens[$start + 1] !== 'select') {
+                continue;
+            }
+
+            for ($end = $start, $depth = 0; $end < $count; $end++) {
+                $depth += ($tokens[$end] === '(' ? 1 : 0) - ($tokens[$end] === ')' ? 1 : 0);
+
+                if ($depth === 0) {
+                    break;
+                }
+            }
+
+            if (preg_match('/\bcount \( \) over \( \)/', implode(' ', array_slice($tokens, $start, $end - $start))) !== 1) {
+                continue;
+            }
+
+            // WHERE того уровня, который читает этот подзапрос.
+            for ($index = $end + 1, $depth = 0; $index < $count; $index++) {
+                $depth += ($tokens[$index] === '(' ? 1 : 0) - ($tokens[$index] === ')' ? 1 : 0);
+
+                if ($depth < 0) {
+                    break;
+                }
+
+                if ($depth === 0 && $tokens[$index] === 'where') {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * @param  list<string>  $tokens
      */
     private static function join(array $tokens): string
@@ -439,7 +503,7 @@ final class SqlClauses
             return [];
         }
 
-        $global = self::globalAliases(self::selectItems($sql));
+        $global = self::globalAliases(self::selectItems($sql), self::innerGlobals($sql));
         $totals = [];
 
         foreach (array_diff($result->columns, ['matches_total']) as $name) {
@@ -454,13 +518,45 @@ final class SqlClauses
     }
 
     /**
+     * Общие итоги, посчитанные во вложенных запросах: внешний запрос берёт их по имени.
+     *
+     * @return array<string, true>
+     */
+    private static function innerGlobals(string $sql): array
+    {
+        preg_match_all('/\'(?:[^\'\\\\]|\\\\.)*\'|[A-Za-z_]\w*|[(),]|[^\s\'A-Za-z_(),]+/u', $sql, $found);
+        $tokens = $found[0];
+        $globals = [];
+
+        // Глубокие запросы начинаются позже внешних: обход с конца отдаёт имена снизу вверх.
+        for ($start = count($tokens) - 2; $start >= 0; $start--) {
+            if ($tokens[$start] !== '(' || strtolower($tokens[$start + 1]) !== 'select') {
+                continue;
+            }
+
+            for ($end = $start, $depth = 0; $end < count($tokens); $end++) {
+                $depth += ($tokens[$end] === '(' ? 1 : 0) - ($tokens[$end] === ')' ? 1 : 0);
+
+                if ($depth === 0) {
+                    break;
+                }
+            }
+
+            $globals += self::globalAliases(self::selectItems(self::join(array_slice($tokens, $start + 1, $end - $start - 1))), $globals);
+        }
+
+        return $globals;
+    }
+
+    /**
      * Колонки, не зависящие от строки: окно по всему отбору, скалярный подзапрос — и всё, что посчитано только из таких
      * (`total_nov - total_oct AS total_change`).
      *
      * @param  array<string, string>  $expressions  имя колонки => её выражение словами через пробел
+     * @param  array<string, true>  $inherited  итоги вложенных запросов
      * @return array<string, true>
      */
-    private static function globalAliases(array $expressions): array
+    private static function globalAliases(array $expressions, array $inherited = []): array
     {
         $global = [];
 
@@ -473,12 +569,12 @@ final class SqlClauses
                 }
 
                 // Имя после AS — это сама колонка; слово перед скобкой — функция.
-                $body = preg_replace('/ as \S+$/i', '', $expression);
+                $body = preg_replace(['/ as \S+$/i', '/\b[A-Za-z_]\w* \. /'], '', $expression);
                 preg_match_all('/(?<![\w\'])[A-Za-z_]\w*(?![\w\']| \()/', (string) preg_replace("/'(?:[^'\\\\]|\\\\.)*'/", "''", (string) $body), $words);
                 $referenced = array_diff(array_map('strtolower', $words[0]), ['as', 'and', 'or', 'not', 'null', 'over']);
 
                 if (preg_match('/\bover \( \)|\( select\b/i', (string) $body) === 1
-                    || ($referenced !== [] && array_diff($referenced, array_map('strtolower', array_keys($global))) === [])) {
+                    || ($referenced !== [] && array_diff($referenced, array_map('strtolower', array_keys($global + $inherited))) === [])) {
                     $global[$name] = true;
                     $found = true;
                 }

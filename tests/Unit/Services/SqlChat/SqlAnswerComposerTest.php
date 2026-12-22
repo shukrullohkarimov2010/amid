@@ -146,6 +146,54 @@ final class SqlAnswerComposerTest extends TestCase
         $this->assertStringNotContainsString('Показано строк', $answer->content);
     }
 
+    public function test_an_unconfirmed_number_is_rewritten_before_the_answer_is_dropped(): void
+    {
+        $llm = new ScriptedLlm(['Выручка за ноябрь — 999 999 999 сомони.', 'Выручка за ноябрь — 12 345 678,90 сомони.']);
+
+        $answer = $this->compose($llm, $this->makeRun($this->oneNumber()));
+
+        $this->assertCount(2, $llm->calls);
+        $this->assertStringContainsString('Выручка за ноябрь — 12', $answer->content);
+        $this->assertStringNotContainsString('999 999 999', $answer->content);
+    }
+
+    public function test_a_stock_snapshot_does_not_become_the_first_day_of_the_sales(): void
+    {
+        $this->catalog = new FakeSqlCatalog(salesFirst: '2026-09-01', windows: ['stock' => ['last_date' => '2026-12-10', 'first_date' => '2026-12-10']]);
+        $run = $this->makeRun($this->oneNumber(), views: ['sales', 'stock']);
+
+        $answer = $this->compose(new ScriptedLlm, $run);
+
+        $this->assertStringNotContainsString('раньше в витрине их нет', $answer->content);
+    }
+
+    public function test_how_much_revenue_gets_one_total_and_a_full_day_query_no_partial_note(): void
+    {
+        $this->catalog = new FakeSqlCatalog(salesLast: '2026-11-30', salesLastComplete: false);
+        $result = new SqlResult(['category', 'revenue'], ['String', 'Float64'], [['category' => 'Колы', 'revenue' => 10.0], ['category' => 'Соки', 'revenue' => 5.0]], 0.1, false);
+        $columns = [['name' => 'category', 'title' => 'Категория', 'kind' => 'label'], ['name' => 'revenue', 'title' => 'Выручка', 'kind' => 'money']];
+        $full = "SELECT category, sum(revenue) AS revenue FROM sales WHERE day_complete = 1 AND date >= '2026-11-01' AND date < '2026-12-01' GROUP BY category";
+
+        $answer = $this->compose(new ScriptedLlm, $this->makeRun($result, ['sql' => $full, 'resultColumns' => $columns]), 'сколько была выручка по напиткам');
+
+        $this->assertStringContainsString('Итого по строкам таблицы (2)', $answer->content);
+        $this->assertStringNotContainsString('загружен не полностью', $answer->content);
+    }
+
+    public function test_the_length_of_a_cut_list_is_not_called_a_total(): void
+    {
+        $rows = array_map(static fn (int $i): array => ['product' => 'Товар '.$i, 'days' => 112], range(1, 10));
+        $run = $this->makeRun(new SqlResult(['product', 'days'], ['String', 'UInt32'], $rows, 0.1, false), [
+            'sql' => 'SELECT product, days FROM stock ORDER BY days DESC LIMIT 10',
+            'resultColumns' => [['name' => 'product', 'title' => 'Товар', 'kind' => 'label'], ['name' => 'days', 'title' => 'Дней без продаж', 'kind' => 'count']],
+        ]);
+        $llm = new ScriptedLlm(['Всего 10 товаров лежат без продаж по 112 дней.', 'Дольше всего без продаж — по 112 дней: товары из списка ниже.']);
+
+        $answer = $this->compose($llm, $run, 'какие товары дольше всего лежат без продаж');
+
+        $this->assertStringNotContainsString('Всего 10 товаров', $answer->content);
+    }
+
     public function test_a_negative_purchase_total_is_explained(): void
     {
         $plan = ['resultColumns' => [['name' => 'amount', 'title' => 'Всего закуплено', 'kind' => 'money']]];

@@ -7,6 +7,7 @@ namespace Tests\Unit\Services\SqlChat;
 use App\Services\SqlChat\Contracts\SqlResult;
 use App\Services\SqlChat\CostProbe;
 use App\Services\SqlChat\FilterProbes;
+use App\Services\SqlChat\SqlClauses;
 use App\Services\SqlChat\SqlExecutionException;
 use App\Services\SqlChat\SqlPlanner;
 use App\Services\SqlChat\SqlPlanRequest;
@@ -294,7 +295,7 @@ final class SqlRunLoopMechanismsTest extends TestCase
         $main = FakeSqlExecutor::result(['store_number', 'margin'], ['UInt16', 'Float64'], [['store_number' => 11, 'margin' => 100]]);
         $probe = FakeSqlExecutor::result(['total_revenue', 'revenue_without_cost', 'margin_known_cost', 'revenue_known_cost'], ['Float64', 'Float64', 'Float64', 'Float64'], [['total_revenue' => 5113796.1, 'revenue_without_cost' => 1374751.6, 'margin_known_cost' => 559760.95, 'revenue_known_cost' => 3739044.5]]);
 
-        $run = $this->answer('Сравни магазины 11 и 12 по марже за ноябрь', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([$main, $probe]));
+        $run = $this->answer('Сравни магазины 11 и 12 по марже как в учёте за ноябрь', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([$main, $probe]));
 
         $this->assertCount(1, $run->probes);
         $this->assertStringContainsString('у 26,88 % выручки (1'."\u{00A0}".'374'."\u{00A0}".'751,60 сомони) её нет', $run->probes[0]);
@@ -307,7 +308,7 @@ final class SqlRunLoopMechanismsTest extends TestCase
     {
         $sql = 'SELECT round(sum(margin), 2) AS margin FROM sales WHERE '.self::DATES;
         $probe = FakeSqlExecutor::result(['total_revenue', 'revenue_without_cost', 'margin_known_cost', 'revenue_known_cost'], ['Float64', 'Float64', 'Float64', 'Float64'], [['total_revenue' => 100, 'revenue_without_cost' => 0, 'margin_known_cost' => 30, 'revenue_known_cost' => 100]]);
-        $with = $this->answer('Маржа за ноябрь', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([$this->revenue('30'), $probe]));
+        $with = $this->answer('Маржа как в учёте за ноябрь', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([$this->revenue('30'), $probe]));
         $without = $this->answer('Выручка за ноябрь', new ScriptedLlm([$this->reply('SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES)]), $executor = new FakeSqlExecutor([$this->revenue()]));
 
         $this->assertStringContainsString('во всех строках продаж этого отбора', $with->probes[0]);
@@ -318,10 +319,50 @@ final class SqlRunLoopMechanismsTest extends TestCase
     public function test_a_failed_probe_does_not_fail_the_answer(): void
     {
         $sql = 'SELECT round(sum(margin), 2) AS margin FROM sales WHERE '.self::DATES;
-        $run = $this->answer('Маржа за ноябрь', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([$this->revenue('30'), new SqlExecutionException('boom')]));
+        $run = $this->answer('Маржа как в учёте за ноябрь', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([$this->revenue('30'), new SqlExecutionException('boom')]));
 
         $this->assertNull($run->failure);
         $this->assertSame([], $run->probes);
+    }
+
+    public function test_a_margin_over_uncosted_lines_is_sent_back_before_it_is_run(): void
+    {
+        $llm = new ScriptedLlm([
+            $this->reply('SELECT round(sum(margin), 2) AS margin FROM sales WHERE '.self::DATES),
+            $this->reply('SELECT round(sum(margin_known), 2) AS margin FROM sales WHERE '.self::DATES),
+        ]);
+        $executor = new FakeSqlExecutor([$this->revenue('30'), FakeSqlExecutor::result([], [], [])]);
+
+        $run = $this->answer('Маржа за ноябрь', $llm, $executor);
+
+        $this->assertCount(2, $llm->calls);
+        $this->assertSame('margin', $run->problems[0]['kind']);
+        $this->assertStringContainsString('margin_known', (string) $run->plan->sql);
+    }
+
+    public function test_write_offs_are_never_one_sum_of_all_kinds(): void
+    {
+        $this->validator = new FakeSqlValidator(views: ['writeoffs']);
+        $llm = new ScriptedLlm([
+            $this->reply('SELECT round(sum(amount), 2) AS amount FROM writeoffs WHERE '.self::DATES),
+            $this->reply('SELECT operation, round(sum(amount), 2) AS amount FROM writeoffs WHERE '.self::DATES.' GROUP BY operation'),
+        ]);
+
+        $run = $this->answer('Списания за ноябрь', $llm, new FakeSqlExecutor([$this->revenue('30'), FakeSqlExecutor::result([], [], [])]));
+
+        $this->assertSame('writeoffs', $run->problems[0]['kind']);
+        $this->assertStringContainsString('GROUP BY operation', (string) $run->plan->sql);
+    }
+
+    public function test_the_count_of_a_with_query_and_a_count_taken_before_a_filter(): void
+    {
+        $this->assertSame(
+            'WITH t AS ( SELECT sku FROM sales ) SELECT count() AS total_rows FROM (SELECT sku FROM t)',
+            SqlClauses::rowCount('WITH t AS (SELECT sku FROM sales) SELECT sku FROM t'),
+        );
+        $this->assertSame('SELECT count() AS total_rows FROM (SELECT 1)', SqlClauses::rowCount('SELECT 1'));
+        $this->assertTrue(SqlClauses::countsBeforeFilter('SELECT * FROM (SELECT sku, days, count() OVER () AS matches_total FROM stock) AS t WHERE days < 14'));
+        $this->assertFalse(SqlClauses::countsBeforeFilter('SELECT sku, count() OVER () AS matches_total FROM (SELECT sku FROM stock WHERE quantity > 0) AS t ORDER BY sku'));
     }
 
     public function test_the_composition_probe_names_what_a_substring_filter_caught(): void

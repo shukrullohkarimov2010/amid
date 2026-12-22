@@ -23,6 +23,18 @@ it('counts the percentages a growth question needs', function () use ($months, $
     expect($line)->toBe('Изменение к предыдущему месяцу: октябрь — +8,1%, ноябрь — +15,3%. За весь отрезок (сентябрь → ноябрь): +24,6%.');
 });
 
+it('counts the growth of the measure that was asked and names it', function () use ($months): void {
+    $meanings = $months + ['quantity' => new ColumnMeaning('quantity', 'Продано, кг', ColumnMeaning::QUANTITY, null, 'кг')];
+    $result = new SqlResult(['month', 'revenue', 'quantity'], [], [
+        ['month' => '2026-10-01', 'revenue' => 100.0, 'quantity' => 400.0],
+        ['month' => '2026-11-01', 'revenue' => 130.0, 'quantity' => 300.0],
+    ], 0.1, false);
+    $line = static fn (string $question): ?string => MonthlyGrowth::line($question, $result, $meanings, '2026-10-01', '2026-11-30', 'ru');
+
+    expect($line('как изменились продажи бананов в кг'))->toBe('Изменение «Продано, кг» к предыдущему месяцу: ноябрь — −25,0%.')
+        ->and($line('какой рост выручки'))->toBe('Изменение «Выручка» к предыдущему месяцу: ноябрь — +30,0%.');
+});
+
 it('does not compare an unfinished month with a full one', function () use ($months, $series): void {
     expect(MonthlyGrowth::line('динамика выручки по месяцам', $series, $months, '2026-09-01', '2026-11-21', 'ru'))
         ->toContain('октябрь — +8,1%')->not->toContain('ноябрь');

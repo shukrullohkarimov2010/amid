@@ -42,7 +42,7 @@ it('streams a verified SQL answer, percent and table without exposing dashboard 
     app()->instance(LLMDriver::class, $llm);
     app()->instance(SemanticCatalog::class, new FakeSqlCatalog);
     app()->instance(SqlExecutor::class, $executor);
-    $events = implode('', iterator_to_array(app(AgentService::class)->streamQuery('Какая доля маржи в выручке по сети за всё время?'), false));
+    $events = implode('', iterator_to_array(app(AgentService::class)->streamQuery('Какая доля маржи как в учёте в выручке по сети за всё время?'), false));
     expect($events)->toContain('event: token', 'event: done', '17,50', '"engine":"sql"', 'Данные могут быть неактуальны.', 'Источник данных');
     preg_match('/event: done\ndata: (.*)\n/', $events, $match);
     $done = json_decode($match[1], true, flags: JSON_THROW_ON_ERROR);

@@ -227,4 +227,20 @@ final class SqlAnalyticsWidgetsTest extends TestCase
         $this->assertSame(['Торты', 'Соления'], $chart['labels']);
         $this->assertSame([4, 4], $chart['datasets'][0]['data']);
     }
+
+    public function test_a_place_in_the_ranking_is_not_drawn_as_a_value(): void
+    {
+        $meanings = [
+            'place' => new ColumnMeaning('place', 'Место', ColumnMeaning::NUMBER, null, null),
+            'product' => new ColumnMeaning('product', 'Товар', ColumnMeaning::LABEL, null, null),
+            'revenue' => new ColumnMeaning('revenue', 'Выручка', ColumnMeaning::MONEY, 'сомони', null),
+        ];
+        $rows = [['place' => 1, 'product' => 'Банан', 'revenue' => 30.0], ['place' => 2, 'product' => 'Нон', 'revenue' => 20.0], ['place' => 3, 'product' => 'Молоко', 'revenue' => 10.0]];
+        $widgets = (new SqlWidgetBuilder)->build(new SqlResult(array_keys($meanings), [], $rows, 0.1, false), $meanings, null, '2026-12-10');
+
+        $drawn = array_merge(...array_map(static fn (array $widget): array => array_column($widget['datasets'] ?? [], 'title'), $widgets));
+
+        $this->assertContains('Выручка', $drawn);
+        $this->assertNotContains('Место', $drawn);
+    }
 }

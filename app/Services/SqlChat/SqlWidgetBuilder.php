@@ -32,6 +32,11 @@ final class SqlWidgetBuilder
     /** Служебные колонки: идентификаторы, номера строк и признаки качества. */
     private const SERVICE = '/(?:^|_)(?:id|uuid|rank|rownum|row_number|position|cost_known|is_[a-z]+|flag|complete|day_complete|complete_day)$|^(?:id|n|rn)$/i';
 
+    /** Место в рейтинге: в таблице остаётся, величиной не является и не рисуется. */
+    private const RANK_NAMES = '/^(?:place|ranking|num|number|top)$|(?:^|_)(?:place|rank)(?:_|$)/i';
+
+    private const RANK_TITLES = '/^\s*(?:место(?:\s+в\s+(?:рейтинге|списке|топе))?|ранг|№(?:\s*п\/п)?|позиция\s+в\s+(?:рейтинге|списке|топе))\s*$/iu';
+
     private const TIME_NAMES = '/^(?:date|day|week|month|quarter|year|period|dt)$/i';
 
     /**
@@ -95,7 +100,8 @@ final class SqlWidgetBuilder
             $visible = array_diff_key($visible, $repeated);
         }
         // Количество разных единиц (штуки и килограммы) одним числом — не показатель: такую колонку не рисуют карточкой и графиком.
-        $measures = array_filter($visible, static fn (ColumnMeaning $meaning): bool => $meaning->isNumeric() && ! $meaning->mixedUnits && ! in_array($meaning->name, ['store_number', 'sku', 'article'], true));
+        $measures = array_filter($visible, static fn (ColumnMeaning $meaning): bool => $meaning->isNumeric() && ! $meaning->mixedUnits && ! in_array($meaning->name, ['store_number', 'sku', 'article'], true)
+            && preg_match(self::RANK_NAMES, $meaning->name) !== 1 && preg_match(self::RANK_TITLES, $meaning->title) !== 1);
         $dimensions = array_filter($visible, static fn (ColumnMeaning $meaning): bool => ! $meaning->isNumeric());
         $rows = $result->rows;
         $widgets = [];

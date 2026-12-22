@@ -74,7 +74,8 @@ final class ClickHouseSqlExecutor implements SqlExecutor
             }
         }
 
+        // Обрезан только результат, дошедший до предела: у свёртки в одну строку rows_before_limit_at_least считает входные строки.
         return new SqlResult($columns, $types, $rows, (float) ($payload['statistics']['elapsed'] ?? 0),
-            ($payload['rows_before_limit_at_least'] ?? count($payload['data'])) > count($rows));
+            count($rows) >= $sql->limit && ($payload['rows_before_limit_at_least'] ?? count($payload['data'])) > count($rows));
     }
 }

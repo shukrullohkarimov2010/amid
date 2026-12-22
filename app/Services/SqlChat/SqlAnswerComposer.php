@@ -395,7 +395,7 @@ final class SqlAnswerComposer
     {
         $first = null;
 
-        foreach ($run->validated?->views ?? [] as $view) {
+        foreach ($this->datedViews($run) as $view) {
             $date = $this->catalog->dataWindow($view)['first_date'] ?? null;
 
             if (is_string($date) && ($first === null || $date > $first)) {
@@ -404,6 +404,26 @@ final class SqlAnswerComposer
         }
 
         return $first;
+    }
+
+    /**
+     * Представления, по которым судят о начале и конце данных. Остатки — один снимок на дату: рядом с продажами или
+     * списаниями он не означает, что данных раньше этой даты нет.
+     *
+     * @return list<string>
+     */
+    private function datedViews(SqlRun $run): array
+    {
+        $views = $run->validated?->views ?? [];
+        $periodic = array_values(array_diff($views, ['stock', 'stock_coverage']));
+
+        foreach ($periodic as $view) {
+            if (($this->catalog->dataWindow($view)['last_date'] ?? null) !== null) {
+                return $periodic;
+            }
+        }
+
+        return array_values($views);
     }
 
     /**
@@ -457,7 +477,7 @@ final class SqlAnswerComposer
         $last = null;
         $complete = true;
 
-        foreach ($run->validated?->views ?? [] as $view) {
+        foreach ($this->datedViews($run) as $view) {
             $window = $this->catalog->dataWindow($view);
             $date = $window['last_date'] ?? null;
 
@@ -513,7 +533,9 @@ final class SqlAnswerComposer
     {
         $period = $run->plan->period;
 
-        if ($period === null || $window['last'] === null || $window['last_complete'] || $period['end'] < $window['last']) {
+        // Запрос, взявший только полные дни, о неполном дне не предупреждает: в ответе его нет.
+        if ($period === null || $window['last'] === null || $window['last_complete'] || $period['end'] < $window['last']
+            || preg_match('/\bday_complete\s*=\s*1\b/i', (string) $run->plan->sql) === 1) {
             return null;
         }
 
@@ -626,7 +648,7 @@ final class SqlAnswerComposer
      * @param  array<string, ColumnMeaning>  $meanings
      * @param  array<string, ColumnMeaning>  $known
      */
-    private function checkedProse(array $messages, string $question, string $numbersFrom, string $totals, SqlRun $run, SqlResult $result, array $meanings, array $known, string $language, ToolCall $toolCall, bool $summary): ?string
+    private function checkedProse(array $messages, string $question, string $numbersFrom, string $totals, SqlRun $run, SqlResult $result, array $meanings, array $known, string $language, ToolCall $toolCall, bool $summary, bool $mayRetry = true): ?string
     {
         try {
             $response = $this->llm->chat($messages, [], [
@@ -649,19 +671,30 @@ final class SqlAnswerComposer
             'total_rows' => $run->totalRows,
         ]]);
         $unsourced = $this->provenance->findUnsourced($text, [$clean], $numbersFrom);
-
-        if ($unsourced !== []) {
-            Log::warning('SQL-чат: в тексте модели есть числа вне результата, ответ заменён пересказом таблицы', ['numbers' => $unsourced]);
-
-            return null;
-        }
-
         // Строже общей проверки происхождения (NumberCheck): число равно значению таблицы с точностью до его знаков, число со словом-единицей
         // («дней», «позиций», «%») берётся из подходящего столбца, количества строк — из полного числа строк результата.
-        $checked = $this->numberCheck->check($text, $result, $known, $numbersFrom, $run->totalRows ?? count($result->rows), $language, $totals);
+        $checked = $this->numberCheck->check($text, $result, $known, $numbersFrom, $run->totalRows ?? count($result->rows), $language, $totals, self::dayLimits($run));
+        $bad = $unsourced !== [] ? $unsourced : $checked['bad'];
+        $limited = self::limitedTo($run, $result);
 
-        if ($checked['bad'] !== []) {
-            Log::warning('SQL-чат: число в тексте модели не подтверждено таблицей (значение, знаки или смысл столбца), ответ заменён пересказом таблицы', ['numbers' => $checked['bad']]);
+        // «Всего 10 товаров» при списке, оборванном на десяти, — выдуманный итог.
+        if ($limited !== null && ($run->totalRows ?? $limited) <= $limited
+            && preg_match('/(?<![\p{L}])всего(?:\s+лишь)?\s+'.$limited.'(?![\d\p{L}.,])/iu', $text) === 1) {
+            $bad[] = 'всего '.$limited.' (это длина списка, а не общее количество)';
+        }
+
+        if ($bad !== [] && $mayRetry) {
+            // Одно неверное число не должно стоить человеку прямого ответа: модель переписывает текст без него.
+            Log::info('SQL-чат: число в тексте модели не подтверждено таблицей, текст отправлен на переписывание', ['numbers' => $bad]);
+
+            return $this->checkedProse([...$messages,
+                ['role' => 'assistant', 'content' => $text],
+                ['role' => 'user', 'content' => 'Эти числа не подтверждаются таблицей: '.implode('; ', $bad).'. Перепиши ответ по тем же правилам, только с числами из таблицы, без собственных подсчётов.'],
+            ], $question, $numbersFrom, $totals, $run, $result, $meanings, $known, $language, $toolCall, $summary, mayRetry: false);
+        }
+
+        if ($bad !== []) {
+            Log::warning('SQL-чат: число в тексте модели не подтверждено таблицей (значение, знаки или смысл столбца), ответ заменён пересказом таблицы', ['numbers' => $bad]);
 
             return null;
         }
@@ -694,6 +727,25 @@ final class SqlAnswerComposer
         }
 
         return $text;
+    }
+
+    /**
+     * Сроки, которые запрос сам задаёт: числа его условий (кроме дат) и длина периода в днях.
+     *
+     * @return list<float>
+     */
+    private static function dayLimits(SqlRun $run): array
+    {
+        $sql = (string) preg_replace('/\'\d{4}-\d{2}-\d{2}[^\']*\'/', ' ', (string) $run->plan->sql);
+        preg_match_all('/(?<![\p{L}\d_.,%])\d{1,3}(?![\p{L}\d_.,%])/u', $sql, $numbers);
+        $limits = array_map('floatval', $numbers[0]);
+        $period = $run->plan->period;
+
+        if ($period !== null) {
+            $limits[] = (float) ((new \DateTimeImmutable($period['start']))->diff(new \DateTimeImmutable($period['end']))->days + 1);
+        }
+
+        return $limits;
     }
 
     /**
@@ -861,7 +913,7 @@ PROMPT;
      */
     private function requestedSum(string $question, SqlResult $result, array $meanings, string $language): ?string
     {
-        $money = preg_match('/на какую сумму|на сколько денег|общ(?:ая|ую|ей)\s+сумм|сколько всего|суммарно|в сумме|итог(?:о)?\b|всего на/iu', $question) === 1;
+        $money = preg_match('/на какую сумму|на сколько денег|общ(?:ая|ую|ей)\s+сумм|сколько всего|суммарно|в сумме|итог(?:о)?\b|всего на|сколько\s+(?:\p{L}+\s+){0,2}выручк/iu', $question) === 1;
         // «Сколько продали …» с несколькими строками в одной единице: общее количество складывает код.
         $counted = preg_match('/сколько/iu', $question) === 1
             && array_filter($meanings, static fn (ColumnMeaning $meaning): bool => $meaning->kind === ColumnMeaning::DATE) === [];

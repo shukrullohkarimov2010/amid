@@ -27,7 +27,12 @@ final class MonthlyGrowth
     {
         $ofKind = static fn (string ...$kinds): array => array_keys(array_filter($meanings, static fn (ColumnMeaning $meaning): bool => in_array($meaning->kind, $kinds, true)));
         $dates = $ofKind(ColumnMeaning::DATE);
-        $measure = $ofKind(ColumnMeaning::MONEY)[0] ?? $ofKind(ColumnMeaning::QUANTITY, ColumnMeaning::COUNT)[0] ?? null;
+        $money = $ofKind(ColumnMeaning::MONEY);
+        $amounts = $ofKind(ColumnMeaning::QUANTITY, ColumnMeaning::COUNT);
+        // Спросили о килограммах, штуках или чеках — проценты по ним, а не по деньгам; средний чек остаётся деньгами.
+        $counted = preg_match('/средн\p{L}*\s+чек/iu', $question) !== 1
+            && preg_match('/(?<![\p{L}])(?:кг|килограмм\p{L}*|штук\p{L}*|шт(?![\p{L}])|количеств\p{L}*|объ[её]м\p{L}*|литр\p{L}*|чек\p{L}*)/iu', $question) === 1;
+        $measure = $counted ? ($amounts[0] ?? null) : ($money[0] ?? $amounts[0] ?? null);
 
         // Разрез по товарам или магазинам и готовая колонка процентов — не этот случай.
         if (preg_match(self::ASKED, $question) !== 1 || count($dates) !== 1 || $measure === null
@@ -80,7 +85,10 @@ final class MonthlyGrowth
 
         $first = $keys[0];
         $last = $keys[count($keys) - 1];
-        $line = __('Изменение к предыдущему месяцу: :items.', ['items' => implode(', ', $steps)], $language);
+        // Когда величин несколько, сказано, чьё это изменение.
+        $line = count($money) + count($amounts) > 1
+            ? __('Изменение «:measure» к предыдущему месяцу: :items.', ['measure' => $meanings[$measure]->title, 'items' => implode(', ', $steps)], $language)
+            : __('Изменение к предыдущему месяцу: :items.', ['items' => implode(', ', $steps)], $language);
 
         return count($keys) < 3 || $complete[$first] <= 0 ? $line
             : $line.' '.__('За весь отрезок (:first → :last): :percent.', ['last' => $name($last), 'first' => $name($first), 'percent' => $percent($complete[$last], $complete[$first])], $language);
