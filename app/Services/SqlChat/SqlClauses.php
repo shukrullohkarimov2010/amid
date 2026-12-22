@@ -405,19 +405,53 @@ final class SqlClauses
             return [];
         }
 
-        $expressions = self::selectItems($sql);
+        $global = self::globalAliases(self::selectItems($sql));
         $totals = [];
 
         foreach (array_diff($result->columns, ['matches_total']) as $name) {
             $values = array_column($result->rows, $name);
 
-            if (count($values) === $count && count(array_unique(array_map('strval', $values))) === 1
-                && preg_match('/\bover \( \)|\( select\b/i', $expressions[$name] ?? '') === 1) {
+            if (count($values) === $count && count(array_unique(array_map('strval', $values))) === 1 && isset($global[$name])) {
                 $totals[$name] = $values[0];
             }
         }
 
         return $totals;
+    }
+
+    /**
+     * Колонки, не зависящие от строки: окно по всему отбору, скалярный подзапрос — и всё, что посчитано только из таких
+     * (`total_nov - total_oct AS total_change`).
+     *
+     * @param  array<string, string>  $expressions  имя колонки => её выражение словами через пробел
+     * @return array<string, true>
+     */
+    private static function globalAliases(array $expressions): array
+    {
+        $global = [];
+
+        do {
+            $found = false;
+
+            foreach ($expressions as $name => $expression) {
+                if (isset($global[$name])) {
+                    continue;
+                }
+
+                // Имя после AS — это сама колонка; слово перед скобкой — функция.
+                $body = preg_replace('/ as \S+$/i', '', $expression);
+                preg_match_all('/(?<![\w\'])[A-Za-z_]\w*(?![\w\']| \()/', (string) preg_replace("/'(?:[^'\\\\]|\\\\.)*'/", "''", (string) $body), $words);
+                $referenced = array_diff(array_map('strtolower', $words[0]), ['as', 'and', 'or', 'not', 'null', 'over']);
+
+                if (preg_match('/\bover \( \)|\( select\b/i', (string) $body) === 1
+                    || ($referenced !== [] && array_diff($referenced, array_map('strtolower', array_keys($global))) === [])) {
+                    $global[$name] = true;
+                    $found = true;
+                }
+            }
+        } while ($found);
+
+        return $global;
     }
 
     /**

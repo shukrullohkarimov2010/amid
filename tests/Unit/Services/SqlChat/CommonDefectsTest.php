@@ -114,6 +114,36 @@ final class CommonDefectsTest extends TestCase
         $sql = "WITH c AS (SELECT count() AS n FROM checks WHERE shop = 'a,(b') SELECT category, idle_days, round(sum(before_sum) OVER (), 2) AS total_october, (SELECT n FROM c) AS checks_october, sum(x) AS change FROM sales GROUP BY category";
 
         $this->assertSame(['total_october' => 500.0, 'checks_october' => 7], SqlClauses::constantTotals($sql, $result));
+
+        $derived = new SqlResult(['category', 'total_oct', 'total_change', 'daily_oct', 'revenue_change'], [], [
+            ['category' => 'Колы', 'total_oct' => 500.0, 'total_change' => 5.0, 'daily_oct' => 16.1, 'revenue_change' => 3],
+            ['category' => 'Чай', 'total_oct' => 500.0, 'total_change' => 5.0, 'daily_oct' => 16.1, 'revenue_change' => 3],
+        ], 0.01, false);
+        $chained = "SELECT category, round(sum(sumIf(revenue, date < '2026-11-01')) OVER (), 2) AS total_oct, round(total_oct - 495, 2) AS total_change, round(total_oct / 31, 1) AS daily_oct, "
+            .'round(revenue_nov - revenue_oct, 2) AS revenue_change FROM sales GROUP BY category';
+
+        $this->assertSame(['total_oct' => 500.0, 'total_change' => 5.0, 'daily_oct' => 16.1], SqlClauses::constantTotals($chained, $derived));
+    }
+
+    public function test_the_model_is_told_what_the_reader_already_sees(): void
+    {
+        $result = new SqlResult(['category', 'revenue', 'all_revenue'], ['String', 'Float64', 'Float64'], [
+            ['category' => 'Колы', 'revenue' => 200.0, 'all_revenue' => 500.0],
+            ['category' => 'Чай', 'revenue' => 300.0, 'all_revenue' => 500.0],
+        ], 0.1, false);
+        $llm = new ScriptedLlm(['Колы — 200,00 сомони, Чай — 300,00 сомони, всего 500,00 сомони.']);
+
+        $answer = $this->compose(
+            $llm,
+            $result,
+            [['name' => 'category', 'title' => 'Категория', 'kind' => 'label'], ['name' => 'revenue', 'title' => 'Выручка', 'kind' => 'money'], ['name' => 'all_revenue', 'title' => 'Вся выручка', 'kind' => 'money']],
+            'выручка по категориям',
+            'SELECT category, sum(revenue) AS revenue, sum(sum(revenue)) OVER () AS all_revenue FROM sales GROUP BY category',
+        );
+
+        $this->assertStringContainsString('**Вся выручка — 500,00 сомони.**', $answer->content);
+        $this->assertStringContainsString('Уже показано человеку перед твоим текстом', $llm->userOf(0));
+        $this->assertStringContainsString('всего 500,00 сомони', $answer->content);
     }
 
     public function test_the_meaning_review_sees_the_limits_of_the_data(): void
