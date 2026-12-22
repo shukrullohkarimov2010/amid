@@ -41,6 +41,7 @@
         <env name="EXCHANGE_AUTO_SYNC" value="false"/>
         <env name="CHAT_STREAM_THROTTLE" value=""/>
         <env name="CHAT_SQL_REVIEW" value="false"/>
+        <env name="CHAT_SQL_CROSS_CHECK" value="false"/>
         <env name="CHAT_SQL_SUMMARY" value="false"/>
         <env name="CHAT_SQL_ADVICE" value="false"/>
         <env name="SESSION_DRIVER" value="array"/>

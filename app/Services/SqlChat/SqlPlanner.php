@@ -40,10 +40,16 @@ final class SqlPlanner
      *
      * @throws LlmConnectionException
      */
-    public function raw(SqlPlanRequest $request, array $corrections = []): string
+    public function raw(SqlPlanRequest $request, array $corrections = [], ?string $hint = null): string
     {
+        $messages = $this->messages($request, $corrections);
+
+        if ($hint !== null) {
+            $messages[count($messages) - 1]['content'] .= "\n\n".$hint;
+        }
+
         $response = $this->llm->chat(
-            $this->messages($request, $corrections),
+            $messages,
             [],
             ['max_tokens' => (int) config('chat.sql.planner_tokens', 6000)],
         );

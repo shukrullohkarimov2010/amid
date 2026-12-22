@@ -352,5 +352,9 @@
     "Изменение «:measure» к предыдущему месяцу: :items.": "Change in “:measure” from the previous month: :items.",
     "«:store» (:month — :days из :full дней)": "“:store” (:month — :days of :full days)",
     "Не все магазины работали весь отрезок: :stores. Часть изменения по сети связана с этим, а не с продажами в остальных магазинах.": "Not every store traded over the whole period: :stores. Part of the network change comes from that, not from sales in the other stores.",
-    "Выручка (:first → :last): по магазинам, работавшим весь отрезок, :same, по всей сети :network.": "Revenue (:first → :last): :same in the stores that traded the whole period, :network across the network."
+    "Выручка (:first → :last): по магазинам, работавшим весь отрезок, :same, по всей сети :network.": "Revenue (:first → :last): :same in the stores that traded the whole period, :network across the network.",
+    "Этот список построен по записям об остатках. Ещё по :count товарам, которые продавались в :sale_days и более дней из последних :days, записи об остатке в этом магазине нет вовсе — они могли закончиться. Крупнейшие по продажам: :items.": "This list is built from stock records. For another :count goods that sold on :sale_days or more of the last :days days, this store has no stock record at all — they may have run out. Top sellers: :items.",
+    "Второй расчёт того же вопроса дал другие числа: проверьте период и условия в «Как получено», а при сомнении уточните вопрос.": "A second calculation of the same question gave different figures: check the period and conditions under “How it was obtained”, and refine the question if in doubt.",
+    "Проверено вторым расчётом: числа совпали.": "Checked by a second calculation: the figures matched.",
+    "Два расчёта разошлись: запрос уточнён после их сравнения, и числа в ответе совпадают со вторым расчётом.": "The two calculations differed: the query was refined after comparing them, and the figures in the answer match the second calculation."
 }

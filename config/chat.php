@@ -50,6 +50,9 @@ return [
         'composer_rows' => (int) env('CHAT_SQL_COMPOSER_ROWS', 50),
         // Второй вызов модели сверяет выполненный запрос с вопросом и один раз возвращает его на доработку.
         'review' => (bool) env('CHAT_SQL_REVIEW', true),
+
+        // Независимый второй расчёт каждого ответа: надёжнее, но это ещё один вызов модели на вопрос.
+        'cross_check' => (bool) env('CHAT_SQL_CROSS_CHECK', true),
         'review_tokens' => (int) env('CHAT_SQL_REVIEW_TOKENS', 800),
         // Для длинной таблицы модель пишет прямой ответ перед ней; таблица не длиннее table_rows строк показывается целиком.
         'summary' => (bool) env('CHAT_SQL_SUMMARY', true),

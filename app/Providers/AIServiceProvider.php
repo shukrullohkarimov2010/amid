@@ -49,6 +49,7 @@ use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\Contracts\SqlExecutor;
 use App\Services\SqlChat\Contracts\SqlValidator;
 use App\Services\SqlChat\CostProbe;
+use App\Services\SqlChat\CrossCheck;
 use App\Services\SqlChat\DiagnosesEmptyResults;
 use App\Services\SqlChat\Diagnostics\EmptyResultDiagnostics;
 use App\Services\SqlChat\FilterProbes;
@@ -120,6 +121,7 @@ final class AIServiceProvider extends ServiceProvider
             $app->make(RefusalReview::class),
             $app->make(ClarificationReview::class),
             $app->make(AnswerReview::class),
+            $app->make(CrossCheck::class),
         ));
 
         // Bind LLM Driver

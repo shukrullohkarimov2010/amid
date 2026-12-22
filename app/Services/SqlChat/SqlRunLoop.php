@@ -42,6 +42,7 @@ final class SqlRunLoop
         private readonly ?RefusalReview $refusals = null,
         private readonly ?ClarificationReview $clarifications = null,
         private readonly ?AnswerReview $answerReview = null,
+        private readonly ?CrossCheck $crossCheck = null,
     ) {}
 
     /**
@@ -115,6 +116,11 @@ final class SqlRunLoop
         return $accepted === null || self::answers($run) ? $run : $accepted;
     }
 
+    private static function noted(SqlRun $run, string $note): SqlRun
+    {
+        return new SqlRun(...array_merge(get_object_vars($run), ['notes' => [...$run->notes, $note]]));
+    }
+
     /**
      * Годится ли итог доработки на замену уже полученному результату.
      */
@@ -183,6 +189,29 @@ final class SqlRunLoop
         }
 
         return $errors;
+    }
+
+    /**
+     * Те же проверки кодом, что и у основного запроса: второй расчёт с известной ошибкой мерилом не служит.
+     *
+     * @return list<string>
+     */
+    private function objections(SqlPlan $plan, ValidatedSql $validated, SqlPlanRequest $request, ?AccessScope $scope): array
+    {
+        $sql = (string) $plan->sql;
+        $period = SqlPeriod::mismatch($plan, $request->periodOverride);
+        $picked = $this->patternCategories($validated, $plan, $scope);
+
+        return array_values(array_filter([
+            ...array_column($this->meaningErrors($plan, $validated, $request->question), 'error'),
+            self::groupSearchError($plan, $request->question),
+            $period !== null && $period['hard'] ? $period['message'] : null,
+            SqlClauses::ranksDifferentUnitsTogether($sql) ? 'В одном рейтинге смешаны кг и шт: ранжируй их отдельно или по выручке.' : null,
+            SqlClauses::lagsOverTextLabel($sql) ? 'lag по текстовой подписи периода идёт по алфавиту: посчитай оба периода в одной строке через sumIf.' : null,
+            SqlClauses::idleByPlaceMaximum($sql) !== null ? 'max(days_without_sales) показывает место, а не товар: бери min(days_without_sales).' : null,
+            $this->joinCheck?->multiplication($validated, $scope) !== null ? 'Соединение размножает строки: сначала агрегируй каждую сторону до ключа соединения.' : null,
+            $picked !== null && $picked['homeMade'] ? 'Категории отобраны шаблоном из нескольких корней: перепиши отбор как category IN (точные названия).' : null,
+        ]));
     }
 
     private function reachesUnfinishedDay(SqlPlan $plan, ValidatedSql $validated): bool
@@ -256,6 +285,7 @@ final class SqlRunLoop
         $lastError = null;
         $pendingFilters = [];
         $reviews = [];
+        $second = null;
         $savedPlan = SalesSelection::quantityPlan($request);
         if ($savedPlan !== null) {
             $maxFixes = 0;
@@ -462,26 +492,62 @@ final class SqlRunLoop
                             dropped: $dropped,
                             probes: $this->costProbe?->probe($plan, $validated, $scope, $request->language) ?? [],
                             totalRows: $this->totalRows($validated, $result, $scope, $request->question),
-                            notes: [...array_filter([(new StoreCohort($this->validator, $this->executor))->note($request->question, $plan, $validated, $scope, $request->language)]), ...($picked === null ? [] : [self::categoryNote($picked['categories'], $request->language)]), ...($this->probes?->notes($plan, $validated, $result, $scope, $request->language) ?? []), ...($this->attributes?->notes($plan, $validated, $result, $scope, $request->language) ?? [])],
+                            notes: [...array_filter([
+                                (new StoreCohort($this->validator, $this->executor))->note($plan, $validated, $scope, $request->language),
+                                (new SoldWithoutStock($this->catalog, $this->validator, $this->executor))->note($validated, $scope, $request->language),
+                            ]), ...($picked === null ? [] : [self::categoryNote($picked['categories'], $request->language)]), ...($this->probes?->notes($plan, $validated, $result, $scope, $request->language) ?? []), ...($this->attributes?->notes($plan, $validated, $result, $scope, $request->language) ?? [])],
                             reviews: $reviews,
                         );
 
-                        // Смысл проверяется один раз и только когда остаётся попытка на доработку; прогноз считает код.
-                        if ($final || $accepted !== null || $this->answerReview === null || $plan->forecast !== null) {
+                        // Прогноз считает код: проверять в нём вторым расчётом нечего.
+                        if ($plan->forecast !== null) {
                             return $run;
                         }
 
-                        yield ['id' => 'fetch', 'title' => 'Сверяю результат с вопросом', 'status' => 'running'];
-                        $complaint = $this->answerReview->complaint($request, $plan, $validated->sql, $result, $run->totalRows);
-                        yield ['id' => 'fetch', 'title' => 'Результат сверен', 'status' => 'done'];
+                        // Замечание второй модели возвращает запрос на доработку один раз и только когда остаётся попытка.
+                        $complaint = null;
 
-                        if ($complaint === null) {
-                            return $run;
+                        if (! $final && $accepted === null && $this->answerReview !== null) {
+                            yield ['id' => 'fetch', 'title' => 'Сверяю результат с вопросом', 'status' => 'running'];
+                            $complaint = $this->answerReview->complaint($request, $plan, $validated->sql, $result, $run->totalRows);
+                            yield ['id' => 'fetch', 'title' => 'Результат сверен', 'status' => 'done'];
                         }
 
-                        $accepted = $run;
-                        $reviews[] = 'answer';
-                        $errors[] = ['kind' => 'review', 'error' => 'Проверка смысла: '.$complaint.' Исправь запрос так, чтобы он отвечал на вопрос целиком. Если замечание ошибочно, повтори прежний план без изменений.'];
+                        if ($complaint !== null) {
+                            $accepted = $run;
+                            $reviews[] = 'answer';
+                            $errors[] = ['kind' => 'review', 'error' => 'Проверка смысла: '.$complaint.' Исправь запрос так, чтобы он отвечал на вопрос целиком. Если замечание ошибочно, повтори прежний план без изменений.'];
+                        } elseif ($this->crossCheck?->enabled() === true && ! $result->isEmpty()) {
+                            if ($second === null) {
+                                yield ['id' => 'fetch', 'title' => 'Перепроверяю вторым расчётом', 'status' => 'running'];
+                                $second = $this->crossCheck->second($request, $scope, fn (SqlPlan $other, ValidatedSql $checked): array => $this->objections($other, $checked, $request, $scope));
+                                yield ['id' => 'fetch', 'title' => 'Перепроверка выполнена', 'status' => 'done'];
+                            }
+
+                            if ($second === null) {
+                                return $run;
+                            }
+
+                            if (CrossCheck::agree($result, $second['result'])) {
+                                // Если запрос уже переписан по второму расчёту, совпадение с ним — не независимое подтверждение.
+                                return self::noted($run, in_array('cross', $reviews, true)
+                                    ? __('Два расчёта разошлись: запрос уточнён после их сравнения, и числа в ответе совпадают со вторым расчётом.', [], $request->language)
+                                    : __('Проверено вторым расчётом: числа совпали.', [], $request->language));
+                            }
+
+                            $differs = self::noted($run, __('Второй расчёт того же вопроса дал другие числа: проверьте период и условия в «Как получено», а при сомнении уточните вопрос.', [], $request->language));
+
+                            // Переписывать второй раз некому или незачем: расхождение просто называется.
+                            if ($final || $accepted !== null) {
+                                return $differs;
+                            }
+
+                            $accepted = $differs;
+                            $reviews[] = 'cross';
+                            $errors[] = ['kind' => 'cross', 'error' => CrossCheck::complaint($second['sql'], $second['result'])];
+                        } else {
+                            return $run;
+                        }
                     }
                 }
             }

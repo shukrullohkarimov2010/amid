@@ -6,6 +6,7 @@ namespace Tests\Unit\Services\SqlChat;
 
 use App\Services\SqlChat\Contracts\SqlResult;
 use App\Services\SqlChat\CostProbe;
+use App\Services\SqlChat\CrossCheck;
 use App\Services\SqlChat\FilterProbes;
 use App\Services\SqlChat\SqlClauses;
 use App\Services\SqlChat\SqlExecutionException;
@@ -381,6 +382,84 @@ final class SqlRunLoopMechanismsTest extends TestCase
 
         $this->assertStringContainsString('«Амид-19» (октябрь — 10 из 31 дней)', $run->notes[0]);
         $this->assertStringContainsString('работавшим весь отрезок, −10,0 %, по всей сети +25,0 %', $run->notes[0]);
+    }
+
+    public function test_goods_that_sell_but_have_no_stock_record_are_named_with_a_shortage_list(): void
+    {
+        $this->validator = new FakeSqlValidator(views: ['stock_coverage']);
+        $list = FakeSqlExecutor::result(['product_name'], ['String'], [['product_name' => 'Банан']]);
+        $missing = FakeSqlExecutor::result(['product_name', 'sold_revenue'], ['String', 'Float64'], [['product_name' => 'Молоко 1л', 'sold_revenue' => 90]]);
+        $sql = 'SELECT product_name FROM stock_coverage WHERE store_number = 11 AND is_shortage = 1';
+
+        $run = $this->answer('Чего не хватает в магазине 11?', new ScriptedLlm([$this->reply($sql, ['period' => null])]), new FakeSqlExecutor([$list, $missing, $this->empty()]));
+
+        $this->assertNotEmpty(array_filter($run->notes, static fn (string $note): bool => str_contains($note, '«Молоко 1л»')));
+    }
+
+    public function test_two_calculations_that_agree_are_said_to_match(): void
+    {
+        config(['chat.sql.cross_check' => true]);
+        $llm = new ScriptedLlm([
+            $this->reply('SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES),
+            $this->reply('SELECT sum(revenue) AS total FROM sales WHERE '.self::DATES),
+        ]);
+        $executor = new FakeSqlExecutor([$this->revenue('1000'), FakeSqlExecutor::result(['total'], ['Float64'], [['total' => '1000.0']])]);
+
+        $run = $this->checked($llm, $executor, 'Выручка за ноябрь');
+
+        $this->assertStringContainsString('числа совпали', implode(' ', $run->notes));
+        $this->assertStringContainsString('независимая перепроверка', (string) end($llm->calls[1])['content']);
+    }
+
+    public function test_a_different_second_calculation_sends_the_query_back(): void
+    {
+        config(['chat.sql.cross_check' => true]);
+        $first = $this->reply('SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES);
+        $other = $this->reply("SELECT sum(revenue) AS revenue FROM sales WHERE category = 'Колы' AND ".self::DATES);
+        $llm = new ScriptedLlm([$first, $other, $other]);
+        $executor = new FakeSqlExecutor([$this->revenue('1000'), $this->revenue('10'), $this->revenue('10'), $this->empty()]);
+
+        $run = $this->checked($llm, $executor, 'Выручка колы за ноябрь');
+
+        $this->assertStringContainsString("category = 'Колы'", (string) $run->plan->sql);
+        $this->assertSame('cross', $run->problems[0]['kind']);
+        $this->assertStringContainsString('Два расчёта разошлись', implode(' ', $run->notes));
+        $this->assertStringContainsString('Независимый второй расчёт', (string) end($llm->calls[2])['content']);
+    }
+
+    public function test_a_second_calculation_with_a_known_mistake_is_corrected_before_it_is_compared(): void
+    {
+        config(['chat.sql.cross_check' => true]);
+        $llm = new ScriptedLlm([
+            $this->reply('SELECT sum(margin_known) AS margin FROM sales WHERE '.self::DATES),
+            $this->reply('SELECT sum(margin) AS margin FROM sales WHERE '.self::DATES),
+            $this->reply('SELECT sum(margin_known) AS total FROM sales WHERE '.self::DATES),
+        ]);
+        $margin = FakeSqlExecutor::result(['margin'], ['Float64'], [['margin' => '170.0']]);
+        $executor = new FakeSqlExecutor([$margin, $margin]);
+
+        $run = $this->checked($llm, $executor, 'Маржа за ноябрь');
+
+        $this->assertStringContainsString('числа совпали', implode(' ', $run->notes));
+        $this->assertStringContainsString('sum(margin_known)', (string) end($llm->calls[2])['content']);
+        $this->assertStringContainsString('margin_known', (string) $run->plan->sql);
+    }
+
+    public function test_numbers_are_compared_by_value_not_by_column_name(): void
+    {
+        $ranking = FakeSqlExecutor::result(['product', 'revenue'], ['String', 'Float64'], [['product' => 'А', 'revenue' => 900], ['product' => 'Б', 'revenue' => 100]]);
+
+        $this->assertTrue(CrossCheck::agree($ranking, FakeSqlExecutor::result(['name', 'total'], ['String', 'Float64'], [['name' => 'А', 'total' => 900.001], ['name' => 'Б', 'total' => 100]])));
+        $this->assertTrue(CrossCheck::agree($ranking, FakeSqlExecutor::result(['total'], ['Float64'], [['total' => 1000]])), 'один итог равен сумме строк');
+        $this->assertFalse(CrossCheck::agree($ranking, FakeSqlExecutor::result(['name', 'total'], ['String', 'Float64'], [['name' => 'А', 'total' => 1200], ['name' => 'Б', 'total' => 150]])));
+    }
+
+    private function checked(ScriptedLlm $llm, FakeSqlExecutor $executor, string $question): SqlRun
+    {
+        $planner = new SqlPlanner($llm);
+        $loop = new SqlRunLoop($planner, $this->validator, $executor, new FakeSqlCatalog, crossCheck: new CrossCheck($planner, $this->validator, $executor));
+
+        return $this->finish($loop->run(new SqlPlanRequest($question, '2026-12-19', 'sales'), null));
     }
 
     public function test_the_composition_probe_names_what_a_substring_filter_caught(): void

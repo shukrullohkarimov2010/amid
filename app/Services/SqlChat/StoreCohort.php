@@ -17,7 +17,8 @@ use Throwable;
  */
 final class StoreCohort
 {
-    private const ASKED = '/(?<![\p{L}])(?:рост\p{L}*|прирост\p{L}*|вырос\p{L}*|раст[её]т|растут|упал\p{L}*|паден\p{L}*|снизил\p{L}*|снижени\p{L}*|измен\p{L}*|сравн\p{L}*|динамик\p{L}*|почему|за сч[её]т)/iu';
+    /** Запрос сравнивает отрезки: раскладывает по месяцам или неделям либо суммирует по условию на дату. */
+    private const COMPARES = '/\b(?:toStartOfMonth|toStartOfWeek|toMonth|toYYYYMM)\s*\(|\b(?:sum|uniqExact|count)If\s*\([^()]*\bdate\b/i';
 
     /** Магазин «работал не весь месяц», когда дней с продажами меньше этой доли от самого полного магазина. */
     private const FULL_SHARE = 0.8;
@@ -29,12 +30,12 @@ final class StoreCohort
         private readonly SqlExecutor $executor,
     ) {}
 
-    public function note(string $question, SqlPlan $plan, ValidatedSql $validated, ?AccessScope $scope, string $language): ?string
+    public function note(SqlPlan $plan, ValidatedSql $validated, ?AccessScope $scope, string $language): ?string
     {
         $period = $plan->period;
 
         if ($period === null || ! in_array('sales', $validated->views, true) || substr($period['start'], 0, 7) === substr($period['end'], 0, 7)
-            || preg_match(self::ASKED, $question) !== 1 || StoreActivity::numbersIn($validated->sql) !== []) {
+            || ($plan->comparison === null && preg_match(self::COMPARES, $validated->sql) !== 1) || StoreActivity::numbersIn($validated->sql) !== []) {
             return null;
         }
 
