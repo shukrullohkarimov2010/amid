@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\SqlChat;
 
 use App\Exceptions\DataSourceUnavailableException;
+use App\Services\Agent\ProductGroups;
 use App\Services\Authorization\AccessScope;
 use App\Services\SqlChat\Catalog\Fragments;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
@@ -13,6 +14,8 @@ use App\Services\SqlChat\Contracts\SqlResult;
 use App\Services\SqlChat\Contracts\SqlValidator;
 use App\Services\SqlChat\Contracts\ValidatedSql;
 use Generator;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 
 /**
  * Цикл ответа: планировщик пишет запрос, валидатор и исполнитель его проверяют, и ошибка один раз за попытку
@@ -35,6 +38,7 @@ final class SqlRunLoop
         private readonly ?AttributeCoverage $attributes = null,
         private readonly ?RefusalReview $refusals = null,
         private readonly ?ClarificationReview $clarifications = null,
+        private readonly ?AnswerReview $answerReview = null,
     ) {}
 
     /**
@@ -84,9 +88,72 @@ final class SqlRunLoop
     }
 
     /**
+     * Если проверка смысла вернула выполненный запрос на доработку, а доработка не дала ответа, остаётся прежний результат:
+     * замечание второй модели не должно превращать ответ в отказ.
+     *
      * @return Generator<int, array{id: string, title: string, status: string}, mixed, SqlRun>
      */
     public function run(SqlPlanRequest $request, ?AccessScope $scope): Generator
+    {
+        $accepted = null;
+
+        try {
+            $run = yield from $this->attempts($request, $scope, $accepted);
+        } catch (Throwable $e) {
+            if ($accepted === null) {
+                throw $e;
+            }
+
+            Log::warning('SQL-чат: доработка после проверки ответа не удалась', ['error' => $e->getMessage()]);
+
+            return $accepted;
+        }
+
+        return $accepted === null || self::answers($run) ? $run : $accepted;
+    }
+
+    /**
+     * Годится ли итог доработки на замену уже полученному результату.
+     */
+    private static function answers(SqlRun $run): bool
+    {
+        if ($run->failure !== null || $run->joinFailure !== null || $run->absent !== null || $run->plan->refusal !== null
+            || $run->unresolved !== [] || $run->missingDimensions !== []) {
+            return false;
+        }
+
+        return $run->result === null ? true : ! $run->result->isEmpty() && ! self::isZero($run->result);
+    }
+
+    /**
+     * Группа товаров из вопроса отбирается списком её категорий, а не куском слова в названии: «молочны» в названии
+     * находит молочный шоколад, а не молочную продукцию.
+     */
+    private static function groupSearchError(SqlPlan $plan, string $question): ?string
+    {
+        preg_match_all('/\b(?:product_name|category)\b\s*\)?\s*(?:,|(?:not\s+)?i?like\b)\s*\'([^\']*)\'/iu', (string) $plan->sql, $found);
+
+        foreach (ProductGroups::namedIn($question) as $group) {
+            foreach ($found[1] as $literal) {
+                if (in_array($literal, $group['categories'], true)) {
+                    continue;
+                }
+
+                foreach ($group['stems'] as $stem) {
+                    if (str_contains(mb_strtolower($literal), $stem)) {
+                        return "Слова вопроса называют группу «{$group['title']}»: отбирай её списком категорий, а не поиском «{$literal}» в названии — category IN ('".implode("', '", $group['categories'])."').";
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @return Generator<int, array{id: string, title: string, status: string}, mixed, SqlRun>
+     */
+    private function attempts(SqlPlanRequest $request, ?AccessScope $scope, ?SqlRun &$accepted): Generator
     {
         $maxFixes = min(2, max(0, (int) config('chat.sql.max_fixes', 2)));
         $corrections = [];
@@ -110,9 +177,9 @@ final class SqlRunLoop
             try {
                 $plan = $savedPlan ?? SalesSelection::boundRanking(SqlPlanner::parse($raw), $request->question);
                 if ($attempt === 0 && ! $final && $plan->consultation === null && $plan->clarification === null && $plan->forecast === null
-                    && preg_match('/\b(?:как|посоветуй\p{L}*|что\s+(?:сделать|делать)|рекомендаци\p{L}*)\b.{0,85}\b(?:прода\p{L}*|выруч\p{L}*|марж\p{L}*|средн\p{L}*\s+чек\p{L}*)\b/iu', $request->question)
-                    && preg_match('/\b(?:лучше|рост\p{L}*|увелич\p{L}*|поднять|повыс\p{L}*|улучш\p{L}*|нараст\p{L}*)\b/iu', $request->question)) {
-                    throw new PlanFormatException('Если просят совет, как улучшить продажи, верни consultation. Для ссылки на прошлый список нужен scope=previous. Если спрашивают только о фактах, повтори исходный план.');
+                    && preg_match('/\b(?:как|посоветуй\p{L}*|что\s+(?:сделать|делать)|рекомендаци\p{L}*)\b.{0,85}\b(?:прода\p{L}*|выруч\p{L}*|марж\p{L}*|средн\p{L}*\s+чек\p{L}*|списани\p{L}*)\b/iu', $request->question)
+                    && preg_match('/\b(?:лучше|рост\p{L}*|увелич\p{L}*|поднять|повыс\p{L}*|улучш\p{L}*|нараст\p{L}*|уменьш\p{L}*|сократ\p{L}*|снизить)\b/iu', $request->question)) {
+                    throw new PlanFormatException('Если просят совет, как улучшить показатель, верни consultation. Для ссылки на прошлый список нужен scope=previous. Если спрашивают только о фактах, повтори исходный план.');
                 }
                 if ($plan->forecast === null && $plan->clarification === null && $attempt === 0 && ! $final
                     && preg_match('/\b(?:прогноз\p{L}*|спрогноз\p{L}*|forecast\w*)\b/iu', $request->question)
@@ -211,6 +278,10 @@ final class SqlRunLoop
                 $errors[] = ['kind' => 'parts', 'error' => $partsError];
             }
 
+            if ($errors === [] && ! $final && ($groupError = self::groupSearchError($plan, $request->question)) !== null) {
+                $errors[] = ['kind' => 'group', 'error' => $groupError];
+            }
+
             if ($errors === [] && $validated !== null) {
                 if ($scope?->isRestricted()) {
                     $this->catalog->withClause($validated->views, $scope);
@@ -257,7 +328,7 @@ final class SqlRunLoop
                     } elseif (($partsError = $this->partsError($plan, $request->question, $result)) !== null) {
                         $errors[] = ['kind' => 'parts', 'error' => $partsError];
                     } else {
-                        return new SqlRun(
+                        $run = new SqlRun(
                             $plan,
                             $validated,
                             $result,
@@ -267,7 +338,25 @@ final class SqlRunLoop
                             probes: $this->costProbe?->probe($plan, $validated, $scope, $request->language) ?? [],
                             totalRows: $this->totalRows($validated, $result, $scope),
                             notes: [...($this->probes?->notes($plan, $validated, $result, $scope, $request->language) ?? []), ...($this->attributes?->notes($plan, $validated, $result, $scope, $request->language) ?? [])],
+                            reviews: $reviews,
                         );
+
+                        // Смысл проверяется один раз и только когда остаётся попытка на доработку; прогноз считает код.
+                        if ($final || $accepted !== null || $this->answerReview === null || $plan->forecast !== null) {
+                            return $run;
+                        }
+
+                        yield ['id' => 'fetch', 'title' => 'Сверяю результат с вопросом', 'status' => 'running'];
+                        $complaint = $this->answerReview->complaint($request, $plan, $validated->sql, $result, $run->totalRows);
+                        yield ['id' => 'fetch', 'title' => 'Результат сверен', 'status' => 'done'];
+
+                        if ($complaint === null) {
+                            return $run;
+                        }
+
+                        $accepted = $run;
+                        $reviews[] = 'answer';
+                        $errors[] = ['kind' => 'review', 'error' => 'Проверка смысла: '.$complaint.' Исправь запрос так, чтобы он отвечал на вопрос целиком. Если замечание ошибочно, повтори прежний план без изменений.'];
                     }
                 }
             }

@@ -19,7 +19,7 @@ final readonly class SalesConsultation
 {
     private const RETAIL_ITEM = "positionCaseInsensitiveUTF8(product_name, 'Пакет Амид') = 0 AND positionCaseInsensitiveUTF8(product_name, 'Одноразка') = 0";
 
-    public function __construct(private SqlValidator $validator, private SqlExecutor $executor, private SalesAdviceWidgets $widgets, private SemanticCatalog $catalog) {}
+    public function __construct(private SqlValidator $validator, private SqlExecutor $executor, private SalesAdviceWidgets $widgets, private SemanticCatalog $catalog, private BusinessFacts $businessFacts, private AdviceWriter $writer) {}
 
     public function answer(SqlPlanRequest $request, SqlPlan $plan, AccessScope $scope): SqlOutcome
     {
@@ -190,6 +190,24 @@ final readonly class SalesConsultation
         }
         $interval = ['start' => $start, 'end' => $end, 'named' => null];
         $views = $stock === null ? ['sales'] : ['sales', 'stock_coverage'];
+
+        $advice = null;
+        $sections = [];
+
+        if (config('chat.sql.advice', true)) {
+            $collected = $this->businessFacts->collect($filter, ['start' => $start, 'end' => $end, 'baseline' => $compare ? $baseline : null, 'base_end' => $compare ? $baseEnd : null], $scope);
+            $sections = $collected['sections'];
+            $heading = 'полные дни продаж за '.$periodText
+                .($compare ? ', сравнение с '.SqlValueFormat::rangeText($baseline, $baseEnd, $request->language) : '')
+                .'; отбор: '.implode(', ', $labels)
+                .($collected['skipped'] === [] ? '' : '; не удалось проверить: '.implode(', ', $collected['skipped']));
+            $advice = $this->writer->write($request->question, $heading, $sections, $request->language);
+
+            if ($advice !== null) {
+                $advice = '**Что проверено:** '.$heading.".\n\n".$advice;
+                array_push($queries, ...$collected['queries']);
+            }
+        }
         $data = [
             'rows' => $summary, 'row_count' => count($summary), 'total_rows' => count($summary),
             'columns' => array_keys($summary[0] ?? []), 'truncated' => false, 'views' => $views,
@@ -197,6 +215,7 @@ final readonly class SalesConsultation
             'period' => $interval, 'period_text' => $periodText, 'filters_text' => $labels, 'currency' => 'сомони',
             'data_last_available_date' => $window['last_date'], 'partial_last_day' => false,
             'consultation' => $facts, 'consultation_selection' => $selection,
+            'advice_facts' => $advice === null ? [] : $sections,
             'answer_appendix' => "**Как получено.** Проверены полные дни продаж. Снимок запасов относится к дате последней выгрузки.\n\n"
                 .implode("\n\n", array_map(static fn (string $sql): string => "```sqlquery\n{$sql}\n```", $queries)),
         ];
@@ -207,7 +226,7 @@ final readonly class SalesConsultation
         );
         $turn = ['question' => $request->question, 'interpretation' => $plan->interpretation, 'sql' => $totals, 'period' => $interval];
 
-        return new SqlOutcome(SqlOutcome::ANSWER, $report->compose($facts, $labels), AnswerStatus::Ok,
+        return new SqlOutcome(SqlOutcome::ANSWER, $advice ?? $report->compose($facts, $labels), AnswerStatus::Ok,
             toolCalls: [$call], widgets: $this->widgets->build($facts), extra: ['engine' => 'sql', 'interpretation' => $plan->interpretation, 'sql_turn' => $turn]);
     }
 

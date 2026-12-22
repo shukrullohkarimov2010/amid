@@ -40,6 +40,9 @@
         <env name="QUEUE_CONNECTION" value="sync"/>
         <env name="EXCHANGE_AUTO_SYNC" value="false"/>
         <env name="CHAT_STREAM_THROTTLE" value=""/>
+        <env name="CHAT_SQL_REVIEW" value="false"/>
+        <env name="CHAT_SQL_SUMMARY" value="false"/>
+        <env name="CHAT_SQL_ADVICE" value="false"/>
         <env name="SESSION_DRIVER" value="array"/>
         <env name="PULSE_ENABLED" value="false"/>
         <env name="TELESCOPE_ENABLED" value="false"/>

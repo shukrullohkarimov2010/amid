@@ -13,17 +13,23 @@ use App\Support\NumberFormat;
 /**
  * Зонд оговорки о себестоимости: второй запрос кода по тем же отборам и периоду.
  *
- * Маржа показывается как в учёте (сумма margin по всем строкам), но там, где себестоимость не заведена, маржа строки равна
- * выручке, и итог завышен. Код сам считает, какую долю выручки отбора это затрагивает и чему равна маржа по строкам с известной
- * себестоимостью, и ставит эти числа первой оговоркой. Модель оговорку не пишет и числа в неё не вносит.
+ * По умолчанию маржа считается по строкам с известной себестоимостью; по просьбе «как в учёте» — по всем строкам, и тогда там,
+ * где себестоимость не заведена, маржа строки равна выручке и итог завышен. Код сам считает, какую долю выручки отбора это
+ * затрагивает и чему равна маржа вторым способом, и ставит эти числа первой оговоркой. Модель оговорку не пишет.
  */
 final class CostProbe
 {
     /** Колонки представления продаж, из-за которых нужна оговорка. */
-    private const COLUMNS = ['margin', 'cost'];
+    private const COLUMNS = ['margin', 'cost', 'margin_known', 'revenue_with_cost'];
+
+    /** Колонки «как в учёте»: с ними показанная маржа завышена. */
+    private const BOOK_COLUMNS = ['margin', 'cost'];
 
     /** Начало постоянной оговорки каталога: при успешном зонде её заменяет оговорка с числами. */
     public const STATIC_CAVEAT = 'Себестоимость заведена не во всех строках продаж';
+
+    /** Постоянная оговорка каталога о марже по известной себестоимости: при зонде её тоже заменяют числа. */
+    public const STATIC_KNOWN_CAVEAT = 'Маржа посчитана только по строкам продаж с известной себестоимостью';
 
     public function __construct(
         private readonly SqlValidator $validator,
@@ -55,7 +61,8 @@ final class CostProbe
         try {
             $query = $this->validator->validate(
                 'SELECT sum(revenue) AS total_revenue, sumIf(revenue, cost_known = 0) AS revenue_without_cost, '
-                .'sumIf(margin, cost_known = 1) AS margin_known_cost, sumIf(revenue, cost_known = 1) AS revenue_known_cost FROM sales'
+                .'sumIf(margin, cost_known = 1) AS margin_known_cost, sumIf(revenue, cost_known = 1) AS revenue_known_cost, '
+                .'sum(margin) AS margin_all FROM sales'
                 .($where['text'] === '' ? '' : ' WHERE '.$where['text'])
             );
             $row = $this->executor->run($query, $scope)->rows[0] ?? null;
@@ -79,6 +86,26 @@ final class CostProbe
         }
 
         $share = round(100 * $without / $total, 2);
+
+        if (array_intersect(self::BOOK_COLUMNS, $validated->columns['sales'] ?? []) === []) {
+            $text = __('Маржа посчитана по строкам с известной себестоимостью. У :share % выручки (:amount :currency) себестоимости в учёте нет, эти строки в маржу не вошли.', [
+                'share' => NumberFormat::number($share, 2, $language, "\u{00A0}"),
+                'amount' => NumberFormat::number($without, 2, $language, "\u{00A0}"),
+                'currency' => $currency,
+            ], $language);
+
+            if (is_numeric($row['margin_all'] ?? null)) {
+                $all = (float) $row['margin_all'];
+                $text .= ' '.__('По всем строкам, как в учёте, маржа — :margin :currency (:percent % выручки), но она завышена.', [
+                    'margin' => NumberFormat::number($all, 2, $language, "\u{00A0}"),
+                    'currency' => $currency,
+                    'percent' => NumberFormat::number(round(100 * $all / $total, 2), 2, $language, "\u{00A0}"),
+                ], $language);
+            }
+
+            return [$text.$scopeNote];
+        }
+
         $text = __('Себестоимость заведена не во всех строках: у :share % выручки (:amount :currency) её нет, и там маржа равна выручке, поэтому показанная маржа завышена.', [
             'share' => NumberFormat::number($share, 2, $language, "\u{00A0}"),
             'amount' => NumberFormat::number($without, 2, $language, "\u{00A0}"),

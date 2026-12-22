@@ -153,7 +153,7 @@ final class SqlAnswerComposerTest extends TestCase
     {
         $rows = [];
 
-        for ($i = 1; $i <= 20; $i++) {
+        for ($i = 1; $i <= 40; $i++) {
             $rows[] = ['store' => 'Амид-'.$i, 'revenue' => (string) (1000 * $i)];
         }
 
@@ -163,7 +163,43 @@ final class SqlAnswerComposerTest extends TestCase
         $this->assertStringContainsString('| Магазин | Выручка, сомони |', $answer->content);
         $this->assertStringContainsString('| Амид-10 |', $answer->content);
         $this->assertStringNotContainsString('| Амид-11 |', $answer->content);
-        $this->assertStringContainsString('Показано строк — 10 из 20.', $answer->content);
+        $this->assertStringContainsString('Показано строк — 10 из 40.', $answer->content);
+    }
+
+    public function test_a_table_of_every_store_is_shown_whole(): void
+    {
+        $rows = [];
+
+        for ($i = 1; $i <= 20; $i++) {
+            $rows[] = ['store' => 'Амид-'.$i, 'revenue' => (string) (1000 * $i)];
+        }
+
+        $result = new SqlResult(['store', 'revenue'], ['String', 'Float64'], $rows, 0.1, false);
+        $answer = $this->compose(new ScriptedLlm, $this->makeRun($result, ['resultColumns' => [['name' => 'store', 'title' => 'Магазин', 'source' => null, 'kind' => 'label'], ['name' => 'revenue', 'title' => 'Выручка, сомони', 'source' => 'sales.revenue', 'kind' => 'money']]]));
+
+        $this->assertStringContainsString('| Магазин | Выручка, сомони |', $answer->content);
+        $this->assertStringContainsString('| Амид-20 |', $answer->content);
+        $this->assertStringNotContainsString('Показано строк', $answer->content);
+    }
+
+    public function test_a_long_table_starts_with_a_direct_answer_whose_numbers_are_checked(): void
+    {
+        config(['chat.sql.summary' => true]);
+        $rows = [];
+
+        for ($i = 20; $i >= 1; $i--) {
+            $rows[] = ['store' => 'Амид-'.$i, 'revenue' => (string) (1000 * $i)];
+        }
+
+        $result = new SqlResult(['store', 'revenue'], ['String', 'Float64'], $rows, 0.1, false);
+        $columns = [['name' => 'store', 'title' => 'Магазин', 'source' => null, 'kind' => 'label'], ['name' => 'revenue', 'title' => 'Выручка', 'source' => 'sales.revenue', 'kind' => 'money']];
+
+        $checked = $this->compose(new ScriptedLlm(["Больше всех у Амид-20: 20\u{00A0}000,00 сомони."]), $this->makeRun($result, ['resultColumns' => $columns]));
+        $invented = $this->compose(new ScriptedLlm(['Больше всех у Амид-20: 99 999 сомони.']), $this->makeRun($result, ['resultColumns' => $columns]));
+
+        $this->assertLessThan(strpos($checked->content, '| Магазин |'), strpos($checked->content, 'Больше всех у Амид-20'));
+        $this->assertStringNotContainsString('99 999', $invented->content);
+        $this->assertStringContainsString('| Магазин |', $invented->content);
     }
 
     public function test_a_window_beyond_the_loaded_data_is_named_first_by_the_code(): void
@@ -284,7 +320,7 @@ final class SqlAnswerComposerTest extends TestCase
         $this->assertSame(['sales'], $data['views']);
         $this->assertSame('сомони', $data['currency']);
         $this->assertSame('1 ноября 2026 — 30 ноября 2026', $data['period_text']);
-        $this->assertSame(['store = Амид-5'], $data['filters_text']);
+        $this->assertSame(['магазин Амид-5'], $data['filters_text']);
         $this->assertSame('12345678.9', $data['rows'][0]['revenue']);
         $this->assertStringContainsString('**Как получено.** Выручка сети за ноябрь 2026. Представления: Продажи.', $data['answer_appendix']);
         $this->assertSame(['Продажи'], $data['view_titles']);

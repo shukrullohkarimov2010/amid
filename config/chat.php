@@ -48,6 +48,15 @@ return [
         'planner_tokens' => (int) env('CHAT_SQL_PLANNER_TOKENS', 6000),
         'composer_tokens' => (int) env('CHAT_SQL_COMPOSER_TOKENS', 2500),
         'composer_rows' => (int) env('CHAT_SQL_COMPOSER_ROWS', 50),
+        // Второй вызов модели сверяет выполненный запрос с вопросом и один раз возвращает его на доработку.
+        'review' => (bool) env('CHAT_SQL_REVIEW', true),
+        'review_tokens' => (int) env('CHAT_SQL_REVIEW_TOKENS', 800),
+        // Для длинной таблицы модель пишет прямой ответ перед ней; таблица не длиннее table_rows строк показывается целиком.
+        'summary' => (bool) env('CHAT_SQL_SUMMARY', true),
+        'table_rows' => (int) env('CHAT_SQL_TABLE_ROWS', 25),
+        // Совет по вопросу пишет модель по фактам, собранным кодом; выключено — отчёт по шаблону.
+        'advice' => (bool) env('CHAT_SQL_ADVICE', true),
+        'advice_tokens' => (int) env('CHAT_SQL_ADVICE_TOKENS', 3000),
     ],
 
     /*

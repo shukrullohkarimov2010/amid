@@ -32,7 +32,8 @@ final class WeekdayForecast
         if (count($daily) < 28) {
             return ['reason' => 'Для проверки нужны хотя бы четыре полные недели наблюдений.'] + $result;
         }
-        if ($start <= $through || $start <= now()->toDateString() || $end < $start) {
+        // Будущее отсчитывается от конца данных, а не от сегодня: при отстающей витрине прошедшие, но не загруженные дни тоже оценка.
+        if ($start <= $through || $end < $start) {
             return ['reason' => 'Для прогноза укажите будущий период после последнего дня истории.'] + $result;
         }
         if ($finish > now()->addYear()->endOfMonth() || $last->diffInDays($target) > 366) {

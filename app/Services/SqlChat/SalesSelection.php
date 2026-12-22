@@ -25,7 +25,8 @@ final class SalesSelection
                 || (! is_string($value) && ! is_int($value)) || trim((string) $value) === '') {
                 throw new PlanFormatException('Нужен один текст или номер на каждый фильтр товара, категории, единицы или магазина. Даты только в period.');
             }
-            $literal = SqlEscaper::literal((string) $value);
+            // Название магазина в представлениях записано без пробела после «Амид-».
+            $literal = SqlEscaper::literal($column === 'store' ? (string) preg_replace('/Амид- +/u', 'Амид-', (string) $value) : (string) $value);
             if ($column === 'store_number') {
                 if (! ctype_digit((string) $value) || $op === 'contains') {
                     throw new PlanFormatException('Для store_number нужен целый номер и знак сравнения.');

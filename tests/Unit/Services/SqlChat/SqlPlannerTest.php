@@ -58,7 +58,8 @@ final class SqlPlannerTest extends TestCase
         config(['sqlchat.allow_with' => false]);
         $prompt = $planner->messages($request)[0]['content'];
         $this->assertStringContainsString('WITH запрещён', $prompt);
-        $this->assertStringContainsString('sum(margin) по всем строкам', $prompt);
+        $this->assertStringContainsString('100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0)', $prompt);
+        $this->assertStringNotContainsString('100 * sum(margin) / nullIf(sum(revenue), 0)', $prompt);
         $this->assertStringContainsString('INNER/LEFT JOIN', $prompt);
         $this->assertStringContainsString("uniqExactIf(supplier, supplier != '')", $prompt);
         $this->assertStringNotContainsString('Без JOIN', $prompt);

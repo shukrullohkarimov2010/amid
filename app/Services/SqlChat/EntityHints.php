@@ -94,6 +94,17 @@ final class EntityHints
     }
 
     /**
+     * Названия магазинов так, как их отдают представления (`Fragments::storeName`): в источнике «Амид- 8», в данных «Амид-8».
+     *
+     * @param  list<string>  $names
+     * @return list<string>
+     */
+    private static function catalogNames(array $names): array
+    {
+        return array_values(array_map(static fn (string $name): string => (string) preg_replace('/Амид- +/u', 'Амид-', $name), $names));
+    }
+
+    /**
      * @param  list<string>  $names
      */
     private function remember(array $names): void
@@ -105,7 +116,7 @@ final class EntityHints
 
     private function stores(string $question): ?string
     {
-        $names = $this->warehouses->namedIn($question);
+        $names = self::catalogNames($this->warehouses->namedIn($question));
         $this->remember($names);
         $this->knownStore = $this->knownStore || $names !== [];
 
@@ -115,6 +126,7 @@ final class EntityHints
     private function places(string $question): ?string
     {
         $place = $this->warehouses->namedByPlace($question);
+        $place['names'] = self::catalogNames($place['names']);
         $this->remember([...$place['names'], ...$place['cities']]);
         $this->knownStore = $this->knownStore || $place['names'] !== [];
         $parts = [];
@@ -332,7 +344,8 @@ final class EntityHints
     {
         $subject = $this->subjects->resolve($question);
 
-        if ($subject === null) {
+        // Служебное слово («магазин», «выручка») встречается и в названиях товаров, но предметом вопроса не является.
+        if ($subject === null || ($subject->source === 'product_name' && preg_match('/^(?:магазин|склад|товар|выручк|продаж|покупател|чек|марж|остат|поставщик|касс|час|будн)/iu', $subject->term) === 1)) {
             return null;
         }
 
