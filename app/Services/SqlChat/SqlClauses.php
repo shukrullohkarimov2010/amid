@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\SqlChat;
 
+use App\Services\SqlChat\Contracts\SqlResult;
 use App\Services\SqlChat\Safety\SqlTokens;
 
 /**
@@ -387,5 +388,34 @@ final class SqlClauses
         $conditions[] = ['text' => self::join(array_slice($tokens, $startAt, $to - $startAt)), 'from' => $startAt, 'to' => $to];
 
         return [array_values(array_filter($conditions, static fn (array $condition): bool => $condition['text'] !== '')), true];
+    }
+
+    /**
+     * Общие итоги, повторённые в каждой строке (`count() OVER () AS total_count`): это не показатель строки, а один факт
+     * обо всём отборе. `matches_total` сюда не входит: у него своя обработка.
+     *
+     * @return array<string, scalar> колонка => значение
+     */
+    public static function constantTotals(string $sql, SqlResult $result): array
+    {
+        $count = count($result->rows);
+        $pattern = '/(?:,|\bSELECT\b)\s*(?:count|countIf|sum|sumIf|uniqExact|uniqExactIf|max|min|avg)\s*'
+            .'(\((?:[^()]|(?1))*\))\s*OVER\s*\(\s*\)\s*(?:AS\s+)?([A-Za-z_]\w*)/i';
+
+        if ($count < 2 || preg_match_all($pattern, $sql, $matches) === false) {
+            return [];
+        }
+
+        $totals = [];
+
+        foreach (array_diff($matches[2], ['matches_total']) as $name) {
+            $values = array_column($result->rows, $name);
+
+            if (count($values) === $count && count(array_unique(array_map('strval', $values))) === 1) {
+                $totals[$name] = $values[0];
+            }
+        }
+
+        return $totals;
     }
 }

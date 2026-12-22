@@ -49,7 +49,7 @@ final class EntityHints
         $this->missingStore = null;
         $this->knownStore = false;
 
-        foreach (['stores', 'places', 'unknownStore', 'groups', 'categories', 'subject', 'productExamples', 'directory'] as $part) {
+        foreach (['stores', 'silentStores', 'places', 'unknownStore', 'groups', 'categories', 'subject', 'productExamples', 'directory'] as $part) {
             try {
                 $line = AccessScope::runFor($user, fn (): ?string => $this->{$part}($question));
             } catch (Throwable) {
@@ -121,6 +121,27 @@ final class EntityHints
         $this->knownStore = $this->knownStore || $names !== [];
 
         return $names === [] ? null : 'в вопросе упомянуты магазины/склады: '.$this->quoted($names);
+    }
+
+    /**
+     * Названный магазин без продаж: модель должна знать это до запроса, иначе ищет «заканчивающееся» по спросу, которого нет.
+     */
+    private function silentStores(string $question): ?string
+    {
+        $activity = new StoreActivity($this->validator, $this->executor);
+        $numbers = array_unique(array_filter(array_map(StoreActivity::numberOf(...), self::catalogNames($this->warehouses->namedIn($question))), 'is_int'));
+        $lines = [];
+
+        foreach (array_slice($numbers, 0, 3) as $number) {
+            $silent = $activity->silent($number, AccessScope::active());
+
+            if ($silent !== null) {
+                $lines[] = "у магазина №{$number} нет ни одной продажи в данных, остатки есть ({$silent['positions']} позиций). Спрос, is_shortage, days_of_supply, выручка и чеки по нему не считаются. "
+                    .'На «что закончилось или заканчивается» отвечай по stock_coverage с available_real <= 0 без is_shortage и напиши в assumptions, что «заканчивается» без продаж посчитать нельзя';
+            }
+        }
+
+        return $lines === [] ? null : implode('; ', $lines);
     }
 
     private function places(string $question): ?string

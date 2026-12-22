@@ -313,5 +313,6 @@
     "Вопрос допускал несколько вариантов, они дают почти одинаковые числа: показан первый — «:option».": "The question allowed several options, they give almost the same numbers: the first one is shown — «:option».",
     "Продавалось только в одном магазине: :store. Чеков: :receipts.": "Sold in one store only: :store. Receipts: :receipts.",
     "Продавалось всего в :count магазинах: :list. Чеков: :receipts.": "Sold in only :count stores: :list. Receipts: :receipts.",
-    "час продажи :value": "sale hour :value"
+    "час продажи :value": "sale hour :value",
+    "По магазину №:number в доступных данных (с :first по :last) нет ни одной продажи, хотя остатки есть: позиций :positions, из них с положительным остатком :positive, с отрицательным :negative. Поэтому спрос, «что заканчивается», выручку и чеки по нему посчитать не из чего.": "Store No. :number has no sales at all in the available data (:first to :last), although it has stock: :positions items, :positive with positive stock, :negative with negative stock. So demand, \"what is running out\", revenue and receipts cannot be calculated for it."
 }

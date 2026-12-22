@@ -186,4 +186,45 @@ final class SqlAnalyticsWidgetsTest extends TestCase
             $this->assertNotContains($type, $types);
         }
     }
+
+    public function test_a_total_repeated_in_every_row_is_one_card_not_a_chart_of_equal_bars(): void
+    {
+        $meanings = [
+            'product_name' => new ColumnMeaning('product_name', 'Товар', ColumnMeaning::LABEL, null, null),
+            'available' => new ColumnMeaning('available', 'Остаток', ColumnMeaning::QUANTITY, null, 'кг'),
+            'negative_total' => new ColumnMeaning('negative_total', 'С отрицательным остатком', ColumnMeaning::COUNT, null, null),
+        ];
+        $rows = [['product_name' => 'Сыр', 'available' => 1.5, 'negative_total' => 56], ['product_name' => 'Масло', 'available' => 0.5, 'negative_total' => 56]];
+        $sql = 'SELECT product_name, available_real AS available, countIf(available_real < 0) OVER () AS negative_total FROM stock_coverage LIMIT 200';
+
+        $widgets = (new SqlWidgetBuilder)->build(new SqlResult(array_keys($meanings), [], $rows, 0.1, false), $meanings, null, '2026-12-10', query: new ValidatedSql($sql, ['stock_coverage'], [], 200));
+
+        $cards = array_values(array_filter($widgets, static fn (array $widget): bool => $widget['type'] === 'kpi'));
+        $this->assertSame(['С отрицательным остатком'], array_column($cards, 'title'));
+        $table = $widgets[array_search('table', array_column($widgets, 'type'), true)];
+        $this->assertSame(['product_name', 'available'], $table['columns']);
+        foreach ($widgets as $widget) {
+            foreach ($widget['datasets'] ?? [] as $dataset) {
+                $this->assertNotSame([56.0, 56.0], array_map('floatval', $dataset['data']));
+            }
+        }
+    }
+
+    public function test_a_list_of_goods_in_mixed_units_is_counted_by_category(): void
+    {
+        $meanings = [
+            'product_name' => new ColumnMeaning('product_name', 'Товар', ColumnMeaning::LABEL, null, null),
+            'category' => new ColumnMeaning('category', 'Категория', ColumnMeaning::LABEL, null, null),
+            'unit' => new ColumnMeaning('unit', 'Единица', ColumnMeaning::LABEL, null, null),
+            'available' => new ColumnMeaning('available', 'Остаток', ColumnMeaning::QUANTITY, null, null),
+        ];
+        $rows = array_map(static fn (int $i): array => ['product_name' => 'Товар '.$i, 'category' => $i < 5 ? 'Торты' : 'Соления', 'unit' => $i % 2 === 0 ? 'шт' : 'кг', 'available' => -1], range(1, 8));
+
+        $widgets = $this->build($meanings, $rows);
+        $chart = $widgets[array_search('hbar', array_column($widgets, 'type'), true)];
+
+        $this->assertSame('Категория: сколько позиций', $chart['title']);
+        $this->assertSame(['Торты', 'Соления'], $chart['labels']);
+        $this->assertSame([4, 4], $chart['datasets'][0]['data']);
+    }
 }

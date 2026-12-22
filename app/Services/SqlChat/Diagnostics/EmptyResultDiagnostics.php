@@ -181,7 +181,7 @@ final class EmptyResultDiagnostics implements DiagnosesEmptyResults
         $empty = array_values(array_filter($sides, static fn (array $side): bool => ($side['rows'] ?? 0) === 0));
 
         if ($empty !== []) {
-            return array_map(static fn (array $side): string => 'Источник «'.$side['label'].'» сам по себе не даёт строк при этих отборах, поэтому соединение пустое.', $empty);
+            return array_map(static fn (array $side): string => 'Источник «'.$side['label'].'» сам по себе не даёт строк при этих отборах, поэтому ответ пуст.', $empty);
         }
 
         $facts = ['Каждая сторона соединения даёт строки по отдельности ('.implode('; ', array_map(static fn (array $side): string => $side['label'].': '.$side['rows'], $sides)).'), но по ключу они не пересекаются: вероятно, ключ записан по-разному.'];

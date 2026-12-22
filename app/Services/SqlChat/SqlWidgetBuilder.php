@@ -44,7 +44,8 @@ final class SqlWidgetBuilder
     {
         $widgets = $result->rows === []
             ? $this->guidance(AnswerStatus::NoData, $period === null ? 'По заданным условиям совпадений нет.' : 'Нет подходящих строк за '.$this->periodCaption($period).'.')
-            : $this->widgetsFor($result, $meanings, $period, [$context['data_first_available_date'] ?? null, $dataLast], $totalRows, $this->isComplete($result, $totalRows, $query), RequestedChartType::fromQuestion($question));
+            : $this->widgetsFor($result, $meanings, $period, [$context['data_first_available_date'] ?? null, $dataLast], $totalRows, $this->isComplete($result, $totalRows, $query), RequestedChartType::fromQuestion($question),
+                $query === null ? [] : array_keys(SqlClauses::constantTotals($query->sql, $result)));
 
         $widgets = self::complete($widgets, $context + [
             'period_text' => $period === null ? null : $this->periodCaption($period),
@@ -70,9 +71,10 @@ final class SqlWidgetBuilder
      * @param  array<string, ColumnMeaning>  $meanings
      * @param  array{start: string, end: string, named: string|null}|null  $period
      * @param  array{0: string|null, 1: string|null}  $window  первый и последний день данных
+     * @param  list<string>  $totals  колонки с общим итогом в каждой строке
      * @return list<array<string, mixed>>
      */
-    private function widgetsFor(SqlResult $result, array $meanings, ?array $period, array $window, ?int $totalRows, bool $complete, ?string $requested): array
+    private function widgetsFor(SqlResult $result, array $meanings, ?array $period, array $window, ?int $totalRows, bool $complete, ?string $requested, array $totals = []): array
     {
         $visible = array_filter($meanings, fn (ColumnMeaning $meaning): bool => preg_match(self::SERVICE, $meaning->name) !== 1 && ! $this->isFlag($meaning, $result));
         $visible = $this->withoutRepeats($visible, $result->rows);
@@ -82,6 +84,12 @@ final class SqlWidgetBuilder
         if ($total !== null && isset($visible['matches_total']) && $visible['matches_total']->isNumeric()) {
             $summary[] = ['type' => 'kpi', 'title' => $visible['matches_total']->title, 'value' => $total, 'caption' => 'До ограничения списка'];
             unset($visible['matches_total']);
+        }
+        // Общий итог, повторённый в строках, — одна карточка, а не ряд одинаковых столбиков и колонка таблицы.
+        $repeated = array_intersect_key($visible, array_flip($totals));
+        if ($repeated !== []) {
+            $summary = [...$summary, ...$this->cards($result->rows[0], $repeated, [], $period)];
+            $visible = array_diff_key($visible, $repeated);
         }
         // Количество разных единиц (штуки и килограммы) одним числом — не показатель: такую колонку не рисуют карточкой и графиком.
         $measures = array_filter($visible, static fn (ColumnMeaning $meaning): bool => $meaning->isNumeric() && ! $meaning->mixedUnits && ! in_array($meaning->name, ['store_number', 'sku', 'article'], true));
@@ -111,6 +119,10 @@ final class SqlWidgetBuilder
             $widgets = $this->analysed($rows, $dimension, $measures, $period, $window, $complete, $requested);
         }
 
+        if ($widgets === [] && $complete && isset($dimensions['product_name']) && count($rows) >= 5) {
+            $widgets = $this->countsByGroup($rows, $dimensions);
+        }
+
         if ($widgets === [] && $summary === []) {
             $widgets[] = $this->sizeCard($result, $totalRows);
         }
@@ -118,6 +130,46 @@ final class SqlWidgetBuilder
         $widgets[] = $this->table($result, $visible, $totalRows);
 
         return $widgets;
+    }
+
+    /**
+     * Список товаров без сопоставимого числа (штуки вперемешку с килограммами): сколько позиций в каждой категории —
+     * тоже ответ, который видно глазами.
+     *
+     * @param  list<array<string, scalar|null>>  $rows  все строки результата
+     * @param  array<string, ColumnMeaning>  $dimensions
+     * @return list<array<string, mixed>>
+     */
+    private function countsByGroup(array $rows, array $dimensions): array
+    {
+        foreach (['category', 'store', 'supplier', 'stock_state'] as $name) {
+            if (! isset($dimensions[$name])) {
+                continue;
+            }
+
+            $counts = array_count_values(array_map(static fn (array $row): string => (string) ($row[$name] ?? ''), $rows));
+            unset($counts['']);
+            arsort($counts);
+
+            // Когда почти каждая строка — своя группа, считать нечего.
+            if (count($counts) < 2 || count($counts) > count($rows) * 0.7) {
+                continue;
+            }
+
+            $shown = array_slice($counts, 0, self::MAX_BARS, true);
+
+            return [[
+                'type' => 'hbar',
+                'label_is_time' => false,
+                'title' => $dimensions[$name]->title.': сколько позиций'.(count($counts) > count($shown) ? ' (первые '.count($shown).' из '.count($counts).')' : ''),
+                'label_field' => $name,
+                'labels' => array_map('strval', array_keys($shown)),
+                'label_titles' => [],
+                'datasets' => [['label' => 'Позиций', 'data' => array_values($shown)]],
+            ]];
+        }
+
+        return [];
     }
 
     /**

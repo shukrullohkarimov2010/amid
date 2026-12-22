@@ -39,14 +39,17 @@ final class FilterProbes
      */
     public function notes(SqlPlan $plan, ValidatedSql $validated, SqlResult $result, ?AccessScope $scope, string $language): array
     {
+        // Называется и при пустом результате: он-то и требует объяснения.
+        $silent = $this->sellsAnyway($plan, $validated, $result) ? [] : $this->silentStores($plan, $scope, $language);
+
         if ($plan->forecast !== null || $result->isEmpty()) {
-            return [];
+            return $silent;
         }
 
         $parsed = SqlClauses::parse((string) $plan->sql);
 
         if ($parsed === null || $parsed['from'] === null) {
-            return [];
+            return $silent;
         }
 
         $others = count($validated->views) === 1 && $parsed['from'] === $validated->views[0]
@@ -54,7 +57,44 @@ final class FilterProbes
             : [];
 
         // Охват магазинов считается и при соединении со справочником товаров, остальные зонды — только по одному представлению.
-        return array_values(array_filter([$this->spread($plan, $validated, $parsed, $scope, $language), ...$others]));
+        return [...$silent, ...array_values(array_filter([$this->spread($plan, $validated, $parsed, $scope, $language), ...$others]))];
+    }
+
+    /**
+     * Ответ по продажам одного магазина с ненулевыми числами сам показывает, что магазин торгует: проверять нечего.
+     */
+    private function sellsAnyway(SqlPlan $plan, ValidatedSql $validated, SqlResult $result): bool
+    {
+        return count(StoreActivity::numbersIn((string) $plan->sql)) === 1
+            && array_intersect($validated->views, ['sales', 'checks']) !== []
+            && array_diff($validated->views, ['sales', 'checks', 'stores', 'products']) === []
+            && ! $result->isEmpty() && ! SqlRunLoop::isZero($result);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function silentStores(SqlPlan $plan, ?AccessScope $scope, string $language): array
+    {
+        $activity = new StoreActivity($this->validator, $this->executor);
+        $notes = [];
+
+        foreach (array_slice(StoreActivity::numbersIn((string) $plan->sql), 0, 3) as $number) {
+            $silent = $activity->silent($number, $scope);
+
+            if ($silent !== null) {
+                $notes[] = __('По магазину №:number в доступных данных (с :first по :last) нет ни одной продажи, хотя остатки есть: позиций :positions, из них с положительным остатком :positive, с отрицательным :negative. Поэтому спрос, «что заканчивается», выручку и чеки по нему посчитать не из чего.', [
+                    'number' => $number,
+                    'first' => SqlValueFormat::humanDate($silent['first'], $language),
+                    'last' => SqlValueFormat::humanDate($silent['last'], $language),
+                    'positions' => $silent['positions'],
+                    'positive' => $silent['positive'],
+                    'negative' => $silent['negative'],
+                ], $language);
+            }
+        }
+
+        return $notes;
     }
 
     /**

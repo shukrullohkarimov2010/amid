@@ -97,6 +97,12 @@ final class SqlAnswerComposer
 
         $headline = $this->periodHeadline($run, $window, $language);
         $leads = $this->leads($question, $run, $window, $headline, $language);
+        // Общий итог, повторённый в каждой строке, называется один раз и не занимает колонку таблицы.
+        $repeated = array_intersect_key($meanings, SqlClauses::constantTotals($validated->sql, $result));
+        if ($repeated !== []) {
+            array_unshift($leads, '**'.implode('; ', array_map(static fn (ColumnMeaning $column): string => $column->title.' — '.SqlValueFormat::display($result->rows[0][$column->name] ?? null, $column, $language), $repeated)).'.**');
+        }
+        // Встаёт перед частными итогами: сначала «всего», потом «из них».
         $total = $result->matchesTotal();
         $hasTotal = $total !== null && isset($meanings['matches_total']) && $meanings['matches_total']->isNumeric();
         if ($hasTotal) {
@@ -114,6 +120,7 @@ final class SqlAnswerComposer
         if ($hasTotal) {
             unset($meanings['matches_total']);
         }
+        $meanings = array_diff_key($meanings, $repeated);
         $useTable = $hasTotal || $empty || $zero || $unknownTotal || $weekNotes !== [] || count($result->rows) > min(self::RETELLING_ROWS, max(1, (int) config('chat.sql.composer_rows', 50)));
         $prose = $useTable || $forecast !== null ? null : $this->prose($question, $run, $result, $meanings, $language, $toolCall, $leads !== []);
         $retold = $forecast?->text ?? ($prose === null ? $this->retelling($run, $result, $meanings, $language, $empty, $zero) : null);
