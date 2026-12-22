@@ -31,7 +31,7 @@ final class NumberCheck
      * @param  array<string, ColumnMeaning>  $meanings
      * @return array{bad: list<string>, text: string}
      */
-    public function check(string $text, SqlResult $result, array $meanings, string $question, int $totalRows, string $language): array
+    public function check(string $text, SqlResult $result, array $meanings, string $question, int $totalRows, string $language, string $totals = ''): array
     {
         $pools = $this->pools($result, $meanings, $totalRows);
         $any = $pools['any'];
@@ -113,6 +113,17 @@ final class NumberCheck
                 foreach ($exact as $candidate) {
                     if (abs($candidate - $number * $scale) < 0.005 || abs($candidate - $number) < 0.005) {
                         $hit = $candidate;
+
+                        break;
+                    }
+                }
+            }
+
+            // Итог, который посчитал и показывает код («Продано — 3 557 шт.»), модель вправе повторить вместе с единицей.
+            if ($hit === null) {
+                foreach ($totals === '' ? [] : $this->extractor->extractNumbers($totals) as $candidate) {
+                    if (abs(abs($candidate) - $number * $scale) < 0.005) {
+                        $hit = abs($candidate);
 
                         break;
                     }

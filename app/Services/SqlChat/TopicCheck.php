@@ -22,6 +22,100 @@ final class TopicCheck
         return preg_match('/что\s+делать|что\s+предпринять|как\s+(?:повыс|подня|увелич|улучш|сократ|уменьш|снизить|избежать|продать|распродать)|посовет|рекоменд|стоит\s+ли|почему|упал|упали|паден|снизил|просел|нехват|не\s+хватает|закончил|заканчива|лежат|залежал|без\s+продаж|неликвид|списани|списывают|убыт/iu', $question) === 1;
     }
 
+    /**
+     * Утверждение текста, которого таблица не подтверждает; null — не найдено. Текст замечания уходит модели.
+     *
+     * @param  array<string, ColumnMeaning>  $meanings
+     */
+    public static function contradiction(string $question, string $text, SqlResult $result, array $meanings): ?string
+    {
+        return self::falseTrend($text, $result, $meanings) ?? self::wrongLeader($question, $text, $result, $meanings);
+    }
+
+    /**
+     * «Растёт от месяца к месяцу», когда значения идут не в одну сторону.
+     *
+     * @param  array<string, ColumnMeaning>  $meanings
+     */
+    private static function falseTrend(string $text, SqlResult $result, array $meanings): ?string
+    {
+        $claim = '/(раст[её]т|растут|увеличива|снижа|пада|уменьша)\p{L}*\s+(?:от\s+(?:месяца|недели|дня)|из\s+(?:месяца|недели)|кажд(?:ый|ую)\s+(?:месяц|неделю|день))|(?:стабильн|постоянн|неуклонн)\p{L}*\s+(раст|увелич|сниж|пада|уменьш)/iu';
+
+        if (preg_match($claim, $text, $match) !== 1 || count($result->rows) < 3) {
+            return null;
+        }
+
+        $date = array_key_first(array_filter($meanings, static fn (ColumnMeaning $meaning): bool => $meaning->kind === ColumnMeaning::DATE));
+        $measure = array_key_first(array_filter($meanings, static fn (ColumnMeaning $meaning): bool => in_array($meaning->kind, [ColumnMeaning::MONEY, ColumnMeaning::QUANTITY, ColumnMeaning::COUNT, ColumnMeaning::NUMBER], true)));
+
+        if ($measure === null) {
+            return null;
+        }
+
+        $rows = $result->rows;
+
+        if ($date !== null) {
+            usort($rows, static fn (array $a, array $b): int => strcmp((string) ($a[$date] ?? ''), (string) ($b[$date] ?? '')));
+        }
+
+        $values = array_map('floatval', array_column($rows, $measure));
+        $ordered = $values;
+        preg_match('/раст|увелич/iu', $match[0]) === 1 ? sort($ordered) : rsort($ordered);
+
+        return $values === $ordered ? null
+            : 'Значения в таблице идут не в одну сторону: не пиши, что показатель растёт или падает от периода к периоду; назови, где он больше и где меньше.';
+    }
+
+    /**
+     * Спросили «что сильнее всего», а первым названо не то, что стоит первым в отсортированной таблице.
+     *
+     * @param  array<string, ColumnMeaning>  $meanings
+     */
+    private static function wrongLeader(string $question, string $text, SqlResult $result, array $meanings): ?string
+    {
+        if (preg_match('/(?:сильнее|больше|чаще|меньше|реже|хуже|лучше|дольше)\s+всего|(?<![\p{L}])сам(?:ый|ая|ое|ые)(?![\p{L}])/iu', $question) !== 1 || count($result->rows) < 3
+            || array_filter($meanings, static fn (ColumnMeaning $meaning): bool => $meaning->kind === ColumnMeaning::DATE) !== []) {
+            return null;
+        }
+
+        $label = array_key_first(array_filter($meanings, static fn (ColumnMeaning $meaning): bool => $meaning->kind === ColumnMeaning::LABEL));
+
+        if ($label === null || ! self::isRanked($result, $meanings)) {
+            return null;
+        }
+
+        $first = trim((string) (preg_split('/(?<=[.!?])\s+(?=[\p{Lu}«*])|\n/u', trim($text), 2)[0] ?? ''));
+        $leader = (string) ($result->rows[0][$label] ?? '');
+
+        if ($leader === '' || self::namesARow(str_replace('ё', 'е', mb_strtolower($first)), new SqlResult($result->columns, $result->types, [$result->rows[0]], $result->seconds, $result->truncated), [$label => $meanings[$label]])) {
+            return null;
+        }
+
+        return "Таблица отсортирована по тому, о чём спросили, и первой в ней стоит «{$leader}»: начни ответ с этой строки.";
+    }
+
+    /**
+     * @param  array<string, ColumnMeaning>  $meanings
+     */
+    private static function isRanked(SqlResult $result, array $meanings): bool
+    {
+        foreach ($meanings as $name => $meaning) {
+            if (! $meaning->isNumeric()) {
+                continue;
+            }
+
+            $values = array_map('floatval', array_column($result->rows, $name));
+            $ascending = $values;
+            sort($ascending);
+
+            if (count(array_unique($values)) > 1 && ($values === $ascending || $values === array_reverse($ascending))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static function withoutPreamble(string $text): string
     {
         $rest = $text;

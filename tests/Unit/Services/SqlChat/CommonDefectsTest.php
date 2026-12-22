@@ -146,6 +146,26 @@ final class CommonDefectsTest extends TestCase
         $this->assertStringContainsString('всего 500,00 сомони', $answer->content);
     }
 
+    public function test_a_code_total_is_answered_for_how_many_and_the_model_may_repeat_it(): void
+    {
+        $result = new SqlResult(['product', 'unit', 'total_quantity'], ['String', 'String', 'Float64'], [
+            ['product' => 'Coca-Cola 1,5л Классик', 'unit' => 'шт', 'total_quantity' => 3541.0],
+            ['product' => 'Coca-Cola 1,5л без сахара', 'unit' => 'шт', 'total_quantity' => 16.0],
+        ], 0.1, false);
+        $llm = new ScriptedLlm(['Всего продано 3 557 шт.: Классик и без сахара.']);
+
+        $answer = $this->compose(
+            $llm,
+            $result,
+            [['name' => 'product', 'title' => 'Товар', 'kind' => 'label'], ['name' => 'unit', 'title' => 'Единица', 'kind' => 'label'], ['name' => 'total_quantity', 'title' => 'Продано', 'kind' => 'quantity']],
+            'сколько Coca-Cola 1,5 л продали',
+        );
+
+        $this->assertStringStartsWith('Всего продано 3 557 шт.', $answer->content);
+        $this->assertStringContainsString('Продано — 3', $answer->content);
+        $this->assertTrue($answer->modelText);
+    }
+
     public function test_the_meaning_review_sees_the_limits_of_the_data(): void
     {
         config(['chat.sql.review' => true]);

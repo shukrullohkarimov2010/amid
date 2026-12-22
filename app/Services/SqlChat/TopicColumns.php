@@ -28,8 +28,8 @@ final class TopicColumns
             $money = $meaning->kind === ColumnMeaning::MONEY || $meaning->kind === ColumnMeaning::PERCENT;
 
             $coverage = ! $money
-                && (preg_match('/^(?:day_complete|is_complete|day_is_complete|days_with_data|days_in_data|data_days|full_days|loaded_days|days_loaded)$/i', $name) === 1
-                    || preg_match('/загружен\p{L}*\s+(?:ли\s+)?(?:полностью|целиком)|дн(?:ей|и)\s+с\s+данными|полных\s+дней|загруженных\s+дней/u', $title) === 1)
+                && (preg_match('/^(?:day_complete|is_complete|day_is_complete|days_with_data|days_in_data|data_days|full_days|loaded_days|days_loaded|days_count|days_in_period|days_in_week|days_in_month)$/i', $name) === 1
+                    || preg_match('/загружен\p{L}*\s+(?:ли\s+)?(?:полностью|целиком)|дн(?:ей|и)\s+с\s+данными|полных\s+дней|загруженных\s+дней|дней\s+в\s+(?:периоде|месяце|неделе)/u', $title) === 1)
                 && preg_match('/сколько\s+дней|за\s+сколько|загружен/u', $question) !== 1;
 
             $snapshot = count($result->rows) > 1

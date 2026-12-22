@@ -7,6 +7,7 @@ namespace Tests\Unit\Services\SqlChat;
 use App\Services\SqlChat\CaveatRelevance;
 use App\Services\SqlChat\ColumnMeaning;
 use App\Services\SqlChat\Contracts\SqlResult;
+use App\Services\SqlChat\SqlClauses;
 use App\Services\SqlChat\SqlWidgetBuilder;
 use App\Services\SqlChat\TopicCheck;
 use App\Services\SqlChat\TopicColumns;
@@ -99,5 +100,42 @@ class TopicFocusTest extends TestCase
         $this->assertNotContains('quadrant', array_column($widgets, 'type'));
         $this->assertGreaterThanOrEqual(SqlWidgetBuilder::MIN_WIDGETS, count($widgets));
         $this->assertLessThanOrEqual(SqlWidgetBuilder::MAX_WIDGETS, count($widgets));
+    }
+
+    public function test_idle_days_of_a_product_are_taken_from_the_place_where_it_still_sells(): void
+    {
+        $byProduct = 'SELECT product_name, max(days_without_sales) AS idle FROM stock_coverage WHERE available_real > 0 GROUP BY product_name ORDER BY idle DESC';
+
+        $this->assertStringContainsString('min(days_without_sales)', (string) SqlClauses::idleByPlaceMaximum($byProduct));
+        $this->assertNull(SqlClauses::idleByPlaceMaximum('SELECT store, product_name, max(days_without_sales) AS idle FROM stock_coverage GROUP BY store, product_name'));
+        $this->assertNull(SqlClauses::idleByPlaceMaximum('SELECT max(days_without_sales) AS idle FROM stock_coverage'));
+    }
+
+    public function test_a_change_counted_by_the_alphabet_of_period_names_is_noticed(): void
+    {
+        $sql = "WITH m AS (SELECT if(date < '2026-12-01', 'Ноябрь', 'Декабрь') AS month_name, sum(revenue) AS total FROM sales GROUP BY month_name) "
+            .'SELECT month_name, total - lagInFrame(total) OVER (ORDER BY month_name) AS change FROM m';
+
+        $this->assertTrue(SqlClauses::lagsOverTextLabel($sql));
+        $this->assertFalse(SqlClauses::lagsOverTextLabel('SELECT toStartOfMonth(date) AS month, lagInFrame(sum(revenue)) OVER (ORDER BY month) AS before FROM sales GROUP BY month'));
+    }
+
+    public function test_a_claim_the_table_does_not_support_is_noticed(): void
+    {
+        $months = ['month' => $this->column('month', 'Месяц', ColumnMeaning::DATE), 'revenue' => $this->column('revenue', 'Выручка', ColumnMeaning::MONEY)];
+        $series = new SqlResult(array_keys($months), [], [['month' => '2026-10-01', 'revenue' => 79], ['month' => '2026-11-01', 'revenue' => 84], ['month' => '2026-12-01', 'revenue' => 83]], 0.1, false);
+
+        $this->assertNotNull(TopicCheck::contradiction('сравни по месяцам', 'Выручка растёт от месяца к месяцу.', $series, $months));
+        $this->assertNull(TopicCheck::contradiction('сравни по месяцам', 'Больше всего выручки в ноябре.', $series, $months));
+
+        $meanings = ['category' => $this->column('category', 'Категория', ColumnMeaning::LABEL), 'change' => $this->column('change', 'Изменение', ColumnMeaning::MONEY), 'percent' => $this->column('percent', 'Изменение, %', ColumnMeaning::PERCENT)];
+        $ranking = new SqlResult(array_keys($meanings), [], [
+            ['category' => 'Мясо говядина', 'change' => -900, 'percent' => -6],
+            ['category' => 'Колы', 'change' => -500, 'percent' => -15],
+            ['category' => 'Яйца сюрприз', 'change' => -100, 'percent' => -64],
+        ], 0.1, false);
+
+        $this->assertStringContainsString('Мясо говядина', (string) TopicCheck::contradiction('какие категории упали сильнее всего', 'Сильнее всего упали яйца сюрприз.', $ranking, $meanings));
+        $this->assertNull(TopicCheck::contradiction('какие категории упали сильнее всего', 'Сильнее всего упало мясо.', $ranking, $meanings));
     }
 }

@@ -18,6 +18,40 @@ final class SqlClauses
 {
     private const WHERE_END = ['group', 'order', 'having', 'qualify', 'limit', 'union', 'settings', 'format'];
 
+    /**
+     * `max(days_without_sales)` по товару — это самое простаивающее место, а не товар, который продаётся в других.
+     * Возвращает запрос с `min`; null — исправлять нечего (группировка по магазинам или нет товара).
+     */
+    public static function idleByPlaceMaximum(string $sql): ?string
+    {
+        $maximum = '/\bmax\s*\(\s*((?:\w+\.)?days_without_sales)\s*\)/i';
+        $inGroup = '/\bGROUP\s+BY\b(?:(?!\b(?:ORDER|HAVING|LIMIT|QUALIFY|UNION|WINDOW)\b)[^()])*?\b(?:store|store_number|warehouse)\b/is';
+
+        if (preg_match($maximum, $sql) !== 1 || preg_match('/\b(?:sku|product_name)\b/i', $sql) !== 1
+            || preg_match('/\bGROUP\s+BY\b/i', $sql) !== 1 || preg_match($inGroup, $sql) === 1) {
+            return null;
+        }
+
+        return preg_replace($maximum, 'min($1)', $sql);
+    }
+
+    /**
+     * Прошлый период взят через lag по текстовой подписи: порядок алфавитный («Декабрь» раньше «Ноябрь»),
+     * и изменение выходит задом наперёд.
+     */
+    public static function lagsOverTextLabel(string $sql): bool
+    {
+        preg_match_all('/\b(?:lagInFrame|leadInFrame|neighbor)\b[^;]*?\bOVER\s*\(\s*(?:PARTITION\s+BY\s+[\w.]+\s+)?ORDER\s+BY\s+(?:\w+\.)?(\w+)/is', $sql, $found);
+
+        foreach ($found[1] as $column) {
+            if (preg_match('/\'\p{L}[^\']*\'\s*(?:\)|\bEND)\s*AS\s+'.preg_quote($column, '/').'\b/iu', $sql) === 1) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static function ranksDifferentUnitsTogether(string $sql): bool
     {
         $parsed = self::parse($sql);

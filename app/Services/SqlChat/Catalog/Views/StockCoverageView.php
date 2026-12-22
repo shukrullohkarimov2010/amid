@@ -30,6 +30,7 @@ final class StockCoverageView extends ViewSpec
             .'Запас в днях = доступное количество / среднесуточные продажи за последние 30 полных дней. '
             .'Дефицит: is_shortage = 1 (товар продавался, сейчас закончился или запаса меньше чем на '.InventoryAnalyticsTool::STOCKOUT_DAYS_THRESHOLD.' дней). '
             .'Неликвид N дней: available_real > 0 AND days_without_sales >= N. Без спроса days_of_supply = NULL, это отдельная группа от избытка в днях. '
+            .'Склады не продают: у строки склада дни без продаж идут от продажи артикула в любом магазине. По товару в целом — min(days_without_sales). '
             .'Указывай базу расчёта. Вопрос о другом периоде спроса требует отдельного расчёта.';
     }
 
@@ -91,7 +92,7 @@ final class StockCoverageView extends ViewSpec
                sales_end AS sales_through, st.available AS available_real, st.stock_value AS value_at_cost,
                if(sales_start <= sales_end - 29, ifNull(sl.sold, 0) / 30, NULL) AS daily_sales,
                if(daily_sales > 0, st.available / daily_sales, NULL) AS days_of_supply,
-               dateDiff('day', ifNull(sl.last_sale, sales_start - 1), sales_end) AS days_without_sales,
+               dateDiff('day', ifNull(if({$number} IS NULL, nw.last_sale, sl.last_sale), sales_start - 1), sales_end) AS days_without_sales,
                toUInt8(ifNull(days_of_supply < {$threshold}, 0)) AS is_shortage
         FROM (
             SELECT t.warehouse, t.sku, any(t.product_name) AS item, any(t.category) AS grp, max(t.period) AS snapshot,
@@ -105,6 +106,11 @@ final class StockCoverageView extends ViewSpec
             FROM {$sales} AS t WHERE {$where} AND t.date <= sales_end AND t.quantity > 0
             GROUP BY t.warehouse, t.sku
         ) AS sl ON st.warehouse = sl.warehouse AND st.sku = sl.sku
+        LEFT JOIN (
+            SELECT t.sku, maxOrNull(t.date) AS last_sale
+            FROM {$sales} AS t WHERE {$where} AND t.date <= sales_end AND t.quantity > 0
+            GROUP BY t.sku
+        ) AS nw ON st.sku = nw.sku
         SQL;
     }
 }

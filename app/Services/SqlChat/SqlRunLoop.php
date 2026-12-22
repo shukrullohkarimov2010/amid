@@ -215,6 +215,11 @@ final class SqlRunLoop
 
             $errors = [];
             $validated = null;
+            // На последней попытке переписывать некому: код сам меняет max на min.
+            $idle = SqlClauses::idleByPlaceMaximum((string) $plan->sql);
+            if ($idle !== null && $final) {
+                $plan = $plan->withSql($idle);
+            }
 
             try {
                 $validated = $this->validator->validate((string) $plan->sql);
@@ -280,6 +285,14 @@ final class SqlRunLoop
 
             if ($errors === [] && ! $final && ($groupError = self::groupSearchError($plan, $request->question)) !== null) {
                 $errors[] = ['kind' => 'group', 'error' => $groupError];
+            }
+
+            if ($errors === [] && ! $final && $idle !== null) {
+                $errors[] = ['kind' => 'idle', 'error' => 'max(days_without_sales) по товару показывает место, где он лежит дольше всего, а не товар: в других магазинах он может продаваться каждый день. Бери min(days_without_sales) и так же назови это в assumptions.'];
+            }
+
+            if ($errors === [] && ! $final && SqlClauses::lagsOverTextLabel((string) $plan->sql)) {
+                $errors[] = ['kind' => 'order', 'error' => 'lag по текстовой подписи периода идёт по алфавиту («Декабрь» раньше «Ноябрь»), и изменение выходит задом наперёд. Посчитай оба периода в одной строке через sumIf и изменение как (новый − старый) / старый.'];
             }
 
             if ($errors === [] && $validated !== null) {
