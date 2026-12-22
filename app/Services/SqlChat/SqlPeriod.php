@@ -155,4 +155,29 @@ final class SqlPeriod
     {
         return (new \DateTimeImmutable($date))->modify(($days >= 0 ? '+' : '').$days.' days')->format('Y-m-d');
     }
+
+    /**
+     * «1–22 декабря» в тексте модели, когда данные есть по 10 декабря, читается как посчитанный период. Конец такого
+     * диапазона в последнем месяце данных заменяется на последний день; другие даты не трогаются.
+     */
+    public static function clampDays(string $text, ?string $last): string
+    {
+        if ($last === null || preg_match('/^(\d{4})-(\d{2})-(\d{2})/', $last, $end) !== 1) {
+            return $text;
+        }
+
+        $months = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
+        $pattern = '/(?<![\d.])(\d{1,2}\s*[–—-]\s*|с\s+\d{1,2}\s+по\s+|по\s+)(\d{1,2})(\s+('.implode('|', $months).')(?:\s+(\d{4}))?)/iu';
+
+        return (string) preg_replace_callback($pattern, static function (array $match) use ($months, $end): string {
+            $month = array_search(mb_strtolower($match[4]), $months, true) + 1;
+            $year = isset($match[5]) && $match[5] !== '' ? (int) $match[5] : (int) $end[1];
+
+            if ($year !== (int) $end[1] || $month !== (int) $end[2] || (int) $match[2] <= (int) $end[3]) {
+                return $match[0];
+            }
+
+            return $match[1].(int) $end[3].$match[3];
+        }, $text);
+    }
 }

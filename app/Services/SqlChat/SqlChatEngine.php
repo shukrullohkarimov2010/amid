@@ -64,6 +64,18 @@ final class SqlChatEngine
             throw SqlAccessDeniedException::noAnalytics();
         }
         $scope = AccessScope::forUser($question->user);
+        $topic = AbsentTopics::find($question->text);
+        if ($topic !== null) {
+            $absent = AbsentTopics::answer($topic, $question->language);
+
+            return new SqlOutcome(
+                SqlOutcome::DIALOGUE,
+                $absent['text'],
+                AnswerStatus::DataGap,
+                clarification: ['question' => $absent['text'], 'options' => [$absent['offer']]],
+                extra: ['engine' => 'sql', 'absent_topic' => $topic],
+            );
+        }
         $supplierLimit = $this->suppliers->requestedLimit($question);
         if ($supplierLimit !== null) {
             yield ['id' => 'fetch', 'title' => 'Проверяю справочник поставщиков', 'status' => 'running'];

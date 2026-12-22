@@ -53,7 +53,7 @@ final class FilterProbes
         }
 
         $others = count($validated->views) === 1 && $parsed['from'] === $validated->views[0]
-            ? [$this->composition($plan, $parsed['from'], $scope, $language), $this->units($plan, $validated, $parsed['from'], $scope, $language)]
+            ? [$this->composition($plan, $parsed['from'], $scope, $language), $this->bundles($plan, $parsed['from'], $scope, $language), $this->units($plan, $validated, $parsed['from'], $scope, $language)]
             : [];
 
         // Охват магазинов считается и при соединении со справочником товаров, остальные зонды — только по одному представлению.
@@ -136,6 +136,36 @@ final class FilterProbes
         return $stores === 1
             ? __('Продавалось только в одном магазине: :store. Чеков: :receipts.', ['store' => $names, 'receipts' => $receipts], $language)
             : __('Продавалось всего в :count магазинах: :list. Чеков: :receipts.', ['count' => $stores, 'list' => $names, 'receipts' => $receipts], $language);
+    }
+
+    /**
+     * Отбор по названию захватывает акционные наборы («Акция Coca-Cola 1,5л +Фанта 1,5л»): набор считается одной
+     * штукой, и без этой строки число читается как количество самого товара.
+     */
+    private function bundles(SqlPlan $plan, string $view, ?AccessScope $scope, string $language): ?string
+    {
+        $where = SqlClauses::whereText((string) $plan->sql);
+
+        if ($where === null || ! in_array('product_name', $this->catalog->columnsOf($view), true) || NameFilters::substringConditions((string) $plan->sql) === []) {
+            return null;
+        }
+
+        try {
+            $rows = $this->executor->run($this->validator->validate(
+                "SELECT product_name AS probe_bundle, count() AS probe_lines, count() OVER () AS bundle_count FROM {$view} WHERE ({$where}) AND (startsWith(product_name, 'Акция') OR position(product_name, '+') > 0) GROUP BY probe_bundle ORDER BY probe_lines DESC, probe_bundle LIMIT 3"
+            ), $scope)->rows;
+        } catch (\Throwable) {
+            return null;
+        }
+
+        if ($rows === []) {
+            return null;
+        }
+
+        return __('В отбор по названию вошли акционные наборы из нескольких товаров (:count), например: :list. Каждый набор посчитан как одна позиция.', [
+            'count' => (int) ($rows[0]['bundle_count'] ?? count($rows)),
+            'list' => implode('; ', array_map(static fn (array $row): string => '«'.$row['probe_bundle'].'»', $rows)),
+        ], $language);
     }
 
     /**

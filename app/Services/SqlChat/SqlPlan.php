@@ -52,6 +52,21 @@ final readonly class SqlPlan
         public ?array $selection = null,
     ) {}
 
+    /**
+     * Тексты модели не называют дни позже последнего дня данных.
+     */
+    public function clampedTo(?string $last): self
+    {
+        $clamp = static fn (string $text): string => SqlPeriod::clampDays($text, $last);
+
+        return $this->copy([
+            'interpretation' => $clamp($this->interpretation),
+            'lead' => $this->lead === null ? null : $clamp($this->lead),
+            'assumptions' => array_map($clamp, $this->assumptions),
+            'comparison' => $this->comparison === null ? null : ['base' => $clamp($this->comparison['base']), 'current' => $clamp($this->comparison['current'])],
+        ]);
+    }
+
     public function withPeriod(?array $period): self
     {
         return $this->copy(['period' => $period]);
