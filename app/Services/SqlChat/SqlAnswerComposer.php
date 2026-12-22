@@ -34,6 +34,9 @@ final class SqlAnswerComposer
     /** Таблица не длиннее этого числа строк называется в тексте целиком. */
     private const SHORT_TABLE = 10;
 
+    /** Несколько рейтингов в одной таблице («по бананам, молоку и хлебу») показываются целиком до этого числа строк. */
+    private const GROUPED_ROWS = 60;
+
     /** Сколько строк результата сохраняется в вызове (для проверки чисел и виджетов). */
     private const STORED_ROWS = 200;
 
@@ -169,6 +172,7 @@ final class SqlAnswerComposer
             $forecast === null ? $this->rowNote($run, $result, $language) : null,
             $comparison,
             ...$run->notes,
+            $this->reversalNote($run, $result, $all, $language),
             ...$weekNotes,
             $this->factsOf($run) === [] ? null : __('Что показала проверка данных:', [], $language)."\n".implode("\n", array_map(static fn (string $fact): string => '- '.$fact, $this->factsOf($run))),
             $partialDay,
@@ -182,6 +186,31 @@ final class SqlAnswerComposer
             modelText: $prose !== null || $summary !== null,
             caveats: $caveats,
         );
+    }
+
+    /**
+     * Отрицательная сумма закупки без объяснения читается как ошибка расчёта, а это проведённые возвраты и сторно.
+     *
+     * @param  array<string, ColumnMeaning>  $meanings
+     */
+    private function reversalNote(SqlRun $run, SqlResult $result, array $meanings, string $language): ?string
+    {
+        if (! in_array('purchases', $run->validated->views ?? [], true)) {
+            return null;
+        }
+
+        $money = array_keys(array_filter($meanings, static fn (ColumnMeaning $meaning): bool => $meaning->kind === ColumnMeaning::MONEY
+            && preg_match('/margin|profit|change|diff|delta|марж|прибыл|изменени|разниц/iu', $meaning->name.' '.$meaning->title) !== 1));
+
+        foreach ($result->rows as $row) {
+            foreach ($money as $name) {
+                if (is_numeric($row[$name] ?? null) && (float) $row[$name] < 0) {
+                    return __('В закупках есть отрицательные записи (возврат поставщику или сторно): они вычтены из сумм, поэтому итог может быть отрицательным.', [], $language);
+                }
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -762,6 +791,10 @@ PROMPT;
             $system .= "\n9. Таблицу приложение покажет само сразу после твоего текста: строки не перечисляй. Дай только прямой ответ на вопрос в одном-трёх предложениях: да или нет, кто первый, какой итог. Чего в показанных строках не видно, не утверждай; о самом маленьком и самом большом говори, только если таблица отсортирована по этому показателю.";
         }
 
+        if (self::isGrouped($result)) {
+            $system .= "\nСтроки таблицы разбиты на группы по первому столбцу: ответь по КАЖДОЙ группе отдельно (по одному предложению), ни одну не пропускай.";
+        }
+
         if (TopicCheck::wantsAdvice($question)) {
             $system .= "\nСоветы. Вопрос касается проблемы или действий: после ответа (и после короткого ответа из правила 9) добавь строку «Что можно сделать:» и 1–3 коротких совета списком с «-», без номеров. Только по теме вопроса и о товарах, категориях или магазинах из таблицы, без новых чисел. Причину, которую таблица не доказывает, не утверждай — напиши, что проверить.";
         }
@@ -929,8 +962,34 @@ PROMPT;
     {
         $total = max(count($result->rows), $run->totalRows ?? 0);
         $whole = (int) config('chat.sql.table_rows', 25);
+        // Обрезка по первым строкам оставила бы только первую группу, а спрошено про каждую.
+        $whole = self::isGrouped($result) ? max($whole, self::GROUPED_ROWS) : $whole;
 
         return ! $result->truncated && $total <= $whole ? $total : self::RETELLING_ROWS;
+    }
+
+    /**
+     * Строки идут блоками по первому столбцу (2–8 блоков по три строки и больше): это несколько списков в одной таблице.
+     */
+    private static function isGrouped(SqlResult $result): bool
+    {
+        $column = $result->columns[0] ?? null;
+        $values = $column === null ? [] : array_map(static fn (array $row): mixed => $row[$column] ?? null, $result->rows);
+
+        if ($values === [] || array_filter($values, static fn (mixed $value): bool => ! is_string($value) || $value === '' || is_numeric($value)) !== []) {
+            return false;
+        }
+
+        $distinct = count(array_unique($values));
+        $blocks = 0;
+        $previous = null;
+
+        foreach ($values as $value) {
+            $blocks += $value === $previous ? 0 : 1;
+            $previous = $value;
+        }
+
+        return $distinct >= 2 && $distinct <= 8 && $blocks === $distinct && count($values) >= 3 * $distinct;
     }
 
     private static function heading(ColumnMeaning $meaning): string

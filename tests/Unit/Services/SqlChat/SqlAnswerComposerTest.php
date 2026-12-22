@@ -45,7 +45,7 @@ final class SqlAnswerComposerTest extends TestCase
     /**
      * @param  array<string, mixed>  $plan
      */
-    private function makeRun(SqlResult $result, array $plan = [], array $diagnostics = [], array $viewColumns = ['sales' => ['revenue', 'date']]): SqlRun
+    private function makeRun(SqlResult $result, array $plan = [], array $diagnostics = [], array $viewColumns = ['sales' => ['revenue', 'date']], array $views = ['sales']): SqlRun
     {
         $plan += [
             'interpretation' => 'Выручка сети за ноябрь 2026.',
@@ -57,7 +57,7 @@ final class SqlAnswerComposerTest extends TestCase
 
         return new SqlRun(
             new SqlPlan($plan['interpretation'], $plan['sql'], $plan['period'], $plan['filters'], $plan['assumptions'] ?? [], $plan['resultColumns'], null, null),
-            new ValidatedSql($plan['sql'].' LIMIT 200', ['sales'], $viewColumns, 200),
+            new ValidatedSql($plan['sql'].' LIMIT 200', $views, $viewColumns, 200),
             $result,
             $diagnostics,
         );
@@ -121,6 +121,43 @@ final class SqlAnswerComposerTest extends TestCase
 
         $this->assertStringContainsString('Изменение к предыдущему месяцу: ноябрь — +25,0%.', $answer->content);
         $this->assertTrue($answer->modelText, 'проценты из этой строки модель вправе повторить');
+    }
+
+    public function test_every_list_of_a_grouped_ranking_is_shown(): void
+    {
+        $rows = [];
+
+        foreach (['Бананы', 'Молоко', 'Хлеб'] as $anchor) {
+            foreach (range(1, 10) as $place) {
+                $rows[] = ['anchor' => $anchor, 'item' => $anchor.' пара '.$place, 'receipts' => 100 - $place];
+            }
+        }
+
+        $run = $this->makeRun(new SqlResult(['anchor', 'item', 'receipts'], ['String', 'String', 'UInt64'], $rows, 0.1, false), ['resultColumns' => [
+            ['name' => 'anchor', 'title' => 'Первый товар', 'kind' => 'label'],
+            ['name' => 'item', 'title' => 'Покупают вместе', 'kind' => 'label'],
+            ['name' => 'receipts', 'title' => 'Общих чеков', 'kind' => 'count'],
+        ]]);
+
+        $answer = $this->compose(new ScriptedLlm, $run, 'что покупают вместе с бананами, молоком и хлебом');
+
+        $this->assertStringContainsString('Молоко пара 10', $answer->content);
+        $this->assertStringContainsString('Хлеб пара 10', $answer->content);
+        $this->assertStringNotContainsString('Показано строк', $answer->content);
+    }
+
+    public function test_a_negative_purchase_total_is_explained(): void
+    {
+        $plan = ['resultColumns' => [['name' => 'amount', 'title' => 'Всего закуплено', 'kind' => 'money']]];
+        $columns = ['purchases' => ['amount', 'date']];
+        $negative = new SqlResult(['amount'], ['Float64'], [['amount' => '-31856.95']], 0.1, false);
+        $positive = new SqlResult(['amount'], ['Float64'], [['amount' => '31856.95']], 0.1, false);
+
+        $explained = $this->compose(new ScriptedLlm, $this->makeRun($negative, $plan, viewColumns: $columns, views: ['purchases']), 'сколько закупили');
+        $plain = $this->compose(new ScriptedLlm, $this->makeRun($positive, $plan, viewColumns: $columns, views: ['purchases']), 'сколько закупили');
+
+        $this->assertStringContainsString('возврат поставщику или сторно', $explained->content);
+        $this->assertStringNotContainsString('возврат поставщику или сторно', $plain->content);
     }
 
     public function test_the_text_of_the_model_is_kept_when_its_numbers_come_from_the_table(): void
