@@ -42,6 +42,23 @@ class NumericProvenanceCheckerTest extends TestCase
         $this->assertSame(['142,156'], $this->checker->findUnsourced('Остаток 142,156 кг', $this->toolCalls(['weight' => 312.5])));
     }
 
+    /**
+     * Живой случай: «какие товары закончились или закончатся» — остатки весовых товаров
+     * стоят в таблице без «кг» рядом, и «118,782» читалось как сто восемнадцать тысяч.
+     * Ответ целиком уходил в «Верификация данных не пройдена».
+     */
+    public function test_a_three_decimal_weight_in_a_russian_table_is_not_taken_for_thousands(): void
+    {
+        $calls = $this->toolCalls(['rows' => [['name' => 'Мука', 'stock' => '118.782'], ['name' => 'Сахар', 'stock' => '353.834']]]);
+
+        $this->assertSame([], $this->checker->findUnsourced("| Товар | Остаток |\n|---|---|\n| Мука | 118,782 |\n| Сахар | 353,834 |", $calls));
+        $this->assertSame([], $this->checker->findUnsourced('Мука: остаток 118,782, закончится раньше сахара.', $calls));
+        // Выдуманный вес по-прежнему ловится.
+        $this->assertSame(['219,005'], $this->checker->findUnsourced('Мука: остаток 219,005.', $calls));
+        // В английском тексте запятая разделяет разряды.
+        $this->assertSame(['118,782'], $this->checker->findUnsourced('Flour stock: 118,782.', $calls));
+    }
+
     public function test_it_flags_a_number_that_never_appeared_in_the_data(): void
     {
         $toolCalls = $this->toolCalls([

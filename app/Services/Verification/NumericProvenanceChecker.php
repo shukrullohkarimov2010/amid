@@ -61,8 +61,8 @@ final class NumericProvenanceChecker
 
         $unsourced = [];
 
-        foreach ($this->materialNumbers($response) as $literal => $value) {
-            if (! $this->isSupported($value, $allowed)) {
+        foreach ($this->materialNumbers($response) as $literal => $readings) {
+            if (! $this->isAnySupported($readings, $allowed)) {
                 // Приведение обязательно: PHP превращает числовой строковый
                 // ключ вроде «20» в int, и наружу утёк бы смешанный тип.
                 $unsourced[] = (string) $literal;
@@ -151,8 +151,8 @@ final class NumericProvenanceChecker
 
         $stated = [];
 
-        foreach ($this->materialNumbers($response) as $literal => $value) {
-            if (! $this->isSupported($value, $fromQuery)) {
+        foreach ($this->materialNumbers($response) as $literal => $readings) {
+            if (! $this->isAnySupported($readings, $fromQuery)) {
                 $stated[] = (string) $literal;
             }
         }
@@ -265,11 +265,15 @@ final class NumericProvenanceChecker
     /**
      * Извлечь из ответа числа, за которые агент отвечает содержательно.
      *
-     * @return array<string, float> литерал => значение
+     * У записи вида «118,782» два прочтения: разряды и (в русском тексте) дробь — вес до
+     * грамма в таблице остатков стоит без «кг» рядом. Достаточно, чтобы в данных было одно.
+     *
+     * @return array<string, list<float>> литерал => прочтения
      */
     private function materialNumbers(string $response): array
     {
         $masked = $this->maskStructuralPatterns($response);
+        $russian = preg_match('/\p{Cyrillic}/u', $response) === 1;
 
         // Шаблон общий с AnswerExtractor. Здесь стояла его копия, и она
         // отстала: извлечение уже перестало принимать артикул ALCO-00699
@@ -294,11 +298,31 @@ final class NumericProvenanceChecker
             }
 
             if ($this->isMaterial($literal, $value, $trailing)) {
-                $numbers[$literal] = $value * $this->magnitudeAfter($trailing);
+                $magnitude = $this->magnitudeAfter($trailing);
+                $numbers[$literal] = [$value * $magnitude];
+
+                if ($russian && preg_match('/^\d{1,3},\d{3}$/D', $literal) === 1) {
+                    $numbers[$literal][] = (float) str_replace(',', '.', $literal) * $magnitude;
+                }
             }
         }
 
         return $numbers;
+    }
+
+    /**
+     * @param  list<float>  $readings
+     * @param  list<float>  $allowed
+     */
+    private function isAnySupported(array $readings, array $allowed): bool
+    {
+        foreach ($readings as $value) {
+            if ($this->isSupported($value, $allowed)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
