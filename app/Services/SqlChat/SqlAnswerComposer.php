@@ -122,6 +122,10 @@ final class SqlAnswerComposer
         if ($sum !== null) {
             $totalLines[] = $sum;
         }
+        $growth = $this->growthLine($question, $run, $result, $meanings, $window, $language);
+        if ($growth !== null) {
+            $totalLines[] = $growth;
+        }
         $partialDay = $this->partialDayNote($run, $window, $language);
         $empty = $result->isEmpty();
         $zero = ! $empty && SqlRunLoop::isZero($result);
@@ -505,7 +509,18 @@ final class SqlAnswerComposer
             return $text;
         }
 
-        $text = TopicCheck::withoutPreamble($text);
+        $limited = self::limitedTo($run, $result) !== null;
+        $tidy = static function (string $raw) use ($limited, $result, $meanings): ?string {
+            $clean = TopicCheck::withoutPreamble($raw);
+            $clean = $limited ? TopicCheck::withoutOutsideExtremes($clean, $result, $meanings) : $clean;
+
+            return $clean === '' ? null : $clean;
+        };
+        $text = $tidy($text);
+
+        if ($text === null) {
+            return null;
+        }
         $false = TopicCheck::contradiction($question, $text, $result, $meanings);
         $problem = $false ?? (TopicCheck::answers($question, $text, $result, $meanings) ? null
             : 'Первое предложение не отвечает на вопрос: начни с прямого ответа — да или нет, название или число из таблицы.');
@@ -519,7 +534,7 @@ final class SqlAnswerComposer
             ['role' => 'assistant', 'content' => $text],
             ['role' => 'user', 'content' => $problem.' Перепиши ответ по тем же правилам.'],
         ], $question, $numbersFrom, $totals, $run, $result, $meanings, $known, $language, $toolCall, $summary);
-        $again = $again === null ? null : TopicCheck::withoutPreamble($again);
+        $again = $again === null ? null : $tidy($again);
 
         if ($again !== null && TopicCheck::answers($question, $again, $result, $meanings) && TopicCheck::contradiction($question, $again, $result, $meanings) === null) {
             return $again;
@@ -527,6 +542,52 @@ final class SqlAnswerComposer
 
         // Неверное утверждение не показывается вовсе (будет таблица); неудачное начало — терпимо, числа проверены.
         return $false === null ? $text : null;
+    }
+
+    /**
+     * Сколько строк оставил LIMIT самого запроса; null — в результате всё, что есть.
+     */
+    private static function limitedTo(SqlRun $run, SqlResult $result): ?int
+    {
+        $rows = count($result->rows);
+
+        if (($run->totalRows ?? 0) > $rows) {
+            return $rows;
+        }
+
+        return preg_match('/\bLIMIT\s+(\d+)\s*;?\s*$/i', (string) $run->plan->sql, $limit) === 1 && $rows >= (int) $limit[1] && $rows > 1 ? $rows : null;
+    }
+
+    /**
+     * Проценты изменения по месяцам, когда спросили о росте, а запрос их не посчитал.
+     *
+     * @param  array<string, ColumnMeaning>  $meanings
+     * @param  array{last: string|null, last_complete: bool}  $window
+     */
+    private function growthLine(string $question, SqlRun $run, SqlResult $result, array $meanings, array $window, string $language): ?string
+    {
+        $from = max($run->plan->period['start'] ?? '0000-00-00', $this->firstDate($run) ?? '0000-00-00');
+        $to = min($run->plan->period['end'] ?? '9999-12-31', $window['last'] ?? '9999-12-31');
+
+        if (! $window['last_complete'] && $to === $window['last']) {
+            $to = SqlPeriod::shift($to, -1);
+        }
+
+        return MonthlyGrowth::line($question, $result, $meanings, $from, $to, $language);
+    }
+
+    /**
+     * Допущения для читателя: рассуждения модели о запросе и имена колонок ему ничего не говорят.
+     *
+     * @param  list<string>  $assumptions
+     * @return list<string>
+     */
+    private static function readerAssumptions(array $assumptions): array
+    {
+        $items = array_map(static fn (string $item): string => rtrim(trim((string) preg_replace('/\s*\((?:[a-z]+_)+[a-z]+\)/iu', '', $item)), '. '), $assumptions);
+
+        return array_values(array_filter($items, static fn (string $item): bool => $item !== ''
+            && preg_match('/\bSQL\b|\bperiod\b|\bdate\s*[<>]|(?<![\p{L}\d])[a-z]+_[a-z_]+/iu', $item) !== 1));
     }
 
     /**
@@ -727,6 +788,7 @@ PROMPT;
 
         $shown = count($rows);
         $total = max(count($result->rows), $run->totalRows ?? 0);
+        $limited = self::limitedTo($run, $result);
         $period = $run->plan->period === null ? 'период не ограничен (за всё время)' : SqlValueFormat::rangeText($run->plan->period['start'], $run->plan->period['end'], $language);
 
         if ($lead !== []) {
@@ -741,6 +803,7 @@ PROMPT;
             ."\n"
             ."Колонки:\n- ".implode("\n- ", $columns)."\n\n"
             ."Всего строк в результате: {$total}. Количества в тексте («N позиций», «из N магазинов») бери только из этого числа и из колонок таблицы; строки таблицы сам не пересчитывай.\n"
+            .($limited === null ? '' : "Это только первые {$limited} строк по сортировке запроса, а не все: по другим столбцам крайние значения могут быть вне списка — про них пиши «среди этих {$limited}», а не «всех».\n")
             ."Таблица (показано строк {$shown} из {$total}".($total > $shown ? ', остальные не показаны' : '')."):\n"
             .implode(' | ', array_keys($meanings))."\n".implode("\n", $rows);
 
@@ -916,11 +979,12 @@ PROMPT;
             $periodText .= ' ('.__('данные по :date', ['date' => SqlValueFormat::humanDate($window['last'], $language)], $language).')';
         }
 
+        $assumptions = self::readerAssumptions($plan->assumptions);
         $appendix = __('**Как получено.**', [], $language).' '.rtrim($plan->interpretation, '. ').'. '
             .__('Представления: :views.', ['views' => implode(', ', $titles)], $language).' '
             .__('Период: :period.', ['period' => $periodText], $language).' '
             .($filters === [] ? __('Отбор: нет.', [], $language) : __('Отбор: :filters.', ['filters' => implode('; ', $filters)], $language))
-            .($plan->assumptions === [] ? '' : ' '.__('Допущения: :items.', ['items' => implode('; ', array_map(static fn (string $item): string => rtrim($item, '. '), $plan->assumptions))], $language))
+            .($assumptions === [] ? '' : ' '.__('Допущения: :items.', ['items' => implode('; ', $assumptions)], $language))
             .($background === [] ? '' : ' '.__('Примечания: :items', ['items' => implode(' ', $background)], $language))
             ."\n\n```sqlquery\n".($validated->sql ?? $plan->sql)."\n```";
 

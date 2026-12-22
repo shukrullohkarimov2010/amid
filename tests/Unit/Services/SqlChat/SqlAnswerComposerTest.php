@@ -95,6 +95,34 @@ final class SqlAnswerComposerTest extends TestCase
         $this->assertSame($result->rows, $answer->toolCall->result['data']['rows']);
     }
 
+    public function test_the_reader_is_not_shown_the_models_notes_about_the_query(): void
+    {
+        $run = $this->makeRun($this->oneNumber(), ['assumptions' => [
+            'Количество только в штуках (quantity_pcs)',
+            'в SQL правая граница строгая (date < 2026-12-01)',
+            'Наборы не включены',
+        ]]);
+
+        $appendix = $this->compose(new ScriptedLlm, $run)->toolCall->result['data']['answer_appendix'];
+
+        $this->assertStringContainsString('Допущения: Количество только в штуках; Наборы не включены.', $appendix);
+    }
+
+    public function test_a_growth_question_gets_percentages_counted_by_code(): void
+    {
+        $result = new SqlResult(['month', 'revenue'], ['Date', 'Float64'], [['month' => '2026-10-01', 'revenue' => 100], ['month' => '2026-11-01', 'revenue' => 125]], 0.1, false);
+        $run = $this->makeRun($result, [
+            'sql' => "SELECT toStartOfMonth(date) AS month, sum(revenue) AS revenue FROM sales WHERE date >= '2026-10-01' AND date < '2026-12-01' GROUP BY month",
+            'period' => ['start' => '2026-10-01', 'end' => '2026-11-30', 'named' => null],
+            'resultColumns' => [['name' => 'month', 'title' => 'Месяц', 'kind' => 'date'], ['name' => 'revenue', 'title' => 'Выручка', 'source' => 'sales.revenue', 'kind' => 'money']],
+        ]);
+
+        $answer = $this->compose(new ScriptedLlm(['Выручка выросла: в ноябре на +25,0% к октябрю.']), $run, 'какой рост выручки за октябрь и ноябрь');
+
+        $this->assertStringContainsString('Изменение к предыдущему месяцу: ноябрь — +25,0%.', $answer->content);
+        $this->assertTrue($answer->modelText, 'проценты из этой строки модель вправе повторить');
+    }
+
     public function test_the_text_of_the_model_is_kept_when_its_numbers_come_from_the_table(): void
     {
         $llm = new ScriptedLlm(['Выручка сети за ноябрь составила 12 345 678,90 сомони.']);

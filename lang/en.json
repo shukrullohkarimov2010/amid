@@ -344,5 +344,8 @@
     "«:month» — неполный месяц (данные с :first по :last), поэтому его суммы нельзя напрямую сравнивать с полным месяцем.": "\":month\" is an incomplete month (data from :first to :last), so its totals cannot be compared directly with a full month.",
     "Примечания: :items": "Notes: :items",
     "Категории отобраны по словам в названии; крупнейшие из них: :items.": "Categories were selected by words in their names; the largest of them: :items.",
-    "Категории отобраны по словам в названии: :items.": "Categories were selected by words in their names: :items."
+    "Категории отобраны по словам в названии: :items.": "Categories were selected by words in their names: :items.",
+    "Изменение к предыдущему месяцу: :items.": "Change from the previous month: :items.",
+    "За весь отрезок (:first → :last): :percent.": "Over the whole span (:first → :last): :percent.",
+    ":month — :percent": ":month — :percent"
 }

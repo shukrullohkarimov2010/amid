@@ -118,6 +118,46 @@ final class TopicCheck
         return false;
     }
 
+    /**
+     * Список обрезан по одному показателю, а «больше всех» сказано по другому: за пределами списка значение может быть
+     * больше, и такое предложение убирается. Оговорка «среди этих …» делает его верным.
+     *
+     * @param  array<string, ColumnMeaning>  $meanings
+     */
+    public static function withoutOutsideExtremes(string $text, SqlResult $result, array $meanings): string
+    {
+        $others = [
+            '(?:в\s+процентах|по\s+процент\p{L}*|процентн\p{L}+)' => [ColumnMeaning::PERCENT],
+            '(?:в\s+штуках|по\s+количеству|по\s+числу)' => [ColumnMeaning::QUANTITY, ColumnMeaning::COUNT],
+        ];
+        $unsorted = array_keys(array_filter($others, static fn (array $kinds): bool => ! self::isRanked(
+            $result,
+            array_filter($meanings, static fn (ColumnMeaning $meaning): bool => in_array($meaning->kind, $kinds, true)),
+        )));
+
+        if ($unsorted === []) {
+            return $text;
+        }
+
+        $measure = '/'.implode('|', $unsorted).'/iu';
+        $extreme = '/(?:крупнее|сильнее|больше|выше|быстрее|меньше|ниже|хуже)\s+(?:всех|всего)|(?<![\p{L}])сам(?:ый|ая|ое|ые|ую|ой)(?![\p{L}])|максимальн|минимальн|наибольш|наименьш/iu';
+        $bounded = '/среди|из\s+(?:них|этих|показанн|списка)|в\s+(?:этом\s+)?списке/iu';
+        $lines = [];
+
+        foreach (explode("\n", $text) as $line) {
+            $sentences = preg_split('/(?<=[.!?])\s+(?=[\p{Lu}«*])/u', $line) ?: [$line];
+            $kept = array_filter($sentences, static fn (string $sentence): bool => preg_match($measure, $sentence) !== 1
+                || preg_match($extreme, $sentence) !== 1 || preg_match($bounded, $sentence) === 1);
+
+            if ($kept !== [] || trim($line) === '') {
+                $lines[] = implode(' ', $kept);
+            }
+        }
+
+        // Заголовок советов без самих советов не остаётся.
+        return trim((string) preg_replace(['/Что можно сделать:\s*$/u', '/\n{3,}/'], ['', "\n\n"], trim(implode("\n", $lines))));
+    }
+
     public static function withoutPreamble(string $text): string
     {
         $rest = $text;
