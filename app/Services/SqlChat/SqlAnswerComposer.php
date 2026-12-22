@@ -101,7 +101,8 @@ final class SqlAnswerComposer
         // Общий итог, повторённый в каждой строке, называется один раз и не занимает колонку таблицы.
         $repeated = array_intersect_key($meanings, SqlClauses::constantTotals($validated->sql, $result));
         if ($repeated !== []) {
-            array_unshift($leads, '**'.implode('; ', array_map(static fn (ColumnMeaning $column): string => $column->title.' — '.SqlValueFormat::display($result->rows[0][$column->name] ?? null, $column, $language), $repeated)).'.**');
+            $totals = array_values(array_map(static fn (ColumnMeaning $column): string => $column->title.' — '.SqlValueFormat::display($result->rows[0][$column->name] ?? null, $column, $language), $repeated));
+            array_unshift($leads, count($totals) > 3 ? '- '.implode("\n- ", $totals) : '**'.implode('; ', $totals).'.**');
         }
         // Встаёт перед частными итогами: сначала «всего», потом «из них».
         $total = $result->matchesTotal();
@@ -127,10 +128,12 @@ final class SqlAnswerComposer
         }
         $meanings = array_diff_key($meanings, $repeated);
         $useTable = $hasTotal || $empty || $zero || $unknownTotal || $weekNotes !== [] || count($result->rows) > min(self::RETELLING_ROWS, max(1, (int) config('chat.sql.composer_rows', 50)));
-        $prose = $useTable || $forecast !== null ? null : $this->prose($question, $run, $result, $meanings, $language, $toolCall, $leads !== []);
+        // Модели сообщают, что итог уже показан: иначе она пишет «общей суммы в результате нет».
+        $asked = $sum === null ? $question : $question.' (Итог по списку приложение уже показало перед твоим текстом: не говори, что его нет, и сам не складывай.)';
+        $prose = $useTable || $forecast !== null ? null : $this->prose($asked, $run, $result, $meanings, $language, $toolCall, $leads !== []);
         $retold = $forecast?->text ?? ($prose === null ? $this->retelling($run, $result, $meanings, $language, $empty, $zero) : null);
         $summary = $retold !== null && $forecast === null && ! $empty && ! $zero && $weekNotes === [] && count($result->rows) > self::RETELLING_ROWS && config('chat.sql.summary', true)
-            ? $this->prose($question, $run, $result, $meanings, $language, $toolCall, $leads !== [], summary: true)
+            ? $this->prose($asked, $run, $result, $meanings, $language, $toolCall, $leads !== [], summary: true)
             : null;
         $comparison = $run->plan->comparison === null || $empty ? null : __('База сравнения — :base; сравнивается :current. Изменение показано относительно базы: рост — со знаком плюс, снижение — со знаком минус.', ['base' => $run->plan->comparison['base'], 'current' => $run->plan->comparison['current']], $language);
 
@@ -278,7 +281,8 @@ final class SqlAnswerComposer
     /**
      * Неполный месяц в ряду по месяцам: сумма за 10 дней против суммы за 30 выглядит обвалом, которого не было.
      *
-     * Неполный месяц называется с числом дней, а когда на месяц приходится одна строка, суммы приводятся к среднему за день.
+     * Код только называет месяц и даты его данных. Средние за день он не считает: по произвольным столбцам запроса
+     * (сумма за первые дни, уже средняя за день) такое деление даёт неверные числа.
      *
      * @param  array<string, ColumnMeaning>  $meanings
      * @param  array{last: string|null, last_complete: bool}  $window
@@ -304,57 +308,24 @@ final class SqlAnswerComposer
         }
 
         $from = max($run->plan->period['start'] ?? '0000-00-00', $this->firstDate($run) ?? '0000-00-00');
-        $last = $window['last'];
-        if ($last !== null && ! $window['last_complete']) {
-            $last = SqlPeriod::shift($last, -1);
-        }
-        $to = min($run->plan->period['end'] ?? '9999-12-31', $last ?? '9999-12-31');
+        $to = min($run->plan->period['end'] ?? '9999-12-31', $window['last'] ?? '9999-12-31');
         $names = [1 => 'январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
-        $days = [];
-        $labels = [];
         $notes = [];
 
         foreach ($months as $month) {
             $start = new \DateTimeImmutable($month);
-            $length = (int) $start->format('t');
+            $monthEnd = $start->format('Y-m-t');
             $first = max($month, $from);
-            $end = min($start->format('Y-m-').$length, $to);
-            $days[$month] = $end < $first ? 0 : (int) (new \DateTimeImmutable($first))->diff(new \DateTimeImmutable($end))->days + 1;
-            $labels[$month] = __($names[(int) $start->format('n')], [], $language).' '.$start->format('Y');
+            $end = min($monthEnd, $to);
+            $unfinished = ! $window['last_complete'] && $end === $window['last'];
 
-            if ($days[$month] < $length) {
-                $notes[] = __('«:month» — неполный месяц (дней с данными: :days из :total), поэтому его суммы нельзя напрямую сравнивать с полным месяцем.', ['month' => $labels[$month], 'days' => $days[$month], 'total' => $length], $language);
+            if ($end >= $first && ($first > $month || $end < $monthEnd || $unfinished)) {
+                $notes[] = __('«:month» — неполный месяц (данные с :first по :last), поэтому его суммы нельзя напрямую сравнивать с полным месяцем.', [
+                    'month' => __($names[(int) $start->format('n')], [], $language).' '.$start->format('Y'),
+                    'first' => SqlValueFormat::humanDate($first, $language),
+                    'last' => SqlValueFormat::humanDate($end, $language),
+                ], $language);
             }
-        }
-
-        // Средние за день считаются, только когда на месяц ровно одна строка и у каждого месяца есть дни с данными.
-        if ($notes === [] || count($result->rows) !== count($months) || in_array(0, $days, true)) {
-            return $notes;
-        }
-
-        $averaged = 0;
-
-        foreach ($meanings as $name => $meaning) {
-            if ($averaged === 2 || ! in_array($meaning->kind, [ColumnMeaning::MONEY, ColumnMeaning::QUANTITY], true)
-                || preg_match('/price|avg|average|per_|_per|percent|share|rate|unit_cost|change|diff|delta/i', $name) === 1) {
-                continue;
-            }
-
-            $list = [];
-
-            foreach ($result->rows as $row) {
-                $month = substr((string) ($row[$column] ?? ''), 0, 10);
-
-                if (! isset($days[$month]) || ! is_numeric($row[$name] ?? null)) {
-                    continue 2;
-                }
-
-                $list[$month] = $labels[$month].' — '.SqlValueFormat::display($row[$name] / $days[$month], $meaning, $language).' '.$meaning->unitLabel();
-            }
-
-            ksort($list);
-            $notes[] = __('В среднем за день, :title: :list.', ['title' => mb_strtolower($meaning->title), 'list' => implode('; ', $list)], $language);
-            $averaged++;
         }
 
         return $notes;
@@ -896,12 +867,17 @@ PROMPT;
         $op = mb_strtolower(trim((string) $filter['op']));
         $column = $filter['column'];
         $list = ['value' => $value];
+        $excludes = str_contains($op, 'not') || in_array($op, ['!=', '<>'], true);
+        // Имя колонки человеку не показывается: у частых колонок есть слово.
+        $word = ['category' => 'категория', 'product_name' => 'товар', 'store' => 'магазин', 'store_number' => 'магазин', 'supplier' => 'поставщик', 'supplier_family' => 'поставщик', 'sku' => 'артикул', 'brand' => 'бренд'][$column] ?? null;
 
         return match (true) {
             $column === 'store_number' && ($value === '' || mb_strtolower($value) === 'null' || str_contains($op, 'null')) => __('только магазины, без складов', [], $language),
             $column === 'store_number' && $op === '=' => __('магазин № :value', $list, $language),
             $column === 'store' && $op === '=' => __('магазин :value', $list, $language),
             $column === 'category' && in_array($op, ['=', 'in'], true) => __('категории: :value', $list, $language),
+            $column === 'category' && $excludes => __('кроме категорий: :value', $list, $language),
+            $column === 'product_name' && $excludes && $value !== '' => __('без «:value» в названии', ['value' => trim($value, '% ')], $language),
             $column === 'product_name' && in_array($op, ['contains', 'like', 'ilike'], true) => __('в названии «:value»', ['value' => trim($value, '% ')], $language),
             $column === 'supplier' && $op === '!=' && $value === '' => __('только поставки с названием поставщика', [], $language),
             $column === 'is_virtual_layer' && $value === '0' => __('без условных остатков производства', [], $language),
@@ -913,6 +889,7 @@ PROMPT;
             $column === 'hour' => __('час продажи :value', ['value' => trim($filter['op'].' '.$value)], $language),
             $column === 'cost_known' && $value === '1' => __('только строки с известной себестоимостью', [], $language),
             $column === 'unit' && $op === '=' => __('единица: :value', $list, $language),
+            $word !== null => __($word, [], $language).($excludes ? ' '.__('кроме', [], $language) : ':').' '.$value,
             default => trim($column.' '.$filter['op'].' '.$value),
         };
     }

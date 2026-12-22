@@ -391,31 +391,73 @@ final class SqlClauses
     }
 
     /**
-     * Общие итоги, повторённые в каждой строке (`count() OVER () AS total_count`): это не показатель строки, а один факт
-     * обо всём отборе. `matches_total` сюда не входит: у него своя обработка.
+     * Общие итоги, повторённые в каждой строке (`sum(x) OVER ()`, скалярный подзапрос): это не показатель строки, а один факт
+     * обо всём отборе. Колонка с обычным выражением сюда не входит, даже если значения совпали («94 дня» у всех строк).
+     * `matches_total` не входит: у него своя обработка.
      *
      * @return array<string, scalar> колонка => значение
      */
     public static function constantTotals(string $sql, SqlResult $result): array
     {
         $count = count($result->rows);
-        $pattern = '/(?:,|\bSELECT\b)\s*(?:count|countIf|sum|sumIf|uniqExact|uniqExactIf|max|min|avg)\s*'
-            .'(\((?:[^()]|(?1))*\))\s*OVER\s*\(\s*\)\s*(?:AS\s+)?([A-Za-z_]\w*)/i';
 
-        if ($count < 2 || preg_match_all($pattern, $sql, $matches) === false) {
+        if ($count < 2) {
             return [];
         }
 
+        $expressions = self::selectItems($sql);
         $totals = [];
 
-        foreach (array_diff($matches[2], ['matches_total']) as $name) {
+        foreach (array_diff($result->columns, ['matches_total']) as $name) {
             $values = array_column($result->rows, $name);
 
-            if (count($values) === $count && count(array_unique(array_map('strval', $values))) === 1) {
+            if (count($values) === $count && count(array_unique(array_map('strval', $values))) === 1
+                && preg_match('/\bover \( \)|\( select\b/i', $expressions[$name] ?? '') === 1) {
                 $totals[$name] = $values[0];
             }
         }
 
         return $totals;
+    }
+
+    /**
+     * Выражения списка SELECT верхнего уровня по их именам в результате.
+     *
+     * @return array<string, string>
+     */
+    private static function selectItems(string $sql): array
+    {
+        // Свой простой разбор: запрос уже проверен, а строка с запятой или скобкой остаётся одним словом.
+        preg_match_all('/\'(?:[^\'\\\\]|\\\\.)*\'|[A-Za-z_]\w*|[(),]|[^\s\'A-Za-z_(),]+/u', $sql, $found);
+        $tokens = $found[0];
+        $depth = 0;
+        $inList = false;
+        $item = [];
+        $items = [];
+
+        foreach ([...$tokens, 'from'] as $token) {
+            $depth -= $token === ')' ? 1 : 0;
+            $word = strtolower($token);
+
+            if (! $inList) {
+                $inList = $depth === 0 && $word === 'select';
+            } elseif ($depth === 0 && ($word === ',' || $word === 'from')) {
+                if ($item !== []) {
+                    $items[trim($item[count($item) - 1], '`"')] = self::join($item);
+                }
+
+                $item = [];
+
+                if ($word === 'from') {
+                    break;
+                }
+            } else {
+                $item[] = $token;
+            }
+
+            $depth += $token === '(' ? 1 : 0;
+        }
+
+        return $items;
     }
 }

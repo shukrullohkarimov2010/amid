@@ -16,6 +16,7 @@ use App\Services\SqlChat\Contracts\SqlResult;
 use App\Services\SqlChat\Contracts\ValidatedSql;
 use App\Services\SqlChat\FilterProbes;
 use App\Services\SqlChat\SqlAnswerComposer;
+use App\Services\SqlChat\SqlClauses;
 use App\Services\SqlChat\SqlPeriod;
 use App\Services\SqlChat\SqlPlan;
 use App\Services\SqlChat\SqlPlanRequest;
@@ -67,7 +68,7 @@ final class CommonDefectsTest extends TestCase
         $this->assertStringNotContainsString('1 000,50 +', $answer->content);
     }
 
-    public function test_an_incomplete_month_in_a_monthly_series_is_named_with_averages_per_day(): void
+    public function test_an_incomplete_month_in_a_monthly_series_is_named(): void
     {
         $result = new SqlResult(['month', 'total_revenue'], ['Date', 'Float64'], [
             ['month' => '2026-11-01', 'total_revenue' => 300.0], ['month' => '2026-12-01', 'total_revenue' => 120.0],
@@ -84,8 +85,8 @@ final class CommonDefectsTest extends TestCase
         );
 
         $this->assertStringContainsString('«декабрь 2026» — неполный месяц', $answer->content);
-        $this->assertStringContainsString('В среднем за день, выручка: ноябрь 2026 — 10,00 сомони', $answer->content);
         $this->assertStringNotContainsString('«ноябрь 2026» — неполный месяц', $answer->content);
+        $this->assertStringNotContainsString('В среднем за день', $answer->content);
     }
 
     public function test_the_total_is_not_added_twice_when_the_result_has_its_own_total_row(): void
@@ -102,6 +103,17 @@ final class CommonDefectsTest extends TestCase
         );
 
         $this->assertStringNotContainsString('Итого по строкам таблицы', $answer->content);
+    }
+
+    public function test_only_window_and_subquery_columns_are_repeated_totals(): void
+    {
+        $result = new SqlResult(['category', 'idle_days', 'total_october', 'checks_october', 'change'], [], [
+            ['category' => 'Колы', 'idle_days' => 94, 'total_october' => 500.0, 'checks_october' => 7, 'change' => 1],
+            ['category' => 'Чай', 'idle_days' => 94, 'total_october' => 500.0, 'checks_october' => 7, 'change' => 2],
+        ], 0.01, false);
+        $sql = "WITH c AS (SELECT count() AS n FROM checks WHERE shop = 'a,(b') SELECT category, idle_days, round(sum(before_sum) OVER (), 2) AS total_october, (SELECT n FROM c) AS checks_october, sum(x) AS change FROM sales GROUP BY category";
+
+        $this->assertSame(['total_october' => 500.0, 'checks_october' => 7], SqlClauses::constantTotals($sql, $result));
     }
 
     public function test_the_meaning_review_sees_the_limits_of_the_data(): void

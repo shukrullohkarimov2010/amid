@@ -337,6 +337,9 @@
     "октябрь": "October",
     "ноябрь": "November",
     "декабрь": "December",
-    "«:month» — неполный месяц (дней с данными: :days из :total), поэтому его суммы нельзя напрямую сравнивать с полным месяцем.": "\":month\" is an incomplete month (days with data: :days of :total), so its totals cannot be compared directly with a full month.",
-    "В среднем за день, :title: :list.": "Average per day, :title: :list."
+    "кроме категорий: :value": "excluding categories: :value",
+    "без «:value» в названии": "without \":value\" in the name",
+    "кроме": "except",
+    "поставщик": "supplier",
+    "«:month» — неполный месяц (данные с :first по :last), поэтому его суммы нельзя напрямую сравнивать с полным месяцем.": "\":month\" is an incomplete month (data from :first to :last), so its totals cannot be compared directly with a full month."
 }
