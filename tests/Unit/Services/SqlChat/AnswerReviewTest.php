@@ -64,6 +64,17 @@ final class AnswerReviewTest extends TestCase
         $this->assertStringContainsString('не видны', $llm->calls[2][3]['content']);
     }
 
+    public function test_the_reviewer_is_told_what_a_house_word_stands_for(): void
+    {
+        $llm = new ScriptedLlm([$this->plan('sum(revenue) AS revenue'), '{"ok": true}']);
+        $loop = new SqlRunLoop(new SqlPlanner($llm), new FakeSqlValidator, new FakeSqlExecutor([$this->row('1')]), new FakeSqlCatalog, answerReview: new AnswerReview($llm));
+        iterator_to_array($loop->run(new SqlPlanRequest('выручка по фров за ноябрь', '2026-12-19', 'sales'), null), false);
+
+        $case = $llm->calls[1][1]['content'];
+        $this->assertStringContainsString('это фрукты', $case);
+        $this->assertStringContainsString('«свежие фрукты»: Яблоко, Банан', $case);
+    }
+
     public function test_an_approved_result_costs_one_review_and_no_retry(): void
     {
         $llm = new ScriptedLlm([$this->plan('sum(revenue) AS revenue'), '{"ok": true}']);

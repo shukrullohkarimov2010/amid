@@ -32,4 +32,14 @@ it('gives the whole produce department for the trade word', function (string $qu
         ->and($groups[0]['categories'])->toContain('Банан', 'помидор', 'картофель', 'Зелень.', 'Грибы')
         ->not->toContain('Ягодно-фруктовые газированные')
         ->and(ProductGroups::kindOf($groups[0]['categories']))->toBe('produce');
-})->with(['какой рост категории фров за три месяца', 'плодоовощная продукция за ноябрь', 'выручка по овощам-фруктам']);
+})->with(['плодоовощная продукция за ноябрь', 'выручка по овощам-фруктам']);
+
+it('reads the house word of this chain as fruit only', function (): void {
+    $groups = ProductGroups::namedIn('какой рост категории фров за три месяца');
+
+    expect(array_column($groups, 'key'))->toBe(['fruits'])
+        ->and($groups[0]['categories'])->toContain('Банан', 'Виноград', 'Клубника')
+        ->not->toContain('помидор', 'картофель', 'Ягодно-фруктовые газированные')
+        ->and(ProductGroups::houseWords('продажи ФРОВ за ноябрь'))->toContain('фрукты')
+        ->and(ProductGroups::houseWords('продажи фруктов за ноябрь'))->toBeNull();
+});

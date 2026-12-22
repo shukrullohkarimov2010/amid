@@ -6,6 +6,7 @@ namespace App\Services\SqlChat;
 
 use App\Contracts\LLMDriver;
 use App\Enums\FinishReason;
+use App\Services\Agent\ProductGroups;
 use App\Services\SqlChat\Contracts\SqlResult;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -94,6 +95,7 @@ PROMPT;
             $this->bounds($request),
             $earlier === [] ? null : "ПРЕДЫДУЩИЕ ВОПРОСЫ:\n".implode("\n", $earlier),
             "ВОПРОС:\n".$request->question,
+            $this->groups($request->question),
             'КАК ПОНЯТ: '.$plan->interpretation,
             $plan->assumptions === [] ? null : 'ДОПУЩЕНИЯ: '.implode('; ', $plan->assumptions),
             "ЗАПРОС:\n".$sql,
@@ -101,6 +103,20 @@ PROMPT;
             'СТРОК ВСЕГО: '.($totalRows ?? count($result->rows)),
             "ПЕРВЫЕ СТРОКИ:\n".mb_substr((string) json_encode($rows, JSON_UNESCAPED_UNICODE), 0, 4000),
         ]));
+    }
+
+    /**
+     * Состав товарных групп из вопроса: иначе проверяющий судит о нём по своим догадкам и возвращает лишнее.
+     */
+    private function groups(string $question): ?string
+    {
+        $lines = array_filter([ProductGroups::houseWords($question)]);
+
+        foreach (ProductGroups::namedIn($question) as $group) {
+            $lines[] = '«'.$group['title'].'»: '.implode(', ', $group['categories']).'.';
+        }
+
+        return $lines === [] ? null : "ГРУППЫ ТОВАРОВ (состав задан приложением, не оспаривай):\n".implode("\n", $lines);
     }
 
     /**
