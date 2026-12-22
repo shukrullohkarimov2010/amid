@@ -85,6 +85,8 @@ class OverviewPagesTest extends TestCase
             && $week['queries'] === [0, 0, 0, 0, 1, 1, 1]
             && $week['time'][3] === null);
         $response->assertSee('Запросов за неделю');
+        // На телефоне показатели стоят по два в ряд: за это отвечают классы из resources/css/app.css.
+        $response->assertSee('h-home', false)->assertSee('h-kpis', false);
     }
 
     public function test_the_analytics_period_is_chosen_in_the_link_and_unknown_values_fall_back(): void

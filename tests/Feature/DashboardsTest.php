@@ -12,6 +12,7 @@ use App\Services\Dashboards\DashboardPresenter;
 use App\Services\Dashboards\DashboardVersioner;
 use Database\Factories\DashboardVersionFactory;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Str;
 use Tests\Support\UsesScriptedPivot;
 use Tests\TestCase;
 
@@ -645,6 +646,25 @@ final class DashboardsTest extends TestCase
 
         $card = $this->actingAs($user)->getJson(route('dashboards.widgets.show', ['dashboard' => $dashboard, 'index' => 0]))->assertOk()->json();
         $this->assertTrue($card['fixed_period']);
+    }
+
+    public function test_the_phone_tab_bar_offers_only_the_sections_the_role_can_open(): void
+    {
+        $bar = function (string $role): string {
+            $page = (string) $this->actingAs($this->userWithRole($role))->get(route('dashboards.index'))->assertOk()->getContent();
+            $this->assertStringContainsString('class="app-tabbar"', $page);
+
+            return Str::before(Str::after($page, 'class="app-tabbar"'), '</nav>');
+        };
+
+        $marketer = $bar('marketer');
+        $this->assertStringContainsString('href="'.route('chat').'"', $marketer);
+        $this->assertStringContainsString('Оповещения', $marketer);
+        $this->assertStringContainsString('Ещё', $marketer);
+
+        $client = $bar('client');
+        $this->assertStringNotContainsString('Оповещения', $client);
+        $this->assertStringContainsString('Переданные', $client);
     }
 
     public function test_the_options_list_has_only_dashboards_i_can_edit(): void

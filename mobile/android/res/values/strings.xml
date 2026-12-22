@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Амид AI</string>
+    <string name="server_title">Адрес сервера</string>
+    <string name="server_hint">например, 192.168.1.10:8000</string>
+    <string name="server_invalid">Это не похоже на адрес сервера.</string>
+    <string name="change_server">Изменить адрес</string>
+    <string name="retry">Повторить</string>
+    <string name="save">Открыть</string>
+    <string name="cancel">Отмена</string>
+    <string name="unreachable">Сервер не отвечает:\n%1$s\n\nПроверьте, что телефон в той же сети, а сервер запущен.</string>
+    <string name="saved">Сохранено в «Загрузки»: %1$s</string>
+    <string name="save_failed">Не удалось сохранить файл.</string>
+    <string name="downloading">Скачивается: %1$s</string>
+</resources>

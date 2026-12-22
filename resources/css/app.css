@@ -2037,6 +2037,10 @@ html[data-theme='dark'] .ai-chart-menu {
 @media(min-width:1280px){.chat-layout{height:max(calc(100dvh - var(--header-h)),502px);grid-template-rows:minmax(0,1fr)}}
 @media(max-width:1023px){.chat-layout,.chat-layout.sidebar-collapsed{grid-template-columns:1fr;border-radius:0}.chat-fullscreen{width:100%}.chat-sidebar{min-height:auto;border-right:0;border-bottom:1px solid #e5eae3}.chat-container{height:calc(100dvh - var(--header-h));min-height:500px}}
 @media(max-width:639px){.chat-container{height:calc(100dvh - var(--header-h));min-height:440px}}
+/* Ниже 1280px панели показателей нет (виджеты идут внутри сообщений): без этого правила она снова включается
+   правилом выше и выталкивает поле ввода за нижний край экрана. */
+@media(max-width:1279px){.chat-dashboard{display:none}}
+@media(min-width:1024px) and (max-width:1279px){.chat-layout{grid-template-columns:276px minmax(0,1fr)}.chat-layout.sidebar-collapsed{grid-template-columns:minmax(0,1fr)}}
 .chat-bubble.ai{border-top-left-radius:.375rem;border-width:1px;border-color:#e5eae3cc;--tw-bg-opacity: 1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1));--tw-text-opacity: 1;color:rgb(67 76 67 / var(--tw-text-opacity, 1));--tw-shadow: 0 4px 18px rgba(32,40,32,.05);--tw-shadow-colored: 0 4px 18px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000),var(--tw-ring-shadow, 0 0 #0000),var(--tw-shadow)}
 .chat-bubble.user{border-top-right-radius:.375rem;background-image:linear-gradient(to bottom right,var(--tw-gradient-stops));--tw-gradient-from: #347f24 var(--tw-gradient-from-position);--tw-gradient-to: rgb(52 127 36 / 0) var(--tw-gradient-to-position);--tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to);--tw-gradient-to: #285f20 var(--tw-gradient-to-position);--tw-text-opacity: 1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}
 .chat-copy{margin-top:.5rem;display:inline-flex;align-items:center;border-radius:.375rem;padding:.125rem .375rem;font-size:.75rem;line-height:1rem;--tw-text-opacity: 1;color:rgb(115 125 115 / var(--tw-text-opacity, 1));opacity:.6;transition-property:color,background-color,border-color,text-decoration-color,fill,stroke,opacity,box-shadow,transform,filter,backdrop-filter;transition-timing-function:cubic-bezier(.4,0,.2,1);transition-duration:.15s}
@@ -2999,4 +3003,223 @@ a.dx-rule-name:hover { color: #2f6f2a; }
     .dx-tools { width: 100%; }
     .dx-event { flex-direction: column; }
     .dx-detail td { padding-left: 1rem; }
+}
+
+/* Таблицы оповещений и отчётов на телефоне прокручиваются сами, а не раздвигают всю страницу. */
+@media (max-width: 639px) {
+    .dx-table-wrap { overflow-x: auto; }
+    .dx-table th, .dx-table td { padding-left: .6rem; padding-right: .6rem; }
+}
+
+/* Нижнее меню телефона и планшета: плавающая белая «капсула», активный раздел — в светлом круге. */
+.app-tabbar { display: none; }
+@media (max-width: 1023px) {
+    :root { --tabbar-h: 5.25rem; }
+    .app-tabbar {
+        position: fixed; z-index: 25; left: .75rem; right: .75rem; bottom: calc(.625rem + env(safe-area-inset-bottom, 0px));
+        display: flex; gap: .125rem; max-width: 32rem; margin: 0 auto; padding: .3125rem;
+        background: rgba(255, 255, 255, .97); border: 1px solid #e7ebe5; border-radius: 999px;
+        box-shadow: 0 10px 30px -8px rgba(32, 40, 32, .22), 0 2px 8px rgba(32, 40, 32, .06);
+    }
+    .app-tab {
+        flex: 1 1 auto; min-width: 0; padding: 0 .125rem; height: 3.5rem; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .1875rem;
+        border: 1px solid transparent; border-radius: 999px; background: none; color: #5d6673; font-size: .6875rem; font-weight: 600; line-height: 1;
+        text-decoration: none; -webkit-tap-highlight-color: transparent; transition: background-color .2s, color .2s, box-shadow .2s;
+    }
+    .app-tab.is-active { color: #2f7d32; background: #f3f6f2; border-color: #fff; box-shadow: 0 0 0 1px #e3e8e0, 0 4px 14px -4px rgba(32, 40, 32, .2); }
+    .app-tab.is-active svg { fill: #d8eed3; }
+    .app-tab:focus-visible { outline: 2px solid #347f24; outline-offset: 1px; }
+    .app-tab-icon { position: relative; display: grid; place-items: center; height: 1.625rem; }
+    .app-tab-icon svg { width: 1.5rem; height: 1.5rem; }
+    .app-tab-label { max-width: 100%; overflow: hidden; font-size: .65625rem; letter-spacing: -.01em; text-overflow: ellipsis; white-space: nowrap; }
+    .app-tab-badge {
+        position: absolute; top: -.25rem; left: 60%; min-width: 1.125rem; height: 1.125rem; padding: 0 .25rem; border: 2px solid #fff;
+        border-radius: 999px; background: #e5163f; color: #fff; font-size: .625rem; font-weight: 700; line-height: .875rem; text-align: center;
+    }
+    .app-tab-avatar { display: grid; place-items: center; width: 1.625rem; height: 1.625rem; border-radius: 999px; background: #d8eed3; color: #23601f; font-size: .8125rem; font-weight: 800; }
+    .app-tab-dot { position: absolute; top: -.125rem; right: -.25rem; width: .625rem; height: .625rem; border: 2px solid #fff; border-radius: 999px; background: #e5163f; }
+    /* «Ещё» заменяет кнопку меню в шапке, вкладка «Оповещения» — колокольчик; подвал на телефоне лишний. */
+    .app-header .app-menu-button, .app-header [data-alerts-bell], .app-footer { display: none; }
+    .app-savebar { bottom: calc(var(--tabbar-h) + .25rem); }
+    .app-main { padding-bottom: var(--tabbar-h); }
+    .chat-layout, .chat-fullscreen { min-height: calc(100dvh - var(--header-h) - var(--tabbar-h)); }
+    .chat-container { height: calc(100dvh - var(--header-h) - var(--tabbar-h)); }
+    .toast-region { bottom: calc(var(--tabbar-h) + .25rem); }
+    .chat-toast { bottom: calc(var(--tabbar-h) + .5rem); }
+    /* Пока открыта клавиатура, меню уступает место переписке (resources/js/keyboard-state.js). */
+    :root[data-keyboard] { --tabbar-h: 0px; }
+    :root[data-keyboard] .app-tabbar { display: none; }
+}
+
+/* Телефон и планшет: виджеты лежат внутри сообщения, и рамка сообщения вокруг их карточек — лишний второй фон. */
+@media (max-width: 1279px) {
+    .chat-message.ai .chat-bubble.ai { flex: 1; min-width: 0; max-width: 100%; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+}
+@media (max-width: 639px) {
+    .chat-message.ai .chat-avatar.ai { display: none; }
+}
+
+/* Телефон. */
+.app-header-brand, .chat-new-compact { display: none; }
+@media (max-width: 639px) {
+    .app-header .header-search { display: none; }
+    .app-header .app-header-brand { display: inline-flex; }
+    /* В чате шапка приложения не нужна: всё из неё есть в нижнем меню, а переписке достаётся на строку больше. */
+    .app-shell:has(.chat-layout) .app-header { display: none; }
+    .app-shell:has(.chat-layout) .app-main { --header-h: 0px; }
+    .chat-new-compact {
+        display: inline-flex; align-items: center; gap: .25rem; min-height: 2.25rem; padding: 0 .75rem;
+        border: 1px solid #cfe3c8; border-radius: 999px; background: #eef7ea; color: #23601f; font-size: .75rem; font-weight: 700;
+    }
+    /* Роли и права: названия возможностей не уезжают при прокрутке вбок и не занимают весь экран. */
+    .perm-matrix .perm-feature { min-width: 10.5rem; padding-left: .75rem; }
+    .perm-matrix .perm-role { min-width: 6rem; }
+    .perm-matrix tbody td:first-child { padding-left: .75rem; padding-right: .75rem; }
+    .perm-matrix thead th:first-child, .perm-matrix tbody td:first-child:not(.perm-group) { position: sticky; left: 0; z-index: 1; box-shadow: 1px 0 0 #e5eae3; }
+}
+
+/* История чатов как в ChatGPT: только названия по датам, «···» у открытого чата и под курсором. */
+.chat-sidebar { background: #f8f9f7; }
+.chat-history-new {
+    display: flex; align-items: center; gap: .625rem; width: 100%; min-height: 2.625rem; padding: 0 .75rem;
+    border: 1px solid #e3e8e0; border-radius: .875rem; background: #fff; box-shadow: 0 1px 2px rgba(32, 40, 32, .05);
+    color: #17211a; font-size: .875rem; font-weight: 600; transition: background-color .15s, border-color .15s;
+}
+.chat-history-new:hover { border-color: #cfe3c8; background: #eef6ea; }
+.chat-history-new svg { width: 1.125rem; height: 1.125rem; color: #2f7d32; }
+.chat-history-search-input, .chat-history-search-input:hover { border-color: transparent; background: transparent; }
+.chat-history-search-input:hover { background: #eef0ec; }
+.chat-history-search-input:focus { background: #fff; }
+.chat-history-group { min-height: 2rem; margin-top: 1rem; color: #7b857b; }
+.chat-history-group .chat-history-chevron { opacity: 0; }
+.chat-history-group:hover .chat-history-chevron, .chat-history-group[aria-expanded="false"] .chat-history-chevron { opacity: .8; }
+.chat-history-row { min-height: 2.5rem; margin-bottom: 1px; border-radius: .75rem; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.chat-history-row:hover, .chat-history-row:focus-within { background: #eef0ec; }
+.chat-history-row.is-active { background: #e4eee0; color: #17211a; }
+.chat-history-row.is-active::before { content: none; }
+.chat-history-title::first-letter { text-transform: uppercase; }
+.chat-history-actions { width: auto; margin-right: .25rem; }
+.chat-history-row .chat-history-menu-toggle { display: none; }
+.chat-history-row:hover .chat-history-menu-toggle, .chat-history-row:focus-within .chat-history-menu-toggle,
+.chat-history-row.is-active .chat-history-menu-toggle, .chat-history-row:has([data-menu]:not(.hidden)) .chat-history-menu-toggle { display: flex; opacity: 1; }
+.chat-history-backdrop { display: none; }
+@media (max-width: 1023px) {
+    .chat-layout:not(.sidebar-collapsed) .chat-sidebar {
+        position: fixed; top: 0; bottom: 0; left: 0; z-index: 35; display: flex; flex-direction: column; width: min(86vw, 20rem);
+        border: 0; box-shadow: 0 0 44px rgba(21, 27, 21, .22); animation: chat-drawer-in .2s ease-out;
+    }
+    .chat-layout:not(.sidebar-collapsed) .chat-history-list { flex: 1; max-height: none; }
+    .chat-layout:not(.sidebar-collapsed) .chat-history-backdrop { display: block; position: fixed; inset: 0; z-index: 34; background: rgba(21, 27, 21, .35); }
+}
+@keyframes chat-drawer-in { from { transform: translateX(-100%); } }
+@media (prefers-reduced-motion: reduce) { .chat-layout:not(.sidebar-collapsed) .chat-sidebar { animation: none; } }
+
+/* Переписка: тише шапка, светлые сообщения человека без аватарки, спокойный пустой чат. */
+.chat-header { border-bottom-color: #eef1ec; }
+.chat-source-badge, .chat-header-actions label { border-color: transparent; border-radius: 999px; background: #f3f5f2; }
+.chat-source-badge:hover, .chat-header-actions label:hover { border-color: #dbe3d7; background: #fff; }
+.chat-bubble.user { padding: .625rem 1rem; border: 0; border-radius: 1.25rem; border-top-right-radius: .375rem; background: #e6f3e0; box-shadow: none; color: #17301a; }
+.chat-avatar.user { display: none; }
+/* По центру — отступами, а не выравниванием: когда места не хватает (клавиатура), верх остаётся доступен прокруткой. */
+.chat-messages:has(> .chat-welcome:only-child) { display: flex; flex-direction: column; }
+.chat-messages > .chat-welcome:only-child { flex-shrink: 0; margin-top: auto; margin-bottom: auto; }
+.chat-message.chat-welcome { width: 100%; max-width: 30rem; margin-left: auto; margin-right: auto; }
+.chat-message.chat-welcome .chat-avatar.ai { display: none; }
+.chat-message.chat-welcome .chat-bubble.ai { flex: 1; max-width: 100%; padding: 0; border: 0; background: transparent; box-shadow: none; text-align: center; }
+.chat-welcome-title { color: #151b15; font-size: 1.75rem; font-weight: 800; letter-spacing: -.02em; line-height: 1.2; }
+.chat-welcome-text { margin-top: .5rem; color: #5c665c; font-size: .9375rem; }
+.chat-welcome-list { display: grid; gap: .5rem; margin-top: 1.5rem; text-align: left; }
+.chat-welcome .chat-suggestion {
+    display: flex; align-items: center; gap: .75rem; width: 100%; min-height: 3.25rem; padding: .75rem 1rem;
+    border: 1px solid #e3e8e0; border-radius: 1rem; background: #fff; box-shadow: 0 1px 2px rgba(32, 40, 32, .04);
+    color: #2a332b; font-size: .9375rem; font-weight: 600;
+}
+.chat-welcome .chat-suggestion:hover { border-color: #b9d6ae; background: #f6faf3; }
+.chat-welcome .chat-suggestion svg { flex: none; width: 1.25rem; height: 1.25rem; color: #2f7d32; }
+
+/* Заголовок графика не заезжает под кнопку выбора вида. */
+.ai-widget-chart .ai-widget-title { padding-right: 2.75rem; }
+
+/* Ход ответа: этапы в карточке, пока ответ готовится. */
+.agent-stages {
+    position: relative; overflow: hidden; width: 100%; max-width: 24rem; margin: 0 0 .5rem; padding: .75rem 1rem; list-style: none;
+    border: 1px solid #e3e9e0; border-radius: 1.125rem; background: #fff; box-shadow: 0 1px 2px rgba(32, 40, 32, .04), 0 12px 28px -18px rgba(32, 40, 32, .3);
+}
+.agent-stages::before { content: ''; position: absolute; top: 0; left: 0; width: 40%; height: 3px; border-radius: 999px; background: linear-gradient(90deg, transparent, #4c9a3b, transparent); animation: agent-scan 1.4s ease-in-out infinite; }
+.agent-stages li { position: relative; display: flex; align-items: center; gap: .75rem; min-height: 2rem; color: #5c665c; font-size: .875rem; font-weight: 500; line-height: 1.35; animation: agent-step .25s ease-out; }
+.agent-stages li + li::before { content: ''; position: absolute; top: -.375rem; left: calc(.625rem - 1px); width: 2px; height: .75rem; background: #d8e6d3; }
+.agent-stage-mark { flex: none; width: 1.25rem; height: 1.25rem; border: 2px solid #d8e6d3; border-radius: 999px; }
+.agent-stages li[data-status="running"] { color: #151b15; font-weight: 700; }
+.agent-stages li[data-status="running"] .agent-stage-mark { border-top-color: #2f7d24; border-right-color: #2f7d24; animation: agent-spin .8s linear infinite; }
+.agent-stages li[data-status="done"] .agent-stage-mark { border: 0; background: #2f7d24 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 13l4 4L19 7'/%3E%3C/svg%3E") center / .75rem no-repeat; }
+.agent-stages li[data-status="failed"] { color: #b91c1c; }
+.agent-stages li[data-status="failed"] .agent-stage-mark { border: 0; background: #dc2626 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.5' stroke-linecap='round'%3E%3Cpath d='M7 7l10 10M17 7L7 17'/%3E%3C/svg%3E") center / .75rem no-repeat; }
+.chat-bubble:has(> .agent-stages) > .typing-indicator { display: none; }
+@keyframes agent-scan { from { transform: translateX(-100%); } to { transform: translateX(350%); } }
+@keyframes agent-spin { to { transform: rotate(360deg); } }
+@keyframes agent-step { from { opacity: 0; transform: translateY(4px); } }
+@media (prefers-reduced-motion: reduce) { .agent-stages::before { display: none; } .agent-stages li, .agent-stages .agent-stage-mark { animation: none !important; } }
+/* На широком экране у сообщения есть своя рамка: вторая внутри неё не нужна. */
+@media (min-width: 1280px) { .agent-stages { padding: 0; border: 0; box-shadow: none; } .agent-stages::before { display: none; } }
+
+/* Телефон: пустой чат при открытой клавиатуре — всё компактнее, строка источника и модели уступает место. */
+@media (max-width: 639px) {
+    :root[data-keyboard] .chat-header-actions { display: none; }
+    :root[data-keyboard] .chat-welcome-title { font-size: 1.375rem; }
+    :root[data-keyboard] .chat-welcome-text { display: none; }
+    :root[data-keyboard] .chat-welcome-list { display: flex; flex-wrap: wrap; justify-content: center; margin-top: .875rem; }
+    :root[data-keyboard] .chat-welcome .chat-suggestion { width: auto; min-height: 2.5rem; gap: .5rem; padding: .5rem .875rem; border-radius: 999px; font-size: .875rem; }
+}
+
+/* Телефон: главная страница. */
+@media (max-width: 639px) {
+    .g-page.h-home > :not([hidden]) ~ :not([hidden]) { margin-top: 1rem; }
+    .h-head { gap: .25rem; }
+    .h-head .h-title { flex-basis: 100%; font-size: 1.5rem; letter-spacing: -.02em; }
+    .h-head .h-date { min-height: 0; gap: .375rem; padding: 0; border: 0; background: transparent; box-shadow: none; color: #5c665c; font-size: .875rem; }
+    .h-head .h-date svg { width: 1rem; height: 1rem; }
+
+    /* «Спросите ассистента»: одна яркая карточка, примеры листаются в строку. */
+    .g-ask, .g-ask.g-ask--v2 {
+        padding: 1.125rem 1rem 1rem; border: 0; border-radius: 1.5rem; box-shadow: 0 18px 32px -20px rgba(23, 80, 15, .8);
+        background: radial-gradient(120% 90% at 100% 0%, #43a032 0%, rgba(67, 160, 50, 0) 62%), linear-gradient(160deg, #23701a 0%, #17500f 100%);
+    }
+    .g-ask.g-ask--v2::before { display: none; }
+    .g-ask .h-ask-title, .g-ask .g-ask-title { gap: .5rem; color: #fff; font-size: 1.25rem; }
+    .g-ask .h-ask-title svg { width: 1.75rem; height: 1.75rem; color: #c9edbf; }
+    .g-ask .g-ask-lead { color: rgba(255, 255, 255, .85); }
+    .g-ask .g-ask-form { margin-top: .875rem; }
+    .g-ask .g-ask-input { height: 3.25rem; padding-left: 1.125rem; border: 0; border-radius: 999px; }
+    .g-ask .g-ask-send { top: .375rem; right: .375rem; width: 2.5rem; height: 2.5rem; border-radius: 999px; }
+    .g-ask .g-ask-chips { flex-wrap: nowrap; gap: .5rem; margin: .75rem -1rem 0; padding: 0 1rem; overflow-x: auto; scrollbar-width: none; }
+    .g-ask .g-ask-chips::-webkit-scrollbar { display: none; }
+    .g-ask .g-ask-chips li { flex: none; }
+    .g-ask .g-chip { white-space: nowrap; border: 1px solid rgba(255, 255, 255, .3); border-radius: 999px; background: rgba(255, 255, 255, .14); box-shadow: none; color: #fff; }
+    .g-ask .g-chip svg { color: #d5f2cc; }
+    .g-ask .g-ask-today { margin-top: .75rem; color: rgba(255, 255, 255, .78); }
+    .g-ask .g-ask-hint, .g-ask .g-ask-hint svg, .g-ask .g-ask-hint .link { color: rgba(255, 255, 255, .92); }
+
+    /* Показатели — по два в ряд. */
+    .h-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .625rem; }
+    .h-kpis .kpi2 { min-height: 0; gap: .625rem; padding: .75rem .875rem; border-radius: 1.125rem; }
+    .h-kpis .kpi2-top { gap: .5rem; }
+    .h-kpis .kpi2-icon { width: 1.875rem; height: 1.875rem; border-radius: .625rem; }
+    .h-kpis .kpi2-icon svg { width: 1rem; height: 1rem; }
+    .h-kpis .kpi2-label { font-size: .75rem; }
+    .h-kpis .kpi2-value { font-size: 1.375rem; white-space: nowrap; }
+    .h-kpis .kpi2-spark { width: 3.25rem; height: 1.75rem; }
+
+    .h-card-head { padding: 1rem 1rem .25rem; }
+    .h-card-body { padding: .375rem 1rem .875rem; }
+    .h-card-title { font-size: 1.125rem; }
+    .dlg-link { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: 'icon title chevron' 'icon when chevron'; gap: .125rem .75rem; }
+    .dlg-icon { grid-area: icon; }
+    .dlg-title { grid-area: title; }
+    .dlg-when { grid-area: when; font-size: .75rem; }
+    .dlg-chevron { grid-area: chevron; }
+    .dstate .g-data-card { border-radius: 0; }
+
+    /* Под нижним меню содержимое мягко растворяется, а не просвечивает сквозь него. */
+    .app-shell::after { content: ''; position: fixed; z-index: 24; right: 0; bottom: 0; left: 0; height: var(--tabbar-h); background: linear-gradient(to top, #f7f8f7 60%, rgba(247, 248, 247, 0)); pointer-events: none; }
+    .app-shell:has(.chat-layout)::after, :root[data-keyboard] .app-shell::after { content: none; }
 }

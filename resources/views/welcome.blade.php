@@ -5,7 +5,7 @@
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="theme-color" content="#347f24">
         <meta name="color-scheme" content="light">
-        <title>{{ config('app.name', 'АМИД AI') }} — помощник по данным компании</title>
+        <title>{{ config('app.name', 'Амид AI') }} — помощник по данным компании</title>
         <meta name="description" content="Помощник отвечает на вопросы по продажам, остаткам и документам компании. Каждое число берётся из витрины данных и проверяется перед показом.">
 
         <link rel="preconnect" href="https://fonts.bunny.net" crossorigin>
@@ -230,7 +230,7 @@
         <footer class="border-t border-graphite-200/70 bg-white">
             <div class="mx-auto flex max-w-6xl flex-col gap-4 px-4 py-10 text-sm text-graphite-600 sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
                 <x-brand-lockup size="sm" />
-                <p class="text-xs">© {{ now()->year }} {{ config('app.name', 'АМИД AI') }}. Внутренняя система компании.</p>
+                <p class="text-xs">© {{ now()->year }} {{ config('app.name', 'Амид AI') }}. Внутренняя система компании.</p>
             </div>
         </footer>
     </body>

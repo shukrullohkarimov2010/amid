@@ -7,7 +7,7 @@
         <meta name="user-role" content="{{ auth()->user()?->roles->pluck('name')->first() ?? 'guest' }}">
         <meta name="theme-color" content="#347f24">
         <meta name="color-scheme" content="light">
-        <title>{{ $title ?? config('app.name', 'АМИД AI').' — рабочее пространство' }}</title>
+        <title>{{ $title ?? config('app.name', 'Амид AI').' — рабочее пространство' }}</title>
 
         <link rel="preconnect" href="https://fonts.bunny.net" crossorigin>
         <link href="https://fonts.bunny.net/css?family=figtree:400,500,600,700,800&display=swap" rel="stylesheet">
@@ -52,7 +52,7 @@
                 <footer class="app-footer">
                     <div class="divider mb-6"></div>
                     <div class="flex flex-col gap-3 text-xs text-graphite-600 sm:flex-row sm:items-center sm:justify-between">
-                        <p>© {{ now()->year }} {{ config('app.name', 'АМИД AI') }}. Защищённое рабочее пространство.</p>
+                        <p>© {{ now()->year }} {{ config('app.name', 'Амид AI') }}. Защищённое рабочее пространство.</p>
                         <p class="inline-flex items-center gap-2">
                             <span class="status-dot"></span> Доступ к данным определяется вашей ролью
                         </p>

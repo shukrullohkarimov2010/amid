@@ -28,12 +28,12 @@
 <{{ $tag }}
     @if ($href) href="{{ $href }}" @endif
     {{ $attributes->merge(['class' => 'inline-flex items-center gap-2.5']) }}
-    aria-label="АМИД AI"
+    aria-label="Амид AI"
 >
     <span class="grid flex-none place-items-center rounded-control {{ $box }} {{ $mark }}">
         <x-application-logo class="{{ $glyph }}" />
     </span>
     <span class="brand-lockup-word truncate font-extrabold leading-none tracking-[-0.01em] {{ $text }} {{ $word }}">
-        АМИД<span class="{{ $tone === 'light' ? 'text-brand-300' : 'text-brand-600' }}">&nbsp;AI</span>
+        Амид<span class="{{ $tone === 'light' ? 'text-brand-300' : 'text-brand-600' }}">&nbsp;AI</span>
     </span>
 </{{ $tag }}>

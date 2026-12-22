@@ -55,10 +55,10 @@
         </div>
     </x-slot>
 
-    <div class="g-page space-y-6">
+    <div class="g-page h-home space-y-6">
         <x-page.ask-hero variant="v2" :today="$queriesToday" />
 
-        <section class="grid gap-5 sm:grid-cols-2 xl:grid-cols-4" aria-label="Показатели за неделю">
+        <section class="h-kpis grid gap-5 sm:grid-cols-2 xl:grid-cols-4" aria-label="Показатели за неделю">
             <x-page.kpi
                 accent="green"
                 icon="chart"

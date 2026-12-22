@@ -161,6 +161,48 @@ function wrapAxisLabel(text, width = 26) {
     return lines.length <= 3 ? lines : [...lines.slice(0, 2), lines.slice(2).join(' ').slice(0, width - 1) + '…'];
 }
 
+/** Телефон: подпись строки рейтинга стоит над столбцами во всю ширину, а не слева в три строки. */
+const isPhone = () => window.matchMedia?.('(max-width: 639px)').matches ?? false;
+
+/** Высота строки рейтинга на телефоне и доля, которую в ней занимают столбцы: над ними остаётся место подписи. */
+function phoneRow(series) {
+    const bars = 13 * Math.max(1, series);
+
+    return { height: 34 + bars, share: bars / (34 + bars) };
+}
+
+/** Текст в одну строку заданной ширины, лишнее — многоточием. */
+function fitted(ctx, text, width) {
+    if (ctx.measureText(text).width <= width) return text;
+
+    let end = text.length;
+    while (end > 1 && ctx.measureText(text.slice(0, end) + '…').width > width) end--;
+
+    return text.slice(0, end).trimEnd() + '…';
+}
+
+/** Названия строк над столбцами: titles — расшифровки артикулов, share — доля строки под столбцами. */
+function phoneRowLabels(titles, share) {
+    return {
+        id: 'aiRowLabels',
+        afterDatasetsDraw(chart) {
+            const { ctx, chartArea, scales: { y } } = chart;
+            const half = (chartArea.height / Math.max(1, chart.data.labels.length)) * share / 2;
+
+            ctx.save();
+            ctx.font = `600 11.5px ${Chart.defaults.font.family}`;
+            ctx.fillStyle = theme().text;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'bottom';
+            chart.data.labels.forEach((label, i) => {
+                const text = titles[label] ? `${label} — ${titles[label]}` : String(label);
+                ctx.fillText(fitted(ctx, text, chartArea.right - chartArea.left), chartArea.left + 1, y.getPixelForTick(i) - half - 3);
+            });
+            ctx.restore();
+        },
+    };
+}
+
 /**
  * Ось значений: у горизонтальных столбцов это X, у остальных — Y.
  */
@@ -243,6 +285,13 @@ function baseOptions(spec, { radial = false, noScales = false } = {}) {
             ? { color: t.muted, font: { size: 11 }, padding: 6, autoSkip: false, maxRotation: spec.horizontal ? 0 : 40, minRotation: 0, ...(spec.horizontal ? { callback(value) { const label = String(this.getLabelForValue(value)); return spec.labels.length > 20 ? (label.length > 34 ? label.slice(0, 33) + '…' : label) : wrapAxisLabel(label); } } : {}) }
             : { color: t.muted, font: { size: 11 }, padding: 6, maxRotation: 0, autoSkipPadding: 12 },
     };
+
+    if (spec.horizontal && isPhone()) {
+        categoryScale.ticks = { display: false };
+        categoryScale.border = { display: false };
+        // Числа под столбцами не наклоняются: их меньше.
+        Object.assign(valueScale.ticks, { maxRotation: 0, maxTicksLimit: 4 });
+    }
 
     return {
         responsive: true,
@@ -406,6 +455,7 @@ function categoryDetail(spec, category, anchor) {
 
 function drawChart(box, canvas, spec, kind, options = {}) {
     const chartType = { area: 'line', stepped: 'line', hbar: 'bar', stacked: 'bar', mixed: 'bar' }[kind] ?? kind;
+    const rows = kind === 'hbar' && isPhone() ? phoneRow(spec.datasets.length) : null;
     const chart = new Chart(canvas.getContext('2d'), {
         type: chartType,
         data: { labels: spec.labels, datasets: chartDatasets(spec, kind) },
@@ -416,7 +466,9 @@ function drawChart(box, canvas, spec, kind, options = {}) {
                     if (points.length) categoryDetail(spec, spec.labels[points[0].index], box);
                 },
             } : {}),
+            ...(rows ? { categoryPercentage: rows.share, barPercentage: 0.9 } : {}),
         },
+        plugins: rows ? [phoneRowLabels(spec.label_titles ?? {}, rows.share)] : [],
     });
 
     instances.set(box, chart);
@@ -485,8 +537,14 @@ function chartRows(spec, start, n) {
 /** Высота полотна горизонтальных столбцов для rows строк, px. */
 function hbarHeight(spec, rows, expanded) {
     const series = Math.max(1, (spec.datasets ?? []).length);
+
+    // 96 px — легенда в две строки и ось значений под столбцами.
+    if (isPhone()) {
+        return Math.min(6000, Math.max(220, 96 + rows * phoneRow(series).height));
+    }
+
     const wrapped = rows <= 20 && (spec.labels ?? []).some((label) => String(label).length > 26);
-    const perRow = Math.max(8 + 11 * series, wrapped ? 38 : 0, expanded ? HBAR_ROW_MIN_PX : 0);
+    const perRow = Math.max(8 + 11 * series, wrapped ? 44 : 0, expanded ? HBAR_ROW_MIN_PX : 0);
 
     return Math.min(expanded ? 6000 : wrapped ? 1100 : 680, Math.max(300, 56 + rows * perRow));
 }

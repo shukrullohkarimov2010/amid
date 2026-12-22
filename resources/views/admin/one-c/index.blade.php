@@ -272,7 +272,7 @@
             </section>
 
             {{-- Панель сохранения: всегда под рукой, пока форма длинная. --}}
-            <div class="sticky bottom-3 z-10 flex flex-wrap items-center justify-between gap-3 rounded-surface border border-line bg-white/95 px-5 py-3.5 shadow-e3 backdrop-blur sm:px-6">
+            <div class="app-savebar sticky bottom-3 z-10 flex flex-wrap items-center justify-between gap-3 rounded-surface border border-line bg-white/95 px-5 py-3.5 shadow-e3 backdrop-blur sm:px-6">
                 <p class="text-sm text-graphite-600">
                     Последнее изменение:
                     @if ($settings?->updatedBy)

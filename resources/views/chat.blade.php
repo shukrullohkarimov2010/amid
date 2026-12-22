@@ -38,8 +38,8 @@
             </div>
         </div>
         <div class="space-y-2 px-3 pb-2 pt-3">
-            <button type="button" id="new-chat" class="button-primary w-full gap-2" aria-label="Новый чат">
-                <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" d="M12 5v14M5 12h14"/></svg>
+            <button type="button" id="new-chat" class="chat-history-new" aria-label="Новый чат">
+                <svg fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m16.86 4.49 1.69-1.69a1.88 1.88 0 1 1 2.65 2.65L10.58 16.07a4.5 4.5 0 0 1-1.9 1.13L6 18l.8-2.69a4.5 4.5 0 0 1 1.13-1.89l8.93-8.93Zm0 0L19.5 7.13M18 14v4.75A2.25 2.25 0 0 1 15.75 21H5.25A2.25 2.25 0 0 1 3 18.75V8.25A2.25 2.25 0 0 1 5.25 6H10"/></svg>
                 Новый чат
             </button>
             <div class="chat-history-search">
@@ -51,6 +51,7 @@
             <p class="chat-history-empty">Загрузка истории...</p>
         </div>
     </aside>
+    <div class="chat-history-backdrop" id="history-backdrop" aria-hidden="true"></div>
 
     {{--
         Панель показателей. Существует только на широком экране: ниже 1280px
@@ -95,13 +96,17 @@
                     <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
                 </span>
                 <div>
-                    <p class="text-sm font-bold text-graphite-950">AMID AI</p>
+                    <p class="text-sm font-bold text-graphite-950">Амид AI</p>
                     <p class="mt-0.5 flex items-center gap-1.5 text-xs text-graphite-600">
                         <span id="connection-dot" class="connection-dot"></span>
                         <span id="connection-status">Проверяем соединение</span>
                     </p>
                 </div>
             </div>
+            <button type="button" id="new-chat-compact" class="chat-new-compact" aria-label="Новый чат">
+                <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" d="M12 5v14M5 12h14"/></svg>
+                Новый чат
+            </button>
             <div class="chat-header-actions">
                 {{--
                     Источник данных. Виден всегда, а не только внутри ответа:
@@ -146,16 +151,17 @@
         <div id="branch-banner" class="chat-branch-banner" role="note" hidden></div>
         {{-- Messages --}}
         <div id="chat-messages" class="chat-messages" aria-live="polite">
-            <div id="welcome-message" class="chat-message ai message-enter-active">
+            <div id="welcome-message" class="chat-message ai message-enter-active chat-welcome">
                 <span class="chat-avatar ai">
                     <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
                 </span>
                 <div class="chat-bubble ai">
-                    <p>Здравствуйте! Я — корпоративный AI-ассистент. Задайте вопрос по данным компании:</p>
-                    <ul class="mt-3 flex flex-wrap gap-2">
-                        <li><button data-prompt="Какие продажи были за прошлую неделю?" type="button" class="chat-suggestion">📊 Продажи за неделю</button></li>
-                        <li><button data-prompt="Какие остатки по товару?" type="button" class="chat-suggestion">📦 Остатки товаров</button></li>
-                        <li><button data-prompt="Найди информацию о возврате товара" type="button" class="chat-suggestion">📄 Возврат товара</button></li>
+                    <h2 class="chat-welcome-title">Чем помочь?</h2>
+                    <p class="chat-welcome-text">Спросите о продажах, остатках или товарах. Отвечаю по данным компании.</p>
+                    <ul class="chat-welcome-list">
+                        <li><button data-prompt="Какие продажи были за прошлую неделю?" type="button" class="chat-suggestion"><svg fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m2.25 18 6-6 4.3 4.3a11.95 11.95 0 0 1 5.82-5.52l2.74-1.22m0 0-5.94-2.28m5.94 2.28-2.28 5.94"/></svg>Продажи за неделю</button></li>
+                        <li><button data-prompt="Какие остатки по товару?" type="button" class="chat-suggestion"><svg fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m21 7.5-9-5.25L3 7.5m18 0-9 5.25m9-5.25v9l-9 5.25M3 7.5l9 5.25M3 7.5v9l9 5.25m0-9v9"/></svg>Остатки товаров</button></li>
+                        <li><button data-prompt="Найди информацию о возврате товара" type="button" class="chat-suggestion"><svg fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 15 3 9m0 0 6-6M3 9h12a6 6 0 0 1 0 12h-3"/></svg>Возврат товара</button></li>
                     </ul>
                 </div>
             </div>
@@ -931,7 +937,6 @@
                 if (!list) {
                     list = document.createElement('ul');
                     list.className = 'agent-stages';
-                    list.style.cssText = 'list-style:none;margin:0 0 8px;padding:0;font-size:13px;opacity:.85';
                     const text = row.querySelector('#streaming-text');
                     (text && text.parentNode ? text.parentNode : row).insertBefore(list, text || null);
                 }
@@ -942,15 +947,16 @@
                 if (!item) {
                     item = document.createElement('li');
                     item.id = id;
-                    item.style.cssText = 'display:flex;gap:8px;align-items:center;padding:2px 0';
+                    const mark = document.createElement('span');
+                    mark.className = 'agent-stage-mark';
+                    mark.setAttribute('aria-hidden', 'true');
+                    const title = document.createElement('span');
+                    title.className = 'agent-stage-title';
+                    item.append(mark, title);
                     list.append(item);
                 }
 
-                const marks = { running: '⏳', done: '✓', failed: '✗' };
-                const colors = { running: 'inherit', done: '#347f24', failed: '#dc2626' };
-
-                item.textContent = (marks[stage.status] || '•') + '  ' + stage.title;
-                item.style.color = colors[stage.status] || 'inherit';
+                item.querySelector('.agent-stage-title').textContent = stage.title;
                 item.dataset.status = stage.status;
             }
 
@@ -1040,7 +1046,6 @@
                 clear: menuIcon('<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>'),
                 delete: menuIcon('<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><path d="M10 11v6"/><path d="M14 11v6"/>'),
             };
-            const PIN_ICON ='<svg class="chat-history-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>';
             const DOTS_ICON = '<svg class="chat-history-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>';
             // Значок ветки перед названием чата в истории: 14 px, штрих 1,75, скринридеру вместо него читается «Ветка».
             const HISTORY_BRANCH_MARK = '<span class="chat-history-branch-mark" title="Ветка" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.25"/><circle cx="6" cy="18" r="2.25"/><circle cx="18" cy="8" r="2.25"/><path d="M6 8.25v7.5M18 10.25V11a4 4 0 0 1-4 4H6"/></svg></span><span class="sr-only">Ветка. </span>';
@@ -1151,19 +1156,6 @@
                     });
 
                     body.append(...items.map((session) => {
-                        // Справа в строке: сегодня — время, вчера — «вчера», дальше — дата.
-                        const updatedDate = session.updatedAt ? new Date(session.updatedAt) : null;
-                        let updatedAt = '';
-                        if (updatedDate && !Number.isNaN(updatedDate.getTime())) {
-                            const dateSection = historyDateSectionId(session, bounds);
-                            if (dateSection === 'today') {
-                                updatedAt = updatedDate.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-                            } else if (dateSection === 'yesterday') {
-                                updatedAt = 'вчера';
-                            } else {
-                                updatedAt = updatedDate.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
-                            }
-                        }
                         const isActive = session.chat_id === activeChatId;
                         const isPinned = session.pinnedAt !== null;
                         const safeTitle = escapeHtml(session.title);
@@ -1175,11 +1167,9 @@
                         card.innerHTML = `
                             <button type="button" class="chat-history-open chat-history-open-row" data-focus-key="open:${safeId}" title="${safeTitle}"${isActive ? ' aria-current="true"' : ''}>
                                 ${session.isBranch ? HISTORY_BRANCH_MARK : ''}
-                                <span class="chat-history-title font-semibold">${safeTitle}</span>
-                                ${updatedAt ? `<span class="chat-history-time">${updatedAt}</span>` : ''}
+                                <span class="chat-history-title">${safeTitle}</span>
                             </button>
                             <div class="chat-history-actions">
-                                <button type="button" class="chat-history-pin" data-pin-toggle data-focus-key="pin:${safeId}" aria-pressed="${isPinned ? 'true' : 'false'}" aria-label="Закрепить чат: ${safeTitle}" title="${isPinned ? 'Открепить чат' : 'Закрепить чат'}">${PIN_ICON}</button>
                                 <button type="button" class="chat-history-menu-toggle" data-focus-key="menu:${safeId}" aria-label="Меню чата: ${safeTitle}" aria-haspopup="menu" title="Меню чата">${DOTS_ICON}</button>
                                 <div data-menu role="menu" class="chat-history-menu hidden fixed z-50 w-56 rounded-2xl border border-graphite-200 bg-white p-1.5 shadow-lg ring-1 ring-graphite-900/5">
                                     <button type="button" role="menuitem" data-action="pin" class="${menuItemClass}">${isPinned ? MENU_ICONS.unpin : MENU_ICONS.pin}<span>${isPinned ? 'Открепить' : 'Закрепить'}</span></button>
@@ -1193,20 +1183,23 @@
                             </div>
                         `;
                         const toggle = card.querySelector('.chat-history-menu-toggle');
-                        const pinButton = card.querySelector('[data-pin-toggle]');
                         const menu = card.querySelector('[data-menu]');
 
                         card.addEventListener('click', (event) => {
                             const target = event.target;
-                            if (target.closest('[data-menu]') || target.closest('.chat-history-menu-toggle') || target.closest('[data-pin-toggle]')) {
+                            if (target.closest('[data-menu]') || target.closest('.chat-history-menu-toggle')) {
                                 return;
                             }
 
                             openConversation(String(session.chat_id));
                         });
 
-                        pinButton?.addEventListener('click', () => {
-                            togglePinned(session.chat_id, !isPinned);
+                        // Долгое нажатие на телефоне и правая кнопка мыши открывают то же меню, что «···».
+                        card.addEventListener('contextmenu', (event) => {
+                            event.preventDefault();
+                            closeAllHistoryMenus();
+                            menu.classList.remove('hidden');
+                            placeHistoryMenu(menu, card);
                         });
 
                         toggle.addEventListener('click', (event) => {
@@ -1273,7 +1266,7 @@
                 pinRequestsInFlight.add(id);
                 const optimistic = shouldPin ? new Date().toISOString() : null;
                 conversation.pinned_at = optimistic;
-                historyFocusKey = `pin:${id}`;
+                historyFocusKey = `open:${id}`;
                 renderHistoryList();
 
                 try {
@@ -2387,6 +2380,7 @@
                 await fetchConversations();
             });
             elements.newChat.addEventListener('click', startNewChat);
+            document.getElementById('new-chat-compact')?.addEventListener('click', startNewChat);
             // Поле поиска всегда на виду; прежняя кнопка «Поиск цепочек» удалена.
             elements.historySearch?.addEventListener('input', () => {
                 historyFilter = elements.historySearch.value.trim();
@@ -2452,6 +2446,18 @@
                     applySidebarState(true);
                 }
             };
+
+            document.getElementById('history-backdrop')?.addEventListener('click', () => closeSidebarOnNarrowScreen());
+            const historyPanel = document.getElementById('chat-sidebar');
+            let swipeFrom = null;
+            historyPanel?.addEventListener('touchstart', (event) => { swipeFrom = event.touches[0]; }, { passive: true });
+            historyPanel?.addEventListener('touchend', (event) => {
+                const to = event.changedTouches[0];
+                if (swipeFrom && to.clientX - swipeFrom.clientX < -60 && Math.abs(to.clientY - swipeFrom.clientY) < 40) {
+                    closeSidebarOnNarrowScreen();
+                }
+                swipeFrom = null;
+            }, { passive: true });
 
             // На 1024–1279px три колонки не помещаются: колонка показателей сжималась до полоски.
             // Пока пользователь сам не выбирал, история на таких экранах свёрнута (возврат — кнопкой).

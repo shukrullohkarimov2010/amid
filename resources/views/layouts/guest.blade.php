@@ -6,7 +6,7 @@
         <meta name="csrf-token" content="{{ csrf_token() }}">
         <meta name="theme-color" content="#347f24">
         <meta name="color-scheme" content="light">
-        <title>{{ config('app.name', 'АМИД AI') }} — вход</title>
+        <title>{{ config('app.name', 'Амид AI') }} — вход</title>
 
         <link rel="preconnect" href="https://fonts.bunny.net" crossorigin>
         <link href="https://fonts.bunny.net/css?family=figtree:400,500,600,700,800&display=swap" rel="stylesheet">

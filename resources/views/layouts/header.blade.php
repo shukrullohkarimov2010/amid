@@ -8,13 +8,15 @@
     <button
         type="button"
         @click="openMobile()"
-        class="btn-ghost btn-icon -ml-1 lg:hidden"
+        class="app-menu-button btn-ghost btn-icon -ml-1 lg:hidden"
         :aria-expanded="mobileOpen"
         aria-controls="app-sidebar"
         aria-label="Открыть меню"
     >
         <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" d="M4 7h16M4 12h16M4 17h16"/></svg>
     </button>
+
+    <x-brand-lockup :href="route($workspaceRole?->routeName() ?? 'dashboard')" size="sm" class="app-header-brand" />
 
     {{-- Быстрый переход по разделам, доступным вашей роли. Это не поиск по данным:
          данные ищутся в чате. Пункты читаются из боковой панели. --}}
