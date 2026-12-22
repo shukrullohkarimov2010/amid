@@ -170,7 +170,7 @@ final class SqlAnswerComposerMechanismsTest extends TestCase
         $this->assertStringContainsString('рост — со знаком плюс, снижение — со знаком минус', $answer->content);
     }
 
-    public function test_the_default_period_and_the_first_loaded_day_are_said_first_by_the_code(): void
+    public function test_the_default_period_and_the_first_loaded_day_are_said_by_the_code_after_the_answer(): void
     {
         $result = new SqlResult(['revenue'], ['Float64'], [['revenue' => '5000']], 0.1, false);
         $columns = [['name' => 'revenue', 'source' => 'sales.revenue', 'kind' => 'money', 'title' => 'Выручка']];
@@ -178,7 +178,8 @@ final class SqlAnswerComposerMechanismsTest extends TestCase
         $assumed = $this->composed(new ScriptedLlm(['Выручка — 5 000 сомони.']), $result, $columns, ['periodAssumed' => true, 'period' => ['start' => '2026-11-11', 'end' => '2026-12-10', 'named' => null]], question: 'какая выручка');
         $september = $this->composed(new ScriptedLlm(['Выручка — 5 000 сомони.']), $result, $columns, ['period' => ['start' => '2026-09-01', 'end' => '2026-09-30', 'named' => 'сентябрь 2026']], question: 'выручка за сентябрь');
 
-        $this->assertStringStartsWith('Период в вопросе не назван: беру 11 ноября 2026 — 10 декабря 2026.', $assumed->content);
+        $this->assertStringStartsWith('Выручка — 5', $assumed->content);
+        $this->assertStringContainsString('Период в вопросе не назван: беру 11 ноября 2026 — 10 декабря 2026.', $assumed->content);
         $this->assertStringContainsString('есть только с 7 сентября 2026', $september->content);
     }
 
@@ -209,7 +210,8 @@ final class SqlAnswerComposerMechanismsTest extends TestCase
         $invented = $this->composed(new ScriptedLlm(['Выручка — 5 000 сомони.']), $result, $columns, ['lead' => 'Рост к прошлому году составил 17 %.']);
         $sqlish = $this->composed(new ScriptedLlm(['Выручка — 5 000 сомони.']), $result, $columns, ['lead' => "Взято product_name LIKE '%кукуруз%'."]);
 
-        $this->assertStringStartsWith('Показываю все фасовки кукурузы отдельно.', $plain->content);
+        $this->assertStringStartsWith('Выручка — 5', $plain->content);
+        $this->assertStringContainsString('Показываю все фасовки кукурузы отдельно.', $plain->content);
         $this->assertStringNotContainsString('17 %', $invented->content);
         $this->assertStringNotContainsString('LIKE', $sqlish->content);
     }

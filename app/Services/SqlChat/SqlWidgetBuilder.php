@@ -45,7 +45,8 @@ final class SqlWidgetBuilder
         $widgets = $result->rows === []
             ? $this->guidance(AnswerStatus::NoData, $period === null ? 'По заданным условиям совпадений нет.' : 'Нет подходящих строк за '.$this->periodCaption($period).'.')
             : $this->widgetsFor($result, $meanings, $period, [$context['data_first_available_date'] ?? null, $dataLast], $totalRows, $this->isComplete($result, $totalRows, $query), RequestedChartType::fromQuestion($question),
-                $query === null ? [] : array_keys(SqlClauses::constantTotals($query->sql, $result)));
+                $query === null ? [] : array_keys(SqlClauses::constantTotals($query->sql, $result)),
+                $question === null ? [] : TopicColumns::offTopic($question, $result, $meanings));
 
         $widgets = self::complete($widgets, $context + [
             'period_text' => $period === null ? null : $this->periodCaption($period),
@@ -72,10 +73,12 @@ final class SqlWidgetBuilder
      * @param  array{start: string, end: string, named: string|null}|null  $period
      * @param  array{0: string|null, 1: string|null}  $window  первый и последний день данных
      * @param  list<string>  $totals  колонки с общим итогом в каждой строке
+     * @param  list<string>  $offTopic  служебные колонки, о которых не спрашивали
      * @return list<array<string, mixed>>
      */
-    private function widgetsFor(SqlResult $result, array $meanings, ?array $period, array $window, ?int $totalRows, bool $complete, ?string $requested, array $totals = []): array
+    private function widgetsFor(SqlResult $result, array $meanings, ?array $period, array $window, ?int $totalRows, bool $complete, ?string $requested, array $totals = [], array $offTopic = []): array
     {
+        $meanings = array_diff_key($meanings, array_flip($offTopic));
         $visible = array_filter($meanings, fn (ColumnMeaning $meaning): bool => preg_match(self::SERVICE, $meaning->name) !== 1 && ! $this->isFlag($meaning, $result));
         $visible = $this->withoutRepeats($visible, $result->rows);
         $result = $this->withClockHours($result, $visible);

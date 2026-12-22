@@ -270,6 +270,6 @@ it('explains an empty result with what the warehouse actually holds', function (
 
     expect($store[0])->toContain('store_number = 25')
         ->and(implode(' ', $store))->toContain('от 1 до 21')
-        ->and(implode(' ', $period))->toContain('по 10.12.2026')
+        ->and(implode(' ', $period))->toContain('по '.date('d.m.Y', strtotime((string) app(SemanticCatalog::class)->dataWindow('sales')['last_date'])))
         ->and($word[0])->toContain('product_name');
 });

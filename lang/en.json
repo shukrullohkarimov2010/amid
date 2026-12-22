@@ -341,5 +341,6 @@
     "без «:value» в названии": "without \":value\" in the name",
     "кроме": "except",
     "поставщик": "supplier",
-    "«:month» — неполный месяц (данные с :first по :last), поэтому его суммы нельзя напрямую сравнивать с полным месяцем.": "\":month\" is an incomplete month (data from :first to :last), so its totals cannot be compared directly with a full month."
+    "«:month» — неполный месяц (данные с :first по :last), поэтому его суммы нельзя напрямую сравнивать с полным месяцем.": "\":month\" is an incomplete month (data from :first to :last), so its totals cannot be compared directly with a full month.",
+    "Примечания: :items": "Notes: :items"
 }

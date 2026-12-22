@@ -98,6 +98,11 @@ final class SqlAnalyticsWidgets
             $byType[$widget['type']] ??= $widget;
         }
 
+        // Матрица двух пропорциональных величин (доля от того же числа, соседние периоды) — прямая линия, а не разбор.
+        if (isset($byType['quadrant']) && $this->isProportional($byType['quadrant']['points'] ?? [])) {
+            unset($byType['quadrant']);
+        }
+
         // Прирост «день к дню» на длинном ряду — шум: его место занимают среднее скользящее и дни недели.
         $grain = $dates ? self::grain($labels) : null;
 
@@ -198,6 +203,13 @@ final class SqlAnalyticsWidgets
                 if (count(array_unique($values)) > 1 && ($values === $descending || $values === $ascending)) {
                     return $name;
                 }
+            }
+        }
+
+        // Колонка изменения — то, ради чего сравнивали: разбор строится вокруг неё, а не вокруг одного из периодов.
+        foreach ($candidates as $name) {
+            if ($measures[$name]->kind === ColumnMeaning::MONEY && preg_match('/change|diff|delta|изменени|прирост/iu', $name.' '.$measures[$name]->title) === 1) {
+                return $name;
             }
         }
 
@@ -322,14 +334,47 @@ final class SqlAnalyticsWidgets
             $items[] = ['label' => $chart['labels'][$index], 'value' => $value];
         }
 
-        usort($items, static fn (array $a, array $b): int => $b['value'] <=> $a['value']);
-        $widgets = [['type' => 'top-list', 'title' => 'Лидеры: '.Measures::title($lead), 'items' => array_slice($items, 0, self::TOP_ITEMS)]];
+        // Запрос отсортирован по возрастанию («меньше всего», «сильнее всего упали»): список начинается с того же конца.
+        $ascending = $values;
+        sort($ascending);
+        $fromBottom = count(array_unique($values)) >= self::MIN_ITEMS && $values === $ascending;
+        usort($items, static fn (array $a, array $b): int => $fromBottom ? $a['value'] <=> $b['value'] : $b['value'] <=> $a['value']);
+        $heading = match (true) {
+            ! $fromBottom => 'Лидеры',
+            min($values) < 0 => 'Наибольшее снижение',
+            default => 'Меньше всего',
+        };
+        $widgets = [['type' => 'top-list', 'title' => $heading.': '.Measures::title($lead), 'items' => array_slice($items, 0, self::TOP_ITEMS)]];
 
         if (Measures::isAdditive($lead) && count($items) <= self::MAX_SHARE_ITEMS && min($values) >= 0 && array_sum($values) > 0) {
             $widgets[] = ['type' => 'share-bar', 'title' => 'Доли: '.Measures::title($lead), 'items' => $items];
         }
 
         return $widgets;
+    }
+
+    /**
+     * @param  list<array{x: float|int, y: float|int}>  $points
+     */
+    private function isProportional(array $points): bool
+    {
+        $count = count($points);
+
+        if ($count < 2) {
+            return false;
+        }
+
+        $meanX = array_sum(array_column($points, 'x')) / $count;
+        $meanY = array_sum(array_column($points, 'y')) / $count;
+        $together = $spreadX = $spreadY = 0.0;
+
+        foreach ($points as $point) {
+            $together += ($point['x'] - $meanX) * ($point['y'] - $meanY);
+            $spreadX += ($point['x'] - $meanX) ** 2;
+            $spreadY += ($point['y'] - $meanY) ** 2;
+        }
+
+        return $spreadX > 0 && $spreadY > 0 && abs($together) / sqrt($spreadX * $spreadY) >= 0.98;
     }
 
     /**

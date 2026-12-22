@@ -142,7 +142,7 @@ final class CommonDefectsTest extends TestCase
         );
 
         $this->assertStringContainsString('**Вся выручка — 500,00 сомони.**', $answer->content);
-        $this->assertStringContainsString('Уже показано человеку перед твоим текстом', $llm->userOf(0));
+        $this->assertStringContainsString('Вместе с твоим текстом человек увидит', $llm->userOf(0));
         $this->assertStringContainsString('всего 500,00 сомони', $answer->content);
     }
 

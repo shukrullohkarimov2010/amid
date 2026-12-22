@@ -202,7 +202,7 @@ final class SqlAnswerComposerTest extends TestCase
         $this->assertStringContainsString('| Магазин |', $invented->content);
     }
 
-    public function test_a_window_beyond_the_loaded_data_is_named_first_by_the_code(): void
+    public function test_a_window_beyond_the_loaded_data_is_named_by_the_code_right_after_the_answer(): void
     {
         $run = $this->makeRun($this->oneNumber('5000'), [
             'interpretation' => 'Выручка сети за декабрь 2026.',
@@ -212,7 +212,8 @@ final class SqlAnswerComposerTest extends TestCase
 
         $answer = $this->compose(new ScriptedLlm(['Выручка — 5 000 сомони.']), $run, 'выручка за декабрь');
 
-        $this->assertStringStartsWith('*Запрошено:* декабрь 2026', $answer->content);
+        $this->assertStringStartsWith('Выручка — 5', $answer->content);
+        $this->assertStringContainsString('*Запрошено:* декабрь 2026', $answer->content);
         $this->assertStringContainsString('показан период 1 декабря 2026 — 18 декабря 2026', $answer->content);
         $this->assertStringContainsString("Выручка — 5\u{00A0}000,00 сомони.", $answer->content);
     }
