@@ -35,6 +35,8 @@ final class Popularity
     {
         // «Чтобы они тоже лучше продавались» — цель совета, а не просьба показать, что продаётся лучше.
         $text = (string) preg_replace('/(?<!\p{L})(?:чтоб\p{L}*|что\s+бы)(?!\p{L})[^?.!,;]*/iu', ' ', $question);
+        // «Не продаются больше 30 дней» — это срок без продаж, а не «продаются больше».
+        $text = (string) preg_replace('/(?<!\p{L})не\s+(?:\p{L}+\s+)?'.self::SOLD.'(?:\s+уже)?\s+(?:больше|более|дольше|свыше)(?=\s+(?:чем\s+)?(?:\d|недел|месяц|год))/iu', ' ', $text);
         $lists = [];
         $more = '(?:больше|чаще|лучше)';
         $less = '(?:меньше|реже|хуже|плохо|слабо|медленн\p{L}*)';
@@ -94,8 +96,17 @@ final class Popularity
     {
         $lists = self::lists($question);
 
-        if ($lists === [] || self::measure($question) !== 'receipts'
-            || preg_match('/\bgroup\s+by\b[^()]*\bproduct_name\b/i', $sql) !== 1 || preg_match('/\border\s+by\b/i', $sql) !== 1) {
+        if ($lists === [] || self::measure($question) !== 'receipts') {
+            return [];
+        }
+
+        // «Каких ходовых товаров хватит меньше чем на 3 дня»: ходовые — это часть ассортимента, а не всё проданное,
+        // иначе «ходовыми» называются все товары с малым запасом.
+        if (in_array(self::TOP, $lists, true) && preg_match('/\bstock(?:_coverage)?\b/i', $sql) === 1 && preg_match('/\blimit\s+\d+\s*\)/i', $sql) !== 1) {
+            return ['«Ходовые» — это не все проданные товары. Сначала вложенным списком возьми первые 100 товаров этого отбора по числу чеков (uniqExact(document_id) за последние 30 полных дней, '.self::WITHOUT_BAGS.', ORDER BY этого числа DESC LIMIT 100), а остатки и сроки отбирай уже среди них; назови это в assumptions.'];
+        }
+
+        if (preg_match('/\bgroup\s+by\b[^()]*\bproduct_name\b/i', $sql) !== 1 || preg_match('/\border\s+by\b/i', $sql) !== 1) {
             return [];
         }
 

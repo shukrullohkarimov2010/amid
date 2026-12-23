@@ -21,13 +21,6 @@ final class ProductStoreBreakdown
      */
     private const STORE_LIMIT = 500;
 
-    /**
-     * Себестоимость строки продажи меньше этой доли её выручки считается отсутствующей: в данных встречаются
-     * нули и копейки вместо себестоимости, и маржа там почти равна выручке. Доля — граница здравого смысла,
-     * а не настройка: розничной наценки в 100 раз не бывает.
-     */
-    private const MISSING_COST_SHARE = '0.01';
-
     public function __construct(
         private readonly ClickHouseService $clickHouse,
         private readonly AnalyticsSchema $schema,
@@ -37,8 +30,8 @@ final class ProductStoreBreakdown
      * @return array{
      *     product: string,
      *     period: array{start: string, end: string},
-     *     stores: list<array{store: string, revenue: float, margin: float, quantity: float, orders: int, share_percent: float|null, cost_missing_percent: float|null}>,
-     *     totals: array{stores: int, revenue: float, margin: float, quantity: float, orders: int, share_percent: float|null, cost_missing_percent: float|null}
+     *     stores: list<array{store: string, revenue: float, margin: float|null, quantity: float, orders: int, share_percent: float|null, cost_missing_percent: float|null}>,
+     *     totals: array{stores: int, revenue: float, margin: float|null, quantity: float, orders: int, share_percent: float|null, cost_missing_percent: float|null}
      * }
      */
     public function for(string $product, string $start, string $end): array
@@ -63,7 +56,7 @@ final class ProductStoreBreakdown
         );
 
         $rows = $this->clickHouse->readQuery(sprintf(
-            'SELECT warehouse AS store_name, sum(revenue) AS revenue_sum, sum(margin) AS margin_sum, sum(quantity) AS quantity_sum, uniqExact(document_id) AS orders_sum, sumIf(revenue, abs(cost) <= abs(revenue) * '.self::MISSING_COST_SHARE.') AS uncosted_sum '
+            'SELECT warehouse AS store_name, sum(revenue) AS revenue_sum, '.CostRule::MARGIN.' AS margin_sum, sum(quantity) AS quantity_sum, uniqExact(document_id) AS orders_sum, sumIf(sales.revenue, NOT ('.CostRule::KNOWN.')) AS uncosted_sum '
             .'FROM %s WHERE %s GROUP BY warehouse ORDER BY revenue_sum DESC, store_name LIMIT %d',
             $table,
             $where,
@@ -72,7 +65,7 @@ final class ProductStoreBreakdown
 
         // Итог — отдельным запросом: число различных чеков по всем магазинам вместе не обязано равняться сумме по магазинам.
         $total = $this->clickHouse->readQuery(sprintf(
-            'SELECT sum(revenue) AS revenue_sum, sum(margin) AS margin_sum, sum(quantity) AS quantity_sum, uniqExact(document_id) AS orders_sum, sumIf(revenue, abs(cost) <= abs(revenue) * '.self::MISSING_COST_SHARE.') AS uncosted_sum FROM %s WHERE %s',
+            'SELECT sum(revenue) AS revenue_sum, '.CostRule::MARGIN.' AS margin_sum, sum(quantity) AS quantity_sum, uniqExact(document_id) AS orders_sum, sumIf(sales.revenue, NOT ('.CostRule::KNOWN.')) AS uncosted_sum FROM %s WHERE %s',
             $table,
             $where,
         ))[0] ?? [];
@@ -82,7 +75,7 @@ final class ProductStoreBreakdown
         $stores = array_map(static fn (array $row): array => [
             'store' => (string) ($row['store_name'] ?? ''),
             'revenue' => round((float) ($row['revenue_sum'] ?? 0), 2),
-            'margin' => round((float) ($row['margin_sum'] ?? 0), 2),
+            'margin' => self::money($row['margin_sum'] ?? null),
             'quantity' => round((float) ($row['quantity_sum'] ?? 0), 3),
             'orders' => (int) ($row['orders_sum'] ?? 0),
             'share_percent' => Metrics::share((float) ($row['revenue_sum'] ?? 0), $totalRevenue),
@@ -96,12 +89,18 @@ final class ProductStoreBreakdown
             'totals' => [
                 'stores' => count($stores),
                 'revenue' => $totalRevenue,
-                'margin' => round((float) ($total['margin_sum'] ?? 0), 2),
+                'margin' => self::money($total['margin_sum'] ?? null),
                 'quantity' => round((float) ($total['quantity_sum'] ?? 0), 3),
                 'orders' => (int) ($total['orders_sum'] ?? 0),
                 'share_percent' => $stores === [] || $totalRevenue == 0.0 ? null : 100.0,
                 'cost_missing_percent' => Metrics::share((float) ($total['uncosted_sum'] ?? 0), $totalRevenue),
             ],
         ];
+    }
+
+    /** Маржа пустая, когда себестоимости нет ни в одной строке: ноль означал бы «продавали без прибыли». */
+    private static function money(mixed $value): ?float
+    {
+        return is_numeric($value) ? round((float) $value, 2) : null;
     }
 }

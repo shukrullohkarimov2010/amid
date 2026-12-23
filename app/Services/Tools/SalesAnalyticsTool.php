@@ -10,6 +10,7 @@ use App\Exceptions\DataSourceUnavailableException;
 use App\Exceptions\UnsafeQueryException;
 use App\Models\User;
 use App\Services\Analytics\AnalyticsSchema;
+use App\Services\Analytics\CostRule;
 use App\Services\Analytics\DataFreshnessProbe;
 use App\Services\Analytics\PeriodResolver;
 use App\Services\Data\ClickHouseHealthCheck;
@@ -302,7 +303,8 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
         $query = 'SELECT count() AS source_row_count, '
             .'sum(revenue) AS total_revenue, '
             .'sum(cost) AS total_cost, '
-            .'sum(margin) AS total_margin '
+            .CostRule::MARGIN.' AS total_margin, '
+            .CostRule::REVENUE.' AS revenue_with_cost '
             ."FROM {$this->table('sales')} "
             ."WHERE {$where}";
 
@@ -325,7 +327,8 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
         $row = $rows[0] ?? [];
         $totalRevenue = (float) ($row['total_revenue'] ?? 0);
         $totalCost = (float) ($row['total_cost'] ?? 0);
-        $totalMargin = (float) ($row['total_margin'] ?? 0);
+        $totalMargin = $this->knownNumber($row['total_margin'] ?? null);
+        $revenueWithCost = (float) ($row['revenue_with_cost'] ?? 0);
 
         return $this->success([
             'metric' => 'margin',
@@ -334,7 +337,9 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             'total_revenue' => $totalRevenue,
             'total_cost' => $totalCost,
             'total_margin' => $totalMargin,
-            'margin_percent' => $totalRevenue > 0 ? round(($totalMargin / $totalRevenue) * 100, 2) : null,
+            'margin_percent' => $totalMargin !== null && $revenueWithCost > 0 ? round(($totalMargin / $revenueWithCost) * 100, 2) : null,
+            'revenue_with_cost' => $revenueWithCost,
+            'note' => 'Маржа и рентабельность — по строкам продаж с известной себестоимостью.',
             'data_source' => 'clickhouse',
         ]);
     }
@@ -474,11 +479,11 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
         $comparisonWhere = $this->buildWhereClause($comparisonRange, $category, $warehouse);
 
         // Optimized: single query via UNION ALL to get both periods in one HTTP call
-        $query = 'SELECT sum(revenue) AS revenue, sum(margin) AS margin, count() AS source_row_count, '
+        $query = 'SELECT sum(revenue) AS revenue, '.CostRule::MARGIN.' AS margin, '.CostRule::REVENUE.' AS revenue_with_cost, count() AS source_row_count, '
             ."'current' AS period_label "
             ."FROM {$this->table('sales')} WHERE {$currentWhere} "
             .'UNION ALL '
-            .'SELECT sum(revenue) AS revenue, sum(margin) AS margin, count() AS source_row_count, '
+            .'SELECT sum(revenue) AS revenue, '.CostRule::MARGIN.' AS margin, '.CostRule::REVENUE.' AS revenue_with_cost, count() AS source_row_count, '
             ."'comparison' AS period_label "
             ."FROM {$this->table('sales')} WHERE {$comparisonWhere}";
 
@@ -492,11 +497,11 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
         foreach ($rows as $row) {
             $label = $row['period_label'] ?? '';
             if (! in_array($label, ['current', 'comparison'], true) || array_key_exists($label, $sides)
-                || ! is_numeric($row['revenue'] ?? null) || ! is_numeric($row['margin'] ?? null)) {
+                || ! is_numeric($row['revenue'] ?? 0) || ! is_numeric($row['margin'] ?? 0)) {
                 throw DataSourceUnavailableException::clickHouse();
             }
             $sides[$label] = isset($row['source_row_count']) && (int) $row['source_row_count'] === 0
-                ? null : ['revenue' => (float) $row['revenue'], 'margin' => (float) $row['margin']];
+                ? null : ['revenue' => (float) ($row['revenue'] ?? 0), 'margin' => $this->knownNumber($row['margin'] ?? null), 'revenue_with_cost' => (float) ($row['revenue_with_cost'] ?? 0)];
         }
         if (count($sides) !== 2) {
             throw DataSourceUnavailableException::clickHouse();
@@ -544,15 +549,15 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             'current' => [
                 'revenue' => $currentRevenue,
                 'margin' => $currentMargin,
-                'margin_percent' => $currentRevenue > 0
-                    ? round($currentMargin / $currentRevenue * 100, 2)
+                'margin_percent' => $currentMargin !== null && $current['revenue_with_cost'] > 0
+                    ? round($currentMargin / $current['revenue_with_cost'] * 100, 2)
                     : null,
             ],
             'comparison' => [
                 'revenue' => $comparisonRevenue,
                 'margin' => $comparisonMargin,
-                'margin_percent' => $comparisonRevenue > 0
-                    ? round($comparisonMargin / $comparisonRevenue * 100, 2)
+                'margin_percent' => $comparisonMargin !== null && $comparison['revenue_with_cost'] > 0
+                    ? round($comparisonMargin / $comparison['revenue_with_cost'] * 100, 2)
                     : null,
             ],
             // Процент от нулевой базы не определён: прежний «0 %» читался как
@@ -560,13 +565,17 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             'changes' => [
                 'revenue_abs' => round($currentRevenue - $comparisonRevenue, 2),
                 'revenue_pct' => $comparisonRevenue > 0 ? round((($currentRevenue - $comparisonRevenue) / $comparisonRevenue) * 100, 2) : null,
-                'margin_abs' => round($currentMargin - $comparisonMargin, 2),
-                'margin_pct' => $comparisonMargin > 0 ? round((($currentMargin - $comparisonMargin) / $comparisonMargin) * 100, 2) : null,
+                'margin_abs' => $currentMargin === null || $comparisonMargin === null ? null : round($currentMargin - $comparisonMargin, 2),
+                'margin_pct' => $currentMargin === null || $comparisonMargin === null || $comparisonMargin <= 0 ? null : round((($currentMargin - $comparisonMargin) / $comparisonMargin) * 100, 2),
             ],
         ];
 
         $parts = [];
         foreach (['revenue' => 'Выручка', 'margin' => 'Маржа'] as $key => $label) {
+            if ($payload['changes'][$key.'_abs'] === null) {
+                continue;
+            }
+
             $percent = $payload['changes'][$key.'_pct'];
             $parts[] = sprintf('%s за %s – %s относительно %s – %s: изменение на %s%s%s.',
                 $label, $dateRange['start'], $dateRange['end'], $comparisonRange['start'], $comparisonRange['end'],
@@ -955,7 +964,8 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
         $query = 'SELECT '
             ."'' AS category, "
             .'sum(revenue) AS revenue, '
-            .'sum(margin) AS margin, '
+            .CostRule::MARGIN.' AS margin, '
+            .CostRule::REVENUE.' AS revenue_with_cost, '
             .'count(DISTINCT document_id) AS total_orders, '
             .'count() AS source_row_count, 1 AS is_summary '
             ."FROM {$this->table('sales')} "
@@ -965,6 +975,7 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             .'category, '
             .'sum(revenue) AS revenue, '
             .'0 AS margin, '
+            .'0 AS revenue_with_cost, '
             .'0 AS total_orders, '
             .'0 AS source_row_count, 0 AS is_summary '
             ."FROM {$this->table('sales')} "
@@ -992,14 +1003,16 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
         }
 
         $revenue = 0.0;
-        $margin = 0.0;
+        $margin = null;
+        $revenueWithCost = 0.0;
         $totalOrders = 0;
         $topCategory = null;
 
         foreach ($rows as $row) {
             if (($row['is_summary'] ?? 0) == 1) {
                 $revenue = (float) ($row['revenue'] ?? 0);
-                $margin = (float) ($row['margin'] ?? 0);
+                $margin = $this->knownNumber($row['margin'] ?? null);
+                $revenueWithCost = (float) ($row['revenue_with_cost'] ?? 0);
                 $totalOrders = (int) ($row['total_orders'] ?? 0);
             } else {
                 $topCategory = $row['category'] ?? null;
@@ -1012,12 +1025,18 @@ class SalesAnalyticsTool extends BaseTool implements RequiresDataSource
             'currency' => Currency::connected(),
             'revenue' => $revenue,
             'margin' => $margin,
-            'margin_percent' => $revenue > 0 ? round(($margin / $revenue) * 100, 2) : null,
+            'margin_percent' => $margin !== null && $revenueWithCost > 0 ? round(($margin / $revenueWithCost) * 100, 2) : null,
             'average_check' => $totalOrders > 0 ? round($revenue / $totalOrders, 2) : null,
             'total_orders' => $totalOrders,
             'top_category' => $topCategory,
             'data_source' => 'clickhouse',
         ]);
+    }
+
+    /** Сумма, которой может не быть: маржа неизвестна, когда себестоимость не заведена ни в одной строке отбора. */
+    private function knownNumber(mixed $value): ?float
+    {
+        return is_numeric($value) ? (float) $value : null;
     }
 
     /**

@@ -341,6 +341,21 @@ final class SqlRunLoopMechanismsTest extends TestCase
         $this->assertStringContainsString('margin_known', (string) $run->plan->sql);
     }
 
+    public function test_a_margin_percent_over_all_revenue_is_sent_back_before_it_is_run(): void
+    {
+        $llm = new ScriptedLlm([
+            $this->reply('SELECT 100 * sum(margin_known) / nullIf(sum(revenue), 0) AS margin FROM sales WHERE '.self::DATES),
+            $this->reply('SELECT 100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0) AS margin FROM sales WHERE '.self::DATES),
+        ]);
+        $executor = new FakeSqlExecutor([$this->revenue('30'), FakeSqlExecutor::result([], [], [])]);
+
+        $run = $this->answer('Маржа за ноябрь в процентах', $llm, $executor);
+
+        $this->assertCount(2, $llm->calls);
+        $this->assertSame('margin', $run->problems[0]['kind']);
+        $this->assertStringContainsString('revenue_with_cost', (string) $run->plan->sql);
+    }
+
     public function test_write_offs_are_never_one_sum_of_all_kinds(): void
     {
         $this->validator = new FakeSqlValidator(views: ['writeoffs']);
@@ -380,8 +395,9 @@ final class SqlRunLoopMechanismsTest extends TestCase
 
         $run = $this->answer('Почему выросла выручка в ноябре к октябрю?', new ScriptedLlm([$this->reply($sql, ['period' => $period])]), new FakeSqlExecutor([$months, $cohort]));
 
-        $this->assertStringContainsString('«Амид-19» (октябрь — 10 из 31 дней)', $run->notes[0]);
-        $this->assertStringContainsString('работавшим весь отрезок, −10,0 %, по всей сети +25,0 %', $run->notes[0]);
+        // Новый магазин меняет ответ с «упала» на «выросла»: об этом говорят первыми строками.
+        $this->assertStringContainsString('«Амид-19» (октябрь — 10 из 31 дней)', $run->headlines[0]);
+        $this->assertStringContainsString('работавшим весь отрезок, −10,0 %, по всей сети +25,0 %', $run->headlines[0]);
     }
 
     public function test_goods_that_sell_but_have_no_stock_record_are_named_with_a_shortage_list(): void

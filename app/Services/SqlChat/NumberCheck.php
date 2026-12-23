@@ -112,12 +112,12 @@ final class NumberCheck
             }
             // Срок как условие («за 30 дней», «меньше 14 дней») берётся из запроса, а не из ячеек; «продажи были 30 дней» — из ячеек.
             if ($kind === 'days'
-                && preg_match('/(?<![\p{L}])(?:за(?: последни[ех])?|последни[ех]|меньше|менее|больше|более|свыше|порог\p{L}*(?: в)?|в течение|горизонт\p{L}*(?: в)?|период\p{L}*(?: в)?)\s*$/iu', $prefix) === 1) {
+                && preg_match('/(?<![\p{L}])(?:за(?: последни[ех])?|последни[ех]|(?:меньше|менее|больше|более|дольше)(?: чем)?(?: на)?|свыше|порог\p{L}*(?: в)?|в течение|горизонт\p{L}*(?: в)?|период\p{L}*(?: в)?)\s*$/iu', $prefix) === 1) {
                 $values = [...$values, ...$dayLimits];
             }
             $negative = preg_match('/(?:[−-]|(?:снижение|снизил\p{L}*|упал\p{L}*|падение|уменьшил\p{L}*)\s+(?:на\s+)?)$/iu', $prefix) === 1;
             $positive = preg_match('/(?:\+|(?:рост|вырос\p{L}*|увеличил\p{L}*)\s+(?:на\s+)?)$/iu', $prefix) === 1;
-            $hit = null;
+            $matching = [];
 
             foreach ($values as $signed) {
                 if (($negative && $signed > 0) || ($positive && $signed < 0)) {
@@ -125,13 +125,11 @@ final class NumberCheck
                 }
                 $value = abs($signed);
                 if (abs(round($value / $scale, $decimals) - $number) < 1e-6) {
-                    if ($hit !== null && round($hit, 2) !== round($value, 2)) {
-                        $hit = null;
-                        break;
-                    }
-                    $hit = $value;
+                    $matching[] = $value;
                 }
             }
+
+            $hit = $this->pick($matching, $number * $scale, in_array($kind, ['percent', 'money'], true));
 
             if ($hit === null && $kind === null) {
                 foreach ($exact as $candidate) {
@@ -179,6 +177,28 @@ final class NumberCheck
         return ['bad' => [], 'text' => $text];
     }
 
+    /**
+     * Значение таблицы, которое стоит за числом. Равное точно берётся сразу. Несколько разных значений, округляющихся к
+     * одному числу, мешают только там, где код переписывает число (проценты и суммы): «3 дня» при ячейке 2,7 и сроке 3 —
+     * подтверждённое число.
+     *
+     * @param  list<float>  $matching
+     */
+    private function pick(array $matching, float $written, bool $rewritten): ?float
+    {
+        foreach ($matching as $value) {
+            if (abs($value - $written) < 1e-9) {
+                return $value;
+            }
+        }
+
+        if ($rewritten && count(array_unique(array_map(static fn (float $value): string => number_format($value, 2, '.', ''), $matching))) > 1) {
+            return null;
+        }
+
+        return $matching[0] ?? null;
+    }
+
     private function canonical(float $value, string $language): string
     {
         return NumberFormat::number($value, 2, $language, "\u{00A0}");
@@ -200,7 +220,8 @@ final class NumberCheck
                     $value = (float) $cell;
                     $pools['any'][] = $value;
                     $meaning = $meanings[$name] ?? null;
-                    $label = mb_strtolower($name.' '.($meaning?->title ?? ''));
+                    // «Чеков за 30 дней» — это чеки: срок в подписи не делает колонку сроком.
+                    $label = (string) preg_replace('/(?<!\p{L})(?:за|в течение)\s+(?:последни[ех]\s+)?\d*\s*(?:дн\p{L}*|день|суток|сутки)(?!\p{L})/u', '', mb_strtolower($name.' '.($meaning?->title ?? '')));
 
                     if ($meaning?->kind === ColumnMeaning::PERCENT) {
                         $pools['percent'][] = $value;

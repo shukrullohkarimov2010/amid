@@ -30,7 +30,7 @@ final readonly class SqlPlan
      * @param  string|null  $lead  допущение первой строкой ответа («Показываю все фасовки …»)
      * @param  array{base: string, current: string}|null  $comparison  сравнение двух окон или объектов: что база и что сравнивается
      * @param  list<array{what: string, column: string|null, period: array{start: string, end: string}|null}>  $parts  части вопроса и где на каждую ответ
-     * @param  array{goal:string,scope:string,show?:list<'top'|'bottom'>,by?:'money'|'quantity'}|null  $consultation
+     * @param  array{goal:string,scope:string,show?:list<'top'|'bottom'>,by?:'money'|'quantity',store?:'weakest'|'strongest'}|null  $consultation
      * @param  array{rows:list<array<string,string|int>>,filters:list<array{column:string,op:string,value:mixed}>,shops_only?:bool}|null  $selection
      */
     public function __construct(
@@ -99,6 +99,14 @@ final readonly class SqlPlan
             'lead' => $lead,
             'period' => $this->period ?? SqlPeriod::derivedFrom($sql),
         ]);
+    }
+
+    /**
+     * @param  list<array{name:string,title:string,source:string|null,kind:string|null}>  $columns
+     */
+    public function withResultColumns(array $columns): self
+    {
+        return $this->copy(['resultColumns' => $columns]);
     }
 
     public function withLead(?string $lead): self

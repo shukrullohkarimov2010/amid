@@ -81,6 +81,18 @@ final readonly class SalesConsultation
         $dates = "date >= '{$start}' AND date <= '{$end}'";
         $range = $compare ? "(({$dates}) OR (date >= '{$baseline}' AND date <= '{$baseEnd}'))" : $dates;
         $queries = [];
+        // «Самый слабый магазин» не назван: его находит код, и весь разбор идёт по нему.
+        $picked = null;
+        $wanted = $advice['store'] ?? self::storeWanted($request->question);
+        if ($wanted !== null && ! $previous && self::storeFilters($selection['filters']) === []) {
+            $picked = $this->pickStore($wanted, $dates, $filter, $scope, $queries);
+            if ($picked !== null) {
+                $condition = ['column' => 'store', 'op' => '=', 'value' => $picked['store']];
+                $selection['filters'][] = $condition;
+                $filter .= ' AND '.SalesSelection::conditions([$condition])[0];
+            }
+        }
+        $focus = self::storeFocus($selection);
         foreach ($plan->filters as $condition) {
             if ($condition['column'] === 'category' && strtolower($condition['op']) === 'contains') {
                 $categories = $this->read("SELECT category FROM sales WHERE day_complete = 1 AND {$dates}{$filter} GROUP BY category ORDER BY category LIMIT 5", $scope, $queries);
@@ -137,11 +149,12 @@ final readonly class SalesConsultation
 
         // Совет по фактам идёт первым: тяжёлые запросы прежнего отчёта нужны, только если совет не получился.
         if (config('chat.sql.advice', true)) {
-            $collected = $this->businessFacts->collect($filter, ['start' => $start, 'end' => $end, 'baseline' => $compare ? $baseline : null, 'base_end' => $compare ? $baseEnd : null], $scope, $goal);
+            $collected = $this->businessFacts->collect($filter, ['start' => $start, 'end' => $end, 'baseline' => $compare ? $baseline : null, 'base_end' => $compare ? $baseEnd : null], $scope, $goal, $focus);
             $sections = $collected['sections'];
             $heading = 'полные дни продаж за '.$periodText
                 .($compare ? ', сравнение с '.SqlValueFormat::rangeText($baseline, $baseEnd, $request->language) : '')
                 .'; отбор: '.implode(', ', $labels)
+                .($picked === null ? '' : '; '.self::pickedNote($wanted, $picked))
                 .($collected['warnings'] === [] ? '' : '; '.implode(', ', $collected['warnings']))
                 .($collected['skipped'] === [] ? '' : '; не удалось проверить: '.implode(', ', $collected['skipped']));
             $text = $this->writer->write($request->question, $heading, $sections, $request->language);
@@ -255,12 +268,100 @@ final readonly class SalesConsultation
         ];
         $views = $stock === null ? ['sales'] : ['sales', 'stock_coverage'];
 
-        return $this->answered($request, $plan, $report->compose($facts, $labels), $common + [
+        // Запасной отчёт шаблоном: кого приложение сочло самым слабым или сильным, сказано и в нём.
+        $note = $picked === null ? '' : '**Какой магазин разобран:** '.self::pickedNote($wanted, $picked).".\n\n";
+
+        return $this->answered($request, $plan, $note.$report->compose($facts, $labels), $common + [
             'rows' => $summary, 'row_count' => count($summary), 'total_rows' => count($summary),
             'columns' => array_keys($summary[0] ?? []), 'truncated' => false, 'views' => $views,
             'view_titles' => array_map($this->catalog->viewTitle(...), $views),
             'consultation' => $facts, 'advice_facts' => [],
         ], $queries, $facts, $totals, $selection['filters']);
+    }
+
+    /**
+     * Просит ли вопрос разобрать самый слабый или самый сильный магазин, не называя его. Обычно это отмечает модель;
+     * слова — страховка на случай, когда она не отметила.
+     *
+     * @return 'weakest'|'strongest'|null
+     */
+    private static function storeWanted(string $question): ?string
+    {
+        $shop = '(?:магазин|филиал|торгов\p{L}+\s+точк)';
+
+        return match (true) {
+            preg_match('/(?<![\p{L}])(?:слаб|отста|худш|проблемн)\p{L}*\s+(?:\p{L}+\s+)?'.$shop.'|(?<![\p{L}])сам\p{L}*\s+плох\p{L}*\s+'.$shop.'|'.$shop.'\p{L}*\s+с\s+(?:самой\s+)?(?:наименьш|низк|маленьк|меньш)\p{L}*\s+выручк/iu', $question) === 1 => 'weakest',
+            preg_match('/(?<![\p{L}])(?:сильн(?:ый|ом|ого|ому|ым)|сильнейш\p{L}*|лучш(?:ий|ем|его|ему|им)|успешн\p{L}*)\s+'.$shop.'/iu', $question) === 1 => 'strongest',
+            default => null,
+        };
+    }
+
+    /**
+     * @param  list<array{column:string,op:string,value:mixed}>  $filters
+     * @return list<array{column:string,op:string,value:mixed}>
+     */
+    private static function storeFilters(array $filters): array
+    {
+        return array_values(array_filter($filters, static fn (array $filter): bool => in_array($filter['column'], ['store', 'store_number'], true)));
+    }
+
+    /**
+     * Разбирается один магазин: его условие и тот же отбор без него — для сравнения с остальными.
+     *
+     * @param  array{rows:list<array<string,string|int>>,filters:list<array{column:string,op:string,value:mixed}>}  $selection
+     * @return array{peers: string, condition: string}|null
+     */
+    private static function storeFocus(array $selection): ?array
+    {
+        $own = self::storeFilters($selection['filters']);
+
+        if (count($own) !== 1 || $own[0]['op'] !== '=' || $selection['rows'] !== []) {
+            return null;
+        }
+
+        $others = SalesSelection::conditions(array_values(array_filter($selection['filters'], static fn (array $filter): bool => $filter !== $own[0])));
+
+        return [
+            'condition' => SalesSelection::conditions($own)[0],
+            'peers' => $others === [] ? '' : ' AND '.implode(' AND ', $others),
+        ];
+    }
+
+    /**
+     * Самый слабый или сильный по выручке за день среди магазинов, торговавших весь период: открытый или простоявший
+     * магазин слабым не считается.
+     *
+     * @param  list<string>  $queries
+     * @return array{store: string, skipped: list<string>}|null
+     */
+    private function pickStore(string $wanted, string $dates, string $filter, AccessScope $scope, array &$queries): ?array
+    {
+        $rows = $this->read("SELECT store, uniqExact(date) AS days, round(sum(revenue) / nullIf(uniqExact(date), 0), 2) AS revenue_per_day
+            FROM sales WHERE day_complete = 1 AND {$dates}{$filter} AND store_number IS NOT NULL
+            GROUP BY store ORDER BY revenue_per_day, store LIMIT 100", $scope, $queries) ?? [];
+
+        if (count($rows) < 2) {
+            return null;
+        }
+
+        $full = 0.8 * max(array_map(static fn (array $row): int => (int) ($row['days'] ?? 0), $rows));
+        $regular = array_values(array_filter($rows, static fn (array $row): bool => (int) ($row['days'] ?? 0) >= $full));
+        $skipped = array_values(array_map(static fn (array $row): string => (string) $row['store'], array_filter($rows, static fn (array $row): bool => (int) ($row['days'] ?? 0) < $full)));
+
+        if (count($regular) < 2) {
+            return null;
+        }
+
+        return ['store' => (string) $regular[$wanted === 'weakest' ? 0 : count($regular) - 1]['store'], 'skipped' => $skipped];
+    }
+
+    /**
+     * @param  array{store: string, skipped: list<string>}  $picked
+     */
+    private static function pickedNote(string $wanted, array $picked): string
+    {
+        return ($wanted === 'weakest' ? 'самым слабым' : 'самым сильным').' считаю «'.$picked['store'].'»: по выручке в среднем за день среди магазинов, торговавших весь период'
+            .($picked['skipped'] === [] ? '' : ' (не сравнивались, торговали не все дни: «'.implode('», «', array_slice($picked['skipped'], 0, 3)).'»)');
     }
 
     /**

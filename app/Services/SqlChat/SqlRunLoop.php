@@ -6,6 +6,7 @@ namespace App\Services\SqlChat;
 
 use App\Exceptions\DataSourceUnavailableException;
 use App\Services\Agent\ProductGroups;
+use App\Services\Analytics\SqlEscaper;
 use App\Services\Authorization\AccessScope;
 use App\Services\SqlChat\Catalog\Fragments;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
@@ -93,7 +94,8 @@ final class SqlRunLoop
 
     /**
      * Если проверка смысла вернула выполненный запрос на доработку, а доработка не дала ответа, остаётся прежний результат:
-     * замечание второй модели не должно превращать ответ в отказ.
+     * замечание второй модели не должно превращать ответ в отказ. Но и молча показывать забракованное нельзя: прежний
+     * результат идёт с предупреждением первой строкой.
      *
      * @return Generator<int, array{id: string, title: string, status: string}, mixed, SqlRun>
      */
@@ -172,6 +174,77 @@ final class SqlRunLoop
             && preg_match('/\b(?:лучше|рост\p{L}*|увелич\p{L}*|поднять|повыс\p{L}*|улучш\p{L}*|нараст\p{L}*|уменьш\p{L}*|сократ\p{L}*|снизить)\b/iu', $question) === 1;
     }
 
+    /** Строка в кавычках в тексте запроса. */
+    private const LITERAL = "'(?:[^'\\\\]|\\\\.|'')*'";
+
+    /** Значения, с которыми запрос сравнивает колонку категории. */
+    private const CATEGORY_VALUES = "/(?<![\w.])((?:\w+\.)?category\s*(?:=|!=|<>|(?:not\s+)?in\s*\()\s*)((?:".self::LITERAL."\s*,?\s*)+)/iu";
+
+    /**
+     * Название категории, отличающееся от настоящего только похожими латинскими буквами, «ё», регистром, пробелами
+     * или точкой в конце, исправляется на настоящее: из-за одной такой буквы не стоит переписывать весь запрос.
+     * Меняются только значения колонки категории: поиск по названию товара остаётся как написан.
+     */
+    private function respelledCategories(SqlPlan $plan, ?AccessScope $scope): SqlPlan
+    {
+        $inSql = preg_match(self::CATEGORY_VALUES, (string) $plan->sql) === 1;
+        $inFilters = in_array('category', array_column($plan->filters, 'column'), true);
+
+        if (! $inSql && ! $inFilters) {
+            return $plan;
+        }
+
+        $known = $this->catalog->categoryNames();
+
+        if ($scope?->categories !== null) {
+            $known = array_values(array_intersect($known, $scope->categories));
+        }
+
+        $key = static fn (string $name): string => trim((string) preg_replace('/\s+/u', ' ', strtr(
+            str_replace('ё', 'е', mb_strtolower($name)),
+            ['a' => 'а', 'c' => 'с', 'e' => 'е', 'o' => 'о', 'p' => 'р', 'x' => 'х', 'y' => 'у', 'k' => 'к', 'm' => 'м', 't' => 'т'],
+        )), ' .');
+        $byKey = [];
+
+        foreach ($known as $name) {
+            $byKey[$key($name)][] = $name;
+        }
+
+        $real = array_flip($known);
+        $respell = static function (string $value) use ($byKey, $key, $real): string {
+            $candidates = isset($real[$value]) ? [] : ($byKey[$key($value)] ?? []);
+
+            return count($candidates) === 1 ? $candidates[0] : $value;
+        };
+
+        if ($inFilters) {
+            $plan = $plan->withFilters(array_map(static function (array $filter) use ($respell): array {
+                if ($filter['column'] === 'category' && in_array($filter['op'], ['=', '!='], true)) {
+                    $filter['value'] = $respell((string) $filter['value']);
+                }
+
+                return $filter;
+            }, $plan->filters));
+        }
+
+        if (! $inSql) {
+            return $plan;
+        }
+
+        $fixed = preg_replace_callback(self::CATEGORY_VALUES, static fn (array $condition): string => $condition[1].preg_replace_callback(
+            '/'.self::LITERAL.'/u',
+            static function (array $literal) use ($respell): string {
+                $value = strtr(substr($literal[0], 1, -1), ["''" => "'", "\\'" => "'", '\\\\' => '\\']);
+                $spelled = $respell($value);
+
+                return $spelled === $value ? $literal[0] : SqlEscaper::literal($spelled);
+            },
+            $condition[2],
+        ), (string) $plan->sql);
+
+        return $fixed === null || $fixed === $plan->sql ? $plan : $plan->withSql($fixed);
+    }
+
     /**
      * Категории, названные в плане, которых в базе нет. Запрос по ним не падает, а молча отвечает не про всё, что
      * спросили: «Конфеты» и «Торты» не совпадают ни с чем, хотя в базе есть «Конфеты батончики» и «Торты (все) СП».
@@ -190,11 +263,10 @@ final class SqlRunLoop
                 }
             }
         } elseif ($plan->hasQuery()) {
-            $literal = "'(?:[^'\\\\]|\\\\.|'')*'";
-            preg_match_all("/(?<![\w.])(?:\w+\.)?category\s*(?:=|!=|<>|(?:not\s+)?in\s*\()\s*((?:{$literal}\s*,?\s*)+)/iu", (string) $plan->sql, $conditions);
+            preg_match_all(self::CATEGORY_VALUES, (string) $plan->sql, $conditions);
 
-            foreach ($conditions[1] as $list) {
-                preg_match_all("/{$literal}/u", $list, $values);
+            foreach ($conditions[2] as $list) {
+                preg_match_all('/'.self::LITERAL.'/u', $list, $values);
                 foreach ($values[0] as $value) {
                     $named[] = strtr(substr($value, 1, -1), ["''" => "'", "\\'" => "'", '\\\\' => '\\']);
                 }
@@ -236,6 +308,73 @@ final class SqlRunLoop
     }
 
     /**
+     * Запрос сравнивает отрезки сильно разной длины и показывает изменение между ними.
+     *
+     * @return array{long: array{start: string, end: string, days: int}, short: array{start: string, end: string, days: int}}|null
+     */
+    private function unequalComparison(SqlPlan $plan, ValidatedSql $validated): ?array
+    {
+        $compares = $plan->comparison !== null
+            || preg_match('/change|diff|delta|growth|изменени|прирост|разниц/iu', $plan->sql.' '.implode(' ', array_column($plan->resultColumns, 'title'))) === 1;
+
+        if (! $compares) {
+            return null;
+        }
+
+        foreach ($validated->views as $view) {
+            $window = $this->catalog->dataWindow($view);
+
+            if (($window['last_date'] ?? null) !== null) {
+                return SqlPeriod::unequalWindows((string) $plan->sql, $window['first_date'] ?? null, $window['last_date']);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  array{long: array{start: string, end: string, days: int}, short: array{start: string, end: string, days: int}}  $unequal
+     */
+    private static function windowsError(array $unequal): string
+    {
+        ['long' => $long, 'short' => $short] = $unequal;
+        $same = SqlPeriod::shift($long['start'], $short['days'] - 1);
+
+        return "Сравниваются отрезки разной длины: {$long['days']} дн. ({$long['start']} — {$long['end']}) и {$short['days']} дн. ({$short['start']} — {$short['end']}), разница сумм тогда в основном из-за числа дней. "
+            ."Сравни одинаковое число дней ({$long['start']} — {$same} против {$short['start']} — {$short['end']}) или выручку в среднем за день (сумма / uniqExact(date)). Если человек сам назвал именно эти отрезки, повтори план без изменений.";
+    }
+
+    /** Числа, которыми «первые N» чаще называют словами. */
+    private const NUMBER_WORDS = [5 => 'пят(?:ь|и|ью|[её]рк\p{L}*)', 7 => 'сем(?:ь|и|ью|[её]рк\p{L}*)', 10 => 'десят(?:ь|и|ью|к\p{L}*)', 15 => 'пятнадцат\p{L}*', 20 => 'двадцат\p{L}*', 30 => 'тридцат\p{L}*', 50 => 'пят(?:ьдесят|идесят\p{L}*)', 100 => '(?:сто|ста|сотн\p{L}*)'];
+
+    /**
+     * «Считано не по всем»: запрос сам сузил круг до первых N, а в вопросе этого числа нет.
+     */
+    private static function cutNote(string $sql, string $question, string $language): ?string
+    {
+        $cut = SqlClauses::cutUniverse($sql);
+
+        if ($cut === null) {
+            return null;
+        }
+
+        $asked = '(?<!\d)'.$cut['limit'].'(?!\d)';
+
+        if (isset(self::NUMBER_WORDS[$cut['limit']])) {
+            $asked .= '|(?<!\p{L})'.self::NUMBER_WORDS[$cut['limit']].'(?!\p{L})';
+        }
+
+        if (preg_match('/'.$asked.'/iu', $question) === 1) {
+            return null;
+        }
+
+        $what = ['product' => 'товарам', 'category' => 'категориям', 'store' => 'магазинам', 'supplier' => 'поставщикам', 'row' => 'строкам'][$cut['what']];
+        $by = ['receipts' => 'по числу чеков', 'revenue' => 'по выручке', 'quantity' => 'по количеству', 'amount' => 'по сумме', 'order' => 'по сортировке запроса'][$cut['by']];
+
+        return __('**Считано не по всем :what:** взяты только первые :count :by, остальные в расчёт не входят.', ['what' => __($what, [], $language), 'count' => $cut['limit'], 'by' => __($by, [], $language)], $language);
+    }
+
+    /**
      * Запрос выполнится, но ответит не то: такие ошибки модели известны заранее и возвращаются ей до выполнения.
      *
      * @return list<array{kind: string, error: string}>
@@ -251,9 +390,17 @@ final class SqlRunLoop
             $errors[] = ['kind' => 'margin', 'error' => 'sum(margin) и revenue - cost считают и строки без себестоимости, где маржа равна выручке: итог завышен в полтора раза. Бери sum(margin_known), а процент — 100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0).'];
         }
 
+        if (in_array('sales', $validated->views, true) && SqlClauses::dividesKnownMarginByAllRevenue($sql)) {
+            $errors[] = ['kind' => 'margin', 'error' => 'Маржа по известной себестоимости делится на всю выручку, и процент выходит заниженным. Знаменатель процента маржи — выручка тех же строк: 100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0).'];
+        }
+
         if (preg_match('/(?:uniqExact|uniq)(?:If)?\s*\(\s*(?:[A-Za-z_]\w*\.)?date\b|count\s*\(\s*distinct\s+(?:[A-Za-z_]\w*\.)?date\b/i', $sql) === 1
             && str_contains($sql, '/') && preg_match('/\bday_complete\b/i', $sql) !== 1 && $this->reachesUnfinishedDay($plan, $validated)) {
             $errors[] = ['kind' => 'average', 'error' => 'Среднее за день захватывает последний день, загруженный не полностью, и занижает последний период. Добавь day_complete = 1 и в сумму, и в число дней.'];
+        }
+
+        if (SqlClauses::dividesByOtherViewTotal($sql, $validated->views) && preg_grep('/сет[ьи]/iu', array_column($plan->resultColumns, 'title')) === []) {
+            $errors[] = ['kind' => 'share', 'error' => 'Показатель группы делится на общий итог другого представления без той же разбивки: выходит доля от всей сети, а читается как доля внутри группы. Сверни обе стороны подзапросами по ключу группы, соедини и дели на значение той же группы; если нужна именно доля от всей сети, так и назови это в подписи колонки («от выручки всей сети»).'];
         }
 
         if (in_array('writeoffs', $validated->views, true) && preg_match('/\boperation\b/i', $sql) !== 1) {
@@ -399,6 +546,7 @@ final class SqlRunLoop
                 continue;
             }
 
+            $plan = $this->respelledCategories($plan, $scope);
             $unknown = $this->unknownCategories($plan, $scope);
 
             if ($unknown !== null) {
@@ -456,7 +604,7 @@ final class SqlRunLoop
             if ($periodError !== null) {
                 $derived = $periodError['hard'] ? null : SqlPeriod::derivedFrom((string) $plan->sql);
 
-                if (! $periodError['hard'] && ($final || $this->leavesOutOnlyUnfinishedDay($plan, $derived, $validated))) {
+                if (! $periodError['hard'] && ($final || $this->coversTheSameData($plan, $derived, $validated))) {
                     $plan = $plan->withPeriod($derived);
                 } else {
                     $errors[] = ['kind' => 'period', 'error' => $periodError['message']];
@@ -521,6 +669,12 @@ final class SqlRunLoop
                 array_push($errors, ...$this->meaningErrors($plan, $validated, $request->question));
             }
 
+            // Разные по длине отрезки возвращаются модели один раз: человек мог назвать их сам.
+            if ($errors === [] && ! $final && $validated !== null && ! in_array('windows', array_column($problems, 'kind'), true)
+                && ($unequal = $this->unequalComparison($plan, $validated)) !== null) {
+                $errors[] = ['kind' => 'windows', 'error' => self::windowsError($unequal)];
+            }
+
             if ($errors === [] && $validated !== null) {
                 // Права проверяются до чтения: ни окно данных, ни пустой результат не должны говорить о закрытом разделе.
                 ViewAccess::assert(ViewAccess::actor(), $validated->views, true, $scope);
@@ -582,6 +736,12 @@ final class SqlRunLoop
                             continue;
                         }
 
+                        $cohort = (new StoreCohort($this->validator, $this->executor))->note($plan, $validated, $scope, $request->language);
+                        $cut = self::cutNote((string) $plan->sql, $request->question, $request->language);
+                        $unequal = $this->unequalComparison($plan, $validated);
+                        $unequalNote = $unequal === null ? null : __('**Отрезки разной длины:** :long дн. против :short дн. Разница в суммах во многом из-за числа дней, по ней нельзя судить о росте или падении.', ['long' => $unequal['long']['days'], 'short' => $unequal['short']['days']], $request->language);
+                        $stockGaps = new SoldWithoutStock($this->catalog, $this->validator, $this->executor);
+                        $unchecked = $stockGaps->unchecked($validated, $scope, $request->language);
                         $run = new SqlRun(
                             $plan,
                             $validated,
@@ -592,10 +752,12 @@ final class SqlRunLoop
                             probes: $this->costProbe?->probe($plan, $validated, $scope, $request->language) ?? [],
                             totalRows: $this->totalRows($validated, $result, $scope, $request->question),
                             notes: [...array_filter([
-                                (new StoreCohort($this->validator, $this->executor))->note($plan, $validated, $scope, $request->language),
-                                (new SoldWithoutStock($this->catalog, $this->validator, $this->executor))->note($validated, $scope, $request->language),
+                                $cohort !== null && ! $cohort['decisive'] ? $cohort['text'] : null,
+                                // Общая строка о товарах без остатка не нужна, когда названы пропавшие из самого списка.
+                                $unchecked === null ? $stockGaps->note($validated, $scope, $request->language) : null,
                             ]), ...($picked === null ? [] : [self::categoryNote($picked['categories'], $request->language)]), ...($this->probes?->notes($plan, $validated, $result, $scope, $request->language) ?? []), ...($this->attributes?->notes($plan, $validated, $result, $scope, $request->language) ?? [])],
                             reviews: $reviews,
+                            headlines: array_values(array_filter([$cohort !== null && $cohort['decisive'] ? $cohort['text'] : null, $unequalNote, $cut, $unchecked])),
                         );
 
                         // Прогноз считает код: проверять в нём вторым расчётом нечего.
@@ -613,7 +775,8 @@ final class SqlRunLoop
                         }
 
                         if ($complaint !== null) {
-                            $accepted = $run;
+                            // Останется этот результат, только если доработка не даст ответа: тогда он идёт с предупреждением.
+                            $accepted = new SqlRun(...array_merge(get_object_vars($run), ['headlines' => [...$run->headlines, __('**Внимание: проверка этого расчёта нашла неточность, а исправить её не получилось.** Числа ниже могут отвечать не совсем на ваш вопрос: сверьте «Как получено» или переспросите, назвав период и отбор.', [], $request->language)]]));
                             $reviews[] = 'answer';
                             $errors[] = ['kind' => 'review', 'error' => 'Проверка смысла: '.$complaint.' Исправь запрос так, чтобы он отвечал на вопрос целиком. Если замечание ошибочно, повтори прежний план без изменений.'];
                         } elseif ($this->crossCheck?->enabled() === true && ! $result->isEmpty()) {
@@ -931,27 +1094,41 @@ final class SqlRunLoop
     }
 
     /**
-     * Запрос не берёт последний загруженный день, потому что он загружен не полностью, а период плана его называет.
-     * Это не ошибка модели, а тот же отрезок без неполного дня: период берётся из запроса, переспрашивать незачем.
+     * Запрос и период плана расходятся только на одну правую границу, и это тот же отрезок данных: последний день периода
+     * ещё не загружен («по сегодня» при данных по вчера), загружен не полностью, или это «< 1 января» в запросе против
+     * «по 1 января» в периоде, то есть целые месяцы. Период берётся из запроса, переспрашивать модель незачем.
      *
      * @param  array{start: string, end: string}|null  $derived
      */
-    private function leavesOutOnlyUnfinishedDay(SqlPlan $plan, ?array $derived, ?ValidatedSql $validated): bool
+    private function coversTheSameData(SqlPlan $plan, ?array $derived, ?ValidatedSql $validated): bool
     {
         if ($derived === null || $plan->period === null || $validated === null || $derived['start'] !== $plan->period['start']
             || $derived['end'] !== SqlPeriod::shift($plan->period['end'], -1)) {
             return false;
         }
 
-        foreach ($validated->views as $view) {
-            $window = $this->catalog->dataWindow($view);
-
-            if (($window['last_date'] ?? null) === $plan->period['end'] && ! ($window['last_day_complete'] ?? true)) {
-                return true;
-            }
+        if (str_ends_with($plan->period['end'], '-01') && $derived['end'] > $derived['start']) {
+            return true;
         }
 
-        return false;
+        $dated = false;
+
+        foreach ($validated->views as $view) {
+            $window = $this->catalog->dataWindow($view);
+            $last = $window['last_date'] ?? null;
+
+            if ($last === null) {
+                continue;
+            }
+
+            if ($last > $plan->period['end'] || ($last === $plan->period['end'] && ($window['last_day_complete'] ?? true))) {
+                return false;
+            }
+
+            $dated = true;
+        }
+
+        return $dated;
     }
 
     /**

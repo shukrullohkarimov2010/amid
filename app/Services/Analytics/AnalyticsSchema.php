@@ -146,12 +146,12 @@ final class AnalyticsSchema
                     'unit' => 'RUB',
                 ],
                 'margin' => [
-                    'expression' => 'sum(margin)',
+                    'expression' => CostRule::MARGIN,
                     'label' => 'Маржа',
                     'unit' => 'RUB',
                 ],
                 'margin_percent' => [
-                    'expression' => '100 * sum(margin) / nullIf(sum(revenue), 0)',
+                    'expression' => CostRule::MARGIN_PERCENT,
                     'label' => 'Рентабельность',
                     'unit' => '%',
                 ],                // Наценка и рентабельность — разные величины, и подменять
@@ -165,7 +165,7 @@ final class AnalyticsSchema
                 // величина не та, и проценты с рублями читатель не спутает
                 // только потому, что рубли подписаны.
                 'markup_percent' => [
-                    'expression' => '100 * sum(margin) / nullIf(sum(cost), 0)',
+                    'expression' => CostRule::MARKUP_PERCENT,
                     'label' => 'Наценка',
                     'unit' => '%',
                 ],

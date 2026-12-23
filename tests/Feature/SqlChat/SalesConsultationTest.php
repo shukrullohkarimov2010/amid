@@ -406,3 +406,26 @@ it('advises a role without the stock section from sales alone and says so', func
         ->and($executor->runs)->toBe(2)
         ->and($answer->toolCalls[0]->result['data']['views'])->toBe(['sales']);
 });
+
+it('finds the weakest store itself and compares it with the rest of the network', function (): void {
+    config(['chat.sql.advice' => true]);
+    $stores = [
+        ['store' => 'Магазин новый', 'days' => 3, 'revenue_per_day' => 1],
+        ['store' => 'Магазин 16', 'days' => 27, 'revenue_per_day' => 40000],
+        ['store' => 'Магазин 4', 'days' => 27, 'revenue_per_day' => 90000],
+    ];
+    $executor = new FakeSqlExecutor([
+        FakeSqlExecutor::result([], [], $stores),
+        ...array_fill(0, 29, FakeSqlExecutor::result([], [], [['category' => 'Лепешки', 'difference' => -1, 'store_share' => 1, 'network_share' => 6]])),
+    ]);
+    app()->instance(SqlExecutor::class, $executor);
+    app()->instance(LLMDriver::class, new ScriptedLlm(['Сравните выкладку и наличие товара с похожим магазином.']));
+    $plan = SqlPlanner::parse('{"consultation":{"goal":"sales","scope":"network","store":"weakest"}}');
+
+    $answer = app(SalesConsultation::class)->answer(salesAdviceRequest([], 'Что сделать, чтобы поднять выручку в самом слабом магазине?'), $plan, AccessScope::unrestricted());
+    $data = $answer->toolCalls[0]->result['data'];
+
+    expect($answer->content)->toContain('самым слабым считаю «Магазин 16»', 'Магазин новый')
+        ->and($data['answer_appendix'])->toContain("store = 'Магазин 16'", 'receipts_per_day', 'network_share', 'lines_per_receipt')
+        ->and($answer->content)->toContain('Сравните выкладку');
+});

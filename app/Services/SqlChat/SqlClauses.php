@@ -52,6 +52,156 @@ final class SqlClauses
         return false;
     }
 
+    /**
+     * Маржа по известной себестоимости, делённая на всю выручку: в числителе часть продаж, в знаменателе все,
+     * и процент выходит заниженным. Верный знаменатель — выручка тех же строк (revenue_with_cost).
+     */
+    public static function dividesKnownMarginByAllRevenue(string $sql): bool
+    {
+        $text = preg_replace('/\s+/', ' ', $sql) ?? $sql;
+        $args = '(?:[^()]|\((?:[^()]|\([^()]*\))*\))*';
+        $tail = '(?:\s*,\s*\d+\s*\)|\s*\))?(?:\s*\*\s*\d+(?:\.\d+)?)?';
+        $margin = '\bsum(?:If)?\s*\(\s*(?:[A-Za-z_]\w*\.)?margin_known\b'.$args.'\)';
+        $revenue = '\bsum(?:If)?\s*\(\s*(?:[A-Za-z_]\w*\.)?revenue\b(?!'.$args.'cost_known)'.$args.'\)';
+
+        if (preg_match('/'.$margin.$tail.'\s*\/\s*(?:nullIf\s*\(\s*)?'.$revenue.'/i', $text) === 1) {
+            return true;
+        }
+
+        preg_match_all('/'.$margin.$tail.'\s+AS\s+([A-Za-z_]\w*)/i', $text, $margins);
+        preg_match_all('/'.$revenue.$tail.'\s+AS\s+([A-Za-z_]\w*)/i', $text, $revenues);
+
+        foreach ($margins[1] as $top) {
+            foreach ($revenues[1] as $bottom) {
+                if (preg_match('/\b'.$top.'\b\s*(?:\*\s*\d+(?:\.\d+)?\s*)?\/\s*(?:nullIf\s*\(\s*)?'.$bottom.'\b/i', $text) === 1) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Показатель группы (магазина, категории, товара) делится на общий итог ДРУГОГО представления: «оплаты картами
+     * по магазину / выручка всей сети» читается как доля внутри магазина, а это доля от всей сети.
+     *
+     * Доля от итога того же представления («часть всех закупок») сюда не входит.
+     *
+     * @param  list<string>  $views  представления запроса
+     */
+    public static function dividesByOtherViewTotal(string $sql, array $views): bool
+    {
+        if (preg_match('/\bGROUP\s+BY\s+(?:\w+\.)?(?:store|store_number|category|sku|product_name|supplier|supplier_family|date)\b/i', $sql) !== 1) {
+            return false;
+        }
+
+        preg_match_all('/\/\s*(?:nullIf\s*\(\s*)?\(\s*SELECT\s+(?:round\s*\(\s*)?(?:sum|count|uniqExact)(?:If)?\s*\([^()]*(?:\([^()]*\))?[^()]*\)(?:\s*,\s*\d+\s*\))?(?:\s+AS\s+\w+)?\s+FROM\s+([A-Za-z_]\w*)/i', $sql, $found);
+
+        foreach (array_intersect(array_unique($found[1]), $views) as $view) {
+            // Представление читается только ради знаменателя: в самих строках результата его нет.
+            if (preg_match_all('/\b(?:FROM|JOIN)\s+'.preg_quote($view, '/').'\b/i', $sql) === count(array_keys($found[1], $view, true))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Запрос считает не по всем, а только по первым N из вложенного списка («из 100 самых ходовых — чего не хватает»):
+     * об этом должен знать тот, кто читает ответ.
+     *
+     * @return array{limit: int, what: string, by: string, query: string}|null what — product|category|store|supplier|row,
+     *                                                                         by — receipts|revenue|quantity|amount|order,
+     *                                                                         query — сам вложенный список
+     */
+    public static function cutUniverse(string $sql): ?array
+    {
+        // Два списка в UNION ALL — это сами ответы, а не отбор; без соединения или IN вложенный предел ничего не отсекает.
+        if (preg_match('/\bUNION\s+ALL\b/i', $sql) === 1 || preg_match('/\bJOIN\b|\bIN\s*\(\s*SELECT\b/i', $sql) !== 1) {
+            return null;
+        }
+
+        try {
+            $tokens = SqlTokens::split($sql);
+        } catch (UnsafeSqlException) {
+            return null;
+        }
+
+        $words = array_map('strtolower', $tokens);
+        $open = [];
+
+        foreach ($tokens as $index => $token) {
+            if ($token === '(') {
+                $open[] = $index;
+
+                continue;
+            }
+
+            if ($token !== ')') {
+                continue;
+            }
+
+            $start = array_pop($open);
+
+            if ($start === null || ($words[$start + 1] ?? '') !== 'select') {
+                continue;
+            }
+
+            for ($i = $start + 1, $depth = 0; $i < $index; $i++) {
+                $depth += $tokens[$i] === '(' ? 1 : ($tokens[$i] === ')' ? -1 : 0);
+
+                if ($depth === 0 && $words[$i] === 'limit' && ctype_digit($tokens[$i + 1] ?? '') && ($words[$i + 2] ?? '') !== 'by' && (int) $tokens[$i + 1] >= 5) {
+                    $inner = implode(' ', array_slice($words, $start + 1, $index - $start - 1));
+
+                    $query = implode(' ', array_slice($tokens, $start + 1, $index - $start - 1));
+
+                    return ['limit' => (int) $tokens[$i + 1], 'what' => self::cutWhat($inner), 'by' => self::cutBy($inner), 'query' => $query];
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static function cutWhat(string $query): string
+    {
+        return match (1) {
+            preg_match('/\bgroup by (?:\w+\.)?(?:sku|product_name)\b/', $query) => 'product',
+            preg_match('/\bgroup by (?:\w+\.)?category\b/', $query) => 'category',
+            preg_match('/\bgroup by (?:\w+\.)?(?:store|store_number)\b/', $query) => 'store',
+            preg_match('/\bgroup by (?:\w+\.)?(?:supplier|supplier_family)\b/', $query) => 'supplier',
+            default => 'row',
+        };
+    }
+
+    /**
+     * По чему отсортирован вложенный список: первое выражение ORDER BY или то, что стоит под этим именем.
+     */
+    private static function cutBy(string $query): string
+    {
+        if (preg_match('/\border by (\w+)/', $query, $first) !== 1) {
+            return 'order';
+        }
+
+        $measures = [
+            'receipts' => 'uniqexact \( (?:\w+\.)?document_id \)',
+            'revenue' => 'sum \( (?:\w+\.)?revenue \)',
+            'quantity' => 'sum \( (?:\w+\.)?quantity \)',
+            'amount' => 'sum \( (?:\w+\.)?amount \)',
+        ];
+
+        foreach ($measures as $by => $expression) {
+            if (preg_match('/'.$expression.'(?: , \d+ \))? as '.preg_quote($first[1], '/').'\b/', $query) === 1
+                || preg_match('/\border by '.$expression.'/', $query) === 1) {
+                return $by;
+            }
+        }
+
+        return 'order';
+    }
+
     public static function ranksDifferentUnitsTogether(string $sql): bool
     {
         $parsed = self::parse($sql);

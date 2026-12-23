@@ -34,6 +34,9 @@ final class LlmRouter implements LLMDriver
 
     public const OPENAI = 'openai';
 
+    /** Облегчённые модели: дешевле и быстрее, но сложный запрос составить могут не суметь. */
+    private const LIGHT = '/haiku|mini|nano|flash|lite/i';
+
     private ?string $selected = null;
 
     /** @var array<string, LLMDriver> */
@@ -200,6 +203,27 @@ final class LlmRouter implements LLMDriver
         }
 
         return $this->known()[0];
+    }
+
+    /**
+     * Более сильная модель того же поставщика, когда выбрана облегчённая; иначе null. Локальная модель на облачную не
+     * меняется: её выбирают, чтобы данные не уходили наружу.
+     */
+    public function strongerId(): ?string
+    {
+        $current = $this->selected();
+
+        if ($current['kind'] !== 'cloud' || preg_match(self::LIGHT, $current['model']) !== 1) {
+            return null;
+        }
+
+        foreach ($this->choices() as $choice) {
+            if (strtok($choice['id'], ':') === strtok($current['id'], ':') && preg_match(self::LIGHT, $choice['model']) !== 1) {
+                return $choice['id'];
+            }
+        }
+
+        return null;
     }
 
     public function chat(array $messages, array $tools = [], array $options = []): LLMResponse

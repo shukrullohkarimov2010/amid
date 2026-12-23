@@ -176,7 +176,7 @@ return [
         'sales.margin' => [
             'status' => 'partial',
             'caveats' => ['zero_cost'],
-            'note' => 'Валовая маржа: выручка минус себестоимость проданного. Не чистая прибыль.',
+            'note' => 'Валовая маржа: выручка минус себестоимость проданного, только по строкам с известной себестоимостью. Не чистая прибыль.',
         ],
         'sales.margin_percent' => ['status' => 'partial', 'caveats' => ['zero_cost']],
         'sales.cost' => ['status' => 'partial', 'caveats' => ['zero_cost']],

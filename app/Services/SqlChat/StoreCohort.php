@@ -14,6 +14,8 @@ use Throwable;
 /**
  * Сравнение периодов, в котором не все магазины работали весь отрезок: открытый или простоявший магазин меняет итог сильнее
  * товаров, и без этой строки рост сети читается как рост продаж в тех же магазинах.
+ *
+ * Когда без таких магазинов вывод другой (рост вместо падения или заметно иная величина), строка называется первой.
  */
 final class StoreCohort
 {
@@ -23,6 +25,9 @@ final class StoreCohort
     /** Магазин «работал не весь месяц», когда дней с продажами меньше этой доли от самого полного магазина. */
     private const FULL_SHARE = 0.8;
 
+    /** На сколько процентных пунктов должно расходиться изменение, чтобы оно меняло вывод. */
+    private const DECISIVE_POINTS = 3.0;
+
     private const MONTHS = [1 => 'январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
 
     public function __construct(
@@ -30,7 +35,10 @@ final class StoreCohort
         private readonly SqlExecutor $executor,
     ) {}
 
-    public function note(SqlPlan $plan, ValidatedSql $validated, ?AccessScope $scope, string $language): ?string
+    /**
+     * @return array{text: string, decisive: bool}|null
+     */
+    public function note(SqlPlan $plan, ValidatedSql $validated, ?AccessScope $scope, string $language): ?array
     {
         $period = $plan->period;
 
@@ -99,7 +107,13 @@ final class StoreCohort
         $note = __('Не все магазины работали весь отрезок: :stores. Часть изменения по сети связана с этим, а не с продажами в остальных магазинах.', ['stores' => implode(', ', $named)], $language);
         $same = $this->comparable($validated, $months, $full, $revenue, array_keys($partial), $language);
 
-        return $same === null ? $note : $note.' '.$same;
+        if ($same === null) {
+            return ['text' => $note, 'decisive' => false];
+        }
+
+        $text = $note.' '.$same['text'];
+
+        return ['text' => $same['decisive'] ? __('**Главное:**', [], $language).' '.$text : $text, 'decisive' => $same['decisive']];
     }
 
     /**
@@ -109,8 +123,9 @@ final class StoreCohort
      * @param  array<string, int>  $full
      * @param  array<string, array<string, float>>  $revenue
      * @param  list<string>  $excluded
+     * @return array{text: string, decisive: bool}|null
      */
-    private function comparable(ValidatedSql $validated, array $months, array $full, array $revenue, array $excluded, string $language): ?string
+    private function comparable(ValidatedSql $validated, array $months, array $full, array $revenue, array $excluded, string $language): ?array
     {
         $whole = array_values(array_filter($months, static fn (string $month): bool => $full[$month] >= (int) date('t', (int) strtotime($month.'-01'))));
 
@@ -130,15 +145,22 @@ final class StoreCohort
             return null;
         }
 
-        $percent = static function (float $now, float $before) use ($language): string {
-            $value = 100 * ($now - $before) / $before;
+        $change = static fn (float $now, float $before): float => 100 * ($now - $before) / $before;
+        $percent = static function (float $now, float $before) use ($change, $language): string {
+            $value = $change($now, $before);
 
             return ($value > 0 ? '+' : ($value < 0 ? '−' : '')).NumberFormat::number(abs($value), 1, $language, "\u{00A0}").' %';
         };
         $name = static fn (string $month): string => __(self::MONTHS[(int) substr($month, 5, 2)], [], $language);
 
-        return __('Выручка (:first → :last): по магазинам, работавшим весь отрезок, :same, по всей сети :network.', [
-            'first' => $name($first), 'last' => $name($last), 'same' => $percent($total($same, $last), $before), 'network' => $percent($total($revenue, $last), $network),
-        ], $language);
+        $sameChange = $change($total($same, $last), $before);
+        $networkChange = $change($total($revenue, $last), $network);
+
+        return [
+            'text' => __('Выручка (:first → :last): по магазинам, работавшим весь отрезок, :same, по всей сети :network.', [
+                'first' => $name($first), 'last' => $name($last), 'same' => $percent($total($same, $last), $before), 'network' => $percent($total($revenue, $last), $network),
+            ], $language),
+            'decisive' => ($sameChange > 0) !== ($networkChange > 0) || abs($sameChange - $networkChange) >= self::DECISIVE_POINTS,
+        ];
     }
 }

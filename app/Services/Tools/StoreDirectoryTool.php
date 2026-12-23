@@ -7,6 +7,7 @@ namespace App\Services\Tools;
 use App\DTO\ToolCallDefinition;
 use App\Models\User;
 use App\Services\Analytics\AnalyticsSchema;
+use App\Services\Analytics\CostRule;
 use App\Services\Analytics\SqlEscaper;
 use App\Support\DistributionCenterName;
 use App\Support\PlaceMatcher;
@@ -246,7 +247,7 @@ final class StoreDirectoryTool extends AnalyticsBaseTool
             : $this->resolvePeriod($arguments);
 
         $sales = $this->fetch(sprintf(
-            'SELECT warehouse, sum(revenue) AS revenue, sum(margin) AS margin, sum(quantity) AS quantity '
+            'SELECT warehouse, sum(revenue) AS revenue, '.CostRule::MARGIN.' AS margin, '.CostRule::REVENUE.' AS revenue_with_cost, sum(quantity) AS quantity '
                 .'FROM %s WHERE date >= %s AND date <= %s GROUP BY warehouse',
             $this->schema->qualifiedName(AnalyticsSchema::TABLE_SALES),
             SqlEscaper::literal(SqlEscaper::date($period['start'])),
@@ -273,7 +274,8 @@ final class StoreDirectoryTool extends AnalyticsBaseTool
                     'format' => $byName[$name]['format'],
                     'area_m2' => $byName[$name]['area'],
                     'revenue' => (float) $line['revenue'],
-                    'margin' => (float) $line['margin'],
+                    'margin' => (float) ($line['margin'] ?? 0),
+                    'revenue_with_cost' => (float) ($line['revenue_with_cost'] ?? 0),
                 ];
             } elseif (! in_array($name, $knownAnywhere, true)) {
                 // Продажи склада, которого нет в справочнике, не пропадают.
@@ -335,6 +337,7 @@ final class StoreDirectoryTool extends AnalyticsBaseTool
                     'Выручка на метр — за выбранный период, а не за год: сравнивать её можно только '
                         .'с такой же по длине.',
                     'Площадь берётся из справочника 1С и считается одной на весь период.',
+                    'Маржа и рентабельность — по строкам продаж с известной себестоимостью.',
                 ],
             ] + $this->sourceMeta($period),
             'Продажи магазинов в расчёте на площадь',
@@ -351,11 +354,12 @@ final class StoreDirectoryTool extends AnalyticsBaseTool
 
         foreach ($rows as $row) {
             $name = (string) $row[$groupBy];
-            $groups[$name] ??= ['name' => $name, 'stores' => 0, 'area_m2' => 0.0, 'revenue' => 0.0, 'margin' => 0.0];
+            $groups[$name] ??= ['name' => $name, 'stores' => 0, 'area_m2' => 0.0, 'revenue' => 0.0, 'margin' => 0.0, 'revenue_with_cost' => 0.0];
             $groups[$name]['stores']++;
             $groups[$name]['area_m2'] += (float) $row['area_m2'];
             $groups[$name]['revenue'] += (float) $row['revenue'];
             $groups[$name]['margin'] += (float) $row['margin'];
+            $groups[$name]['revenue_with_cost'] += (float) $row['revenue_with_cost'];
         }
 
         return array_values(array_map(static fn (array $group): array => [
@@ -364,7 +368,7 @@ final class StoreDirectoryTool extends AnalyticsBaseTool
             'area_m2' => round($group['area_m2'], 2),
             'revenue' => round($group['revenue'], 2),
             'margin' => round($group['margin'], 2),
-            'margin_percent' => $group['revenue'] > 0 ? round(100 * $group['margin'] / $group['revenue'], 2) : null,
+            'margin_percent' => $group['revenue_with_cost'] > 0 ? round(100 * $group['margin'] / $group['revenue_with_cost'], 2) : null,
             'revenue_per_m2' => $group['area_m2'] > 0 ? round($group['revenue'] / $group['area_m2'], 2) : null,
         ], $groups));
     }

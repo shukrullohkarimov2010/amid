@@ -31,6 +31,7 @@ final readonly class BusinessFacts
         'value_at_cost' => 'стоимость по себестоимости', 'positions' => 'позиций', 'days_without_sales' => 'дней без продаж',
         'operation' => 'вид списания', 'amount_total' => 'сумма', 'weekday' => 'день недели', 'revenue_per_day' => 'выручка в день',
         'receipts_per_day' => 'чеков в день', 'unit' => 'единица', 'sold' => 'количество', 'turnover' => 'выручка', 'locations' => 'магазинов', 'stock_left' => 'остаток', 'stock_cost' => 'запас по себестоимости',
+        'days' => 'дней с продажами', 'store_share' => 'здесь, % чеков', 'network_share' => 'по всей сети, % чеков',
     ];
 
     /** Что считать по каждой теме, кроме общих итогов продаж. */
@@ -50,11 +51,15 @@ final readonly class BusinessFacts
     /**
      * @param  string  $filter  условия отбора вида ' AND …' по общим колонкам (store, category, product_name, unit)
      * @param  array{start: string, end: string, baseline: string|null, base_end: string|null}  $window
+     * @param  array{peers: string, condition: string}|null  $focus  разбирается один магазин: peers — отбор без него (для
+     *                                                               сравнения с остальными), condition — условие самого магазина
      * @return array{sections: list<array{title: string, note: string|null, rows: list<array<string, scalar|null>>}>, skipped: list<string>, warnings: list<string>, queries: list<string>}
      */
-    public function collect(string $filter, array $window, ?AccessScope $scope, string $goal = 'general'): array
+    public function collect(string $filter, array $window, ?AccessScope $scope, string $goal = 'general', ?array $focus = null): array
     {
         $parts = self::PARTS[$goal] ?? self::PARTS['general'];
+        // Один магазин без сравнения с остальными разобрать нельзя: «мало» и «много» видно только рядом с ними.
+        $parts = $focus === null || $goal === 'lists' ? $parts : array_values(array_unique([...$parts, 'stores', 'gaps']));
         $sections = [];
         $skipped = [];
         $warnings = [];
@@ -112,10 +117,36 @@ final readonly class BusinessFacts
             }
         }
 
-        if ($compare && in_array('stores', $parts, true)) {
-            $add('Магазины: изменение выручки', $read("SELECT store, round(sumIf(revenue, date >= '{$window['start']}'), 2) AS revenue_now,
-                round(sumIf(revenue, date < '{$window['start']}'), 2) AS revenue_before, round(revenue_now - revenue_before, 2) AS difference
-                {$both} AND store_number IS NOT NULL GROUP BY store ORDER BY difference, store LIMIT 25"));
+        if (($compare || $focus !== null) && in_array('stores', $parts, true)) {
+            // Число чеков и средний чек есть у каждого магазина: без них совет говорит, что таких данных нет.
+            $peers = $focus['peers'] ?? $filter;
+            $now = "date >= '{$window['start']}'";
+            $before = $compare ? "round(sumIf(revenue, date < '{$window['start']}'), 2) AS revenue_before, round(revenue_now - revenue_before, 2) AS difference," : '';
+            $add('Магазины: выручка, чеки и средний чек', $read("SELECT store, round(sumIf(revenue, {$now}), 2) AS revenue_now, {$before}
+                uniqExactIf(date, {$now}) AS days, round(sumIf(revenue, {$now}) / nullIf(uniqExactIf(date, {$now}), 0), 2) AS revenue_per_day,
+                round(uniqExactIf(document_id, {$now}) / nullIf(uniqExactIf(date, {$now}), 0), 0) AS receipts_per_day,
+                round(sumIf(revenue, {$now}) / nullIf(uniqExactIf(document_id, {$now}), 0), 2) AS avg_receipt,
+                round(countIf({$now}) / nullIf(uniqExactIf(document_id, {$now}), 0), 2) AS lines_per_receipt
+                FROM sales WHERE day_complete = 1 AND {$range}{$peers} AND store_number IS NOT NULL GROUP BY store ORDER BY ".($compare ? 'difference' : 'revenue_per_day').', store LIMIT 30'),
+                'чеки, средний чек и значения «в день» — за выбранный период');
+
+            if ($focus !== null) {
+                $add('В среднем на один магазин по всей сети', $read("SELECT round(sum(revenue) / uniqExact(store, date), 2) AS revenue_per_day,
+                    round(uniqExact(document_id) / uniqExact(store, date), 0) AS receipts_per_day,
+                    round(sum(revenue) / nullIf(uniqExact(document_id), 0), 2) AS avg_receipt,
+                    round(count() / nullIf(uniqExact(document_id), 0), 2) AS lines_per_receipt
+                    FROM sales WHERE day_complete = 1 AND {$current}{$peers} AND store_number IS NOT NULL"));
+            }
+        }
+
+        if ($focus !== null && in_array('gaps', $parts, true)) {
+            $own = $focus['condition'];
+            $all = "FROM sales WHERE day_complete = 1 AND {$current}{$focus['peers']}";
+            $add('Категории, которые в этом магазине берут реже, чем по сети', $read("SELECT category,
+                round(100 * uniqExactIf(document_id, {$own}) / nullIf((SELECT uniqExact(document_id) {$all} AND {$own}), 0), 2) AS store_share,
+                round(100 * uniqExact(document_id) / nullIf((SELECT uniqExact(document_id) {$all} AND store_number IS NOT NULL), 0), 2) AS network_share
+                {$all} AND store_number IS NOT NULL AND ".Popularity::WITHOUT_BAGS.' GROUP BY category HAVING network_share >= 3 AND network_share > store_share
+                ORDER BY network_share - store_share DESC, category LIMIT 6'), 'доля чеков, в которых есть товар категории');
         }
 
         if (in_array('top', $parts, true)) {

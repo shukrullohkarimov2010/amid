@@ -9,6 +9,7 @@ use App\DTO\ToolCallDefinition;
 use App\Exceptions\InvalidAnalyticsQueryException;
 use App\Models\User;
 use App\Services\Analytics\AnalyticsSchema;
+use App\Services\Analytics\CostRule;
 use App\Services\Analytics\Metrics;
 use App\Services\Analytics\PriceVolumeMix;
 
@@ -441,7 +442,7 @@ final class ChangeExplanationTool extends AnalyticsBaseTool
         // превращает эту ошибку в пустой результат — запрос «отрабатывает»
         // и молчит. Ровно на это и поставлен сторож в AnalyticsQueryShapeTest.
         $sql = sprintf(
-            'SELECT %s AS item, sum(revenue) AS rev_sum, sum(quantity) AS qty_sum, sum(margin) AS mrg_sum '
+            'SELECT %s AS item, sum(revenue) AS rev_sum, sum(quantity) AS qty_sum, '.CostRule::MARGIN.' AS mrg_sum '
                 .'FROM %s WHERE %s GROUP BY item ORDER BY rev_sum DESC LIMIT %d',
             $dimension,
             $this->schema->qualifiedName($table),

@@ -122,7 +122,10 @@ final class SqlAnswerComposer
             $column = $meanings['matches_total'];
             array_unshift($totalLines, '**'.$this->totalText($total, $column, $language).'.**');
         }
-        $sum = $this->requestedSum($question, $result, array_diff_key($meanings, $repeated), $language);
+        // Все ли строки перед нами: без этого сумму строк нельзя назвать итогом.
+        $complete = ! $result->truncated && self::limitedTo($run, $result) === null && SqlClauses::cutUniverse((string) $run->plan->sql) === null;
+        $moneyTotalShown = array_filter($repeated, static fn (ColumnMeaning $column): bool => $column->kind === ColumnMeaning::MONEY) !== [];
+        $sum = $this->requestedSum($question, $result, array_diff_key($meanings, $repeated), $language, $complete, $moneyTotalShown);
         if ($sum !== null) {
             $totalLines[] = $sum;
         }
@@ -163,9 +166,12 @@ final class SqlAnswerComposer
 
         // Сначала ответ, потом период и способ; без ответа словами вперёд идёт сама таблица.
         $answer = $summary ?? $prose;
+        // Спросили «сколько», а модель начала не с итога: итог кода стоит первым, до слов о частях.
+        $totalFirst = preg_match('/(?<!\p{L})(?:сколько|на какую сумму|какая сумма|какой объ[её]м)(?!\p{L})/iu', $question) === 1
+            && $answer !== null && ! self::opensWithTotal($answer, $totalLines);
         $body = $answer === null && $totalLines === []
             ? [$retold, ...$leads]
-            : [$answer, ...$totalLines, ...$leads, $prose === null ? $retold : null];
+            : [...($totalFirst ? [...$totalLines, $answer] : [$answer, ...$totalLines]), ...$leads, $prose === null ? $retold : null];
 
         $parts = array_filter([
             ...$before,
@@ -235,7 +241,7 @@ final class SqlAnswerComposer
     private function leads(string $question, SqlRun $run, array $window, ?string $headline, string $language, bool $elsewhere): array
     {
         $plan = $run->plan;
-        $before = $run->dropped;
+        $before = [...$run->headlines, ...$run->dropped];
         $leads = [];
         $period = $plan->period;
 
@@ -573,7 +579,8 @@ final class SqlAnswerComposer
         if ($text === null) {
             return null;
         }
-        $false = TopicCheck::contradiction($question, $text, $result, $meanings);
+        $complete = ! $limited && ! $result->truncated;
+        $false = TopicCheck::contradiction($question, $text, $result, $meanings) ?? TopicCheck::falseTotal($text, $result, $meanings, $totals, $complete);
         $problem = $false ?? (TopicCheck::answers($question, $text, $result, $meanings) ? null
             : 'Первое предложение не отвечает на вопрос: начни с прямого ответа — да или нет, название или число из таблицы.');
 
@@ -588,7 +595,8 @@ final class SqlAnswerComposer
         ], $question, $numbersFrom, $totals, $run, $result, $meanings, $known, $language, $toolCall, $summary);
         $again = $again === null ? null : $tidy($again);
 
-        if ($again !== null && TopicCheck::answers($question, $again, $result, $meanings) && TopicCheck::contradiction($question, $again, $result, $meanings) === null) {
+        if ($again !== null && TopicCheck::answers($question, $again, $result, $meanings) && TopicCheck::contradiction($question, $again, $result, $meanings) === null
+            && TopicCheck::falseTotal($again, $result, $meanings, $totals, $complete) === null) {
             return $again;
         }
 
@@ -914,9 +922,13 @@ PROMPT;
      *
      * @param  array<string, ColumnMeaning>  $meanings
      */
-    private function requestedSum(string $question, SqlResult $result, array $meanings, string $language): ?string
+    private function requestedSum(string $question, SqlResult $result, array $meanings, string $language, bool $complete, bool $moneyTotalShown): ?string
     {
-        $money = preg_match('/на какую сумму|на сколько денег|общ(?:ая|ую|ей)\s+сумм|сколько всего|суммарно|в сумме|итог(?:о)?\b|всего на|сколько\s+(?:\p{L}+\s+){0,2}выручк/iu', $question) === 1;
+        $money = preg_match('/на какую сумму|на сколько денег|общ(?:ая|ую|ей)\s+сумм|сколько всего|суммарно|в сумме|итог(?:о)?\b|всего на|сколько\s+(?:\p{L}+\s+){0,2}выручк/iu', $question) === 1
+            // «Сколько списали и по каким причинам»: спрашивают всю сумму, а в таблице она разложена по частям.
+            || ($complete && preg_match('/(?<!\p{L})сколько\s+(?:\p{L}+\s+){0,2}(?:списа|потрат|закуп|заплат|оплат|верну|заработ|выручи|потер|получи|денег|сомони)/iu', $question) === 1)
+            // Доли строк дают 100 %: это все части одного целого, и целое называется.
+            || ($complete && self::isPartition($result, $meanings));
         // «Сколько продали …» с несколькими строками в одной единице: общее количество складывает код.
         $counted = preg_match('/сколько/iu', $question) === 1
             && array_filter($meanings, static fn (ColumnMeaning $meaning): bool => $meaning->kind === ColumnMeaning::DATE) === [];
@@ -941,7 +953,10 @@ PROMPT;
 
         foreach ($meanings as $name => $meaning) {
             // Цены, средние, доли и итоги не складывают.
-            $summed = $money && $meaning->kind === ColumnMeaning::MONEY && preg_match('/price|avg|average|per_|_per|percent|share|rate|unit_cost|total|change|diff|delta/i', $name) !== 1;
+            $summed = $money && ! $moneyTotalShown && $meaning->kind === ColumnMeaning::MONEY
+                && preg_match('/price|avg|average|per_|_per|percent|share|rate|unit_cost|grand|overall|running|cumul|daily|change|diff|delta/i', $name) !== 1
+                // «total_…» с повторяющимися значениями — это подытоги групп: их сложение удвоило бы сумму.
+                && (stripos($name, 'total') === false || count(array_unique(array_column($result->rows, $name))) === count($result->rows));
             $unit = (string) ($meaning->unitLabel() ?? (count($units) === 1 ? $units[0] : ''));
             $amount = $counted && $meaning->kind === ColumnMeaning::QUANTITY && $unit !== '' && count($units) <= 1
                 && preg_match('/price|avg|average|per_|_per|percent|share|rate|change|diff|delta|daily|days/i', $name) !== 1;
@@ -953,11 +968,44 @@ PROMPT;
             $values = array_filter(array_column($result->rows, $name), 'is_numeric');
 
             if ($values !== []) {
-                $totals[] = $meaning->title.' — '.SqlValueFormat::display(array_sum($values), $meaning, $language).' '.($summed ? $meaning->unitLabel() : $unit);
+                $named = (string) ($summed ? $meaning->unitLabel() : $unit);
+                $totals[] = $meaning->title.' — '.SqlValueFormat::display(array_sum($values), $meaning, $language)
+                    .($named === '' || str_contains(mb_strtolower($meaning->title), mb_strtolower($named)) ? '' : ' '.$named);
             }
         }
 
         return $totals === [] ? null : '**'.__('Итого по строкам таблицы (:count): :list.', ['count' => count($result->rows), 'list' => implode('; ', $totals)], $language).'**';
+    }
+
+    /**
+     * Первая фраза уже называет одно из чисел итоговых строк.
+     *
+     * @param  list<string>  $totalLines
+     */
+    private static function opensWithTotal(string $answer, array $totalLines): bool
+    {
+        $first = preg_split('/(?<=[.!?])\s+|\n/u', $answer, 2)[0] ?? $answer;
+        preg_match_all('/\d{1,3}(?:[ \x{00A0}\x{202F}]\d{3})+(?:,\d+)?|\d{3,}(?:,\d+)?/u', implode(' ', $totalLines), $numbers);
+        $plain = static fn (string $text): string => str_replace([' ', "\u{00A0}", "\u{202F}"], '', $text);
+
+        return array_filter($numbers[0], static fn (string $number): bool => str_contains($plain($first), $plain($number))) !== [];
+    }
+
+    /**
+     * Есть колонка долей, и доли строк в сумме дают 100 %: строки — это все части одного целого.
+     *
+     * @param  array<string, ColumnMeaning>  $meanings
+     */
+    private static function isPartition(SqlResult $result, array $meanings): bool
+    {
+        foreach ($meanings as $name => $meaning) {
+            if ($meaning->kind === ColumnMeaning::PERCENT && preg_match('/share|доля|структур/iu', $name.' '.$meaning->title) === 1
+                && abs(array_sum(array_map('floatval', array_column($result->rows, $name))) - 100) <= 0.6) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1113,7 +1161,7 @@ PROMPT;
         $titles = array_map($this->catalog->viewTitle(...), $views);
         $period = $plan->period;
         $currencies = array_values(array_unique(array_filter(array_map(static fn (ColumnMeaning $meaning): ?string => $meaning->currency, $meanings))));
-        $filters = array_map(fn (array $filter): string => $this->filterText($filter, $language), $plan->filters);
+        $filters = array_values(array_filter(array_map(fn (array $filter): string => $this->filterText($filter, $language), $plan->filters)));
 
         $periodText = $period === null
             ? (array_intersect(['stock', 'stock_coverage'], $views) !== [] ? __('на момент последней выгрузки', [], $language) : __('за всё время загрузки', [], $language))
@@ -1178,6 +1226,11 @@ PROMPT;
         $excludes = str_contains($op, 'not') || in_array($op, ['!=', '<>'], true);
         // Имя колонки человеку не показывается: у частых колонок есть слово.
         $word = ['category' => 'категория', 'product_name' => 'товар', 'store' => 'магазин', 'store_number' => 'магазин', 'supplier' => 'поставщик', 'supplier_family' => 'поставщик', 'sku' => 'артикул', 'brand' => 'бренд'][$column] ?? null;
+
+        // «час продажи кроме: .» — условие «значение не пустое» человеку ничего не говорит.
+        if ($value === '' && $excludes && $column !== 'supplier' && $column !== 'store_number') {
+            return '';
+        }
 
         return match (true) {
             $column === 'store_number' && ($value === '' || mb_strtolower($value) === 'null' || str_contains($op, 'null')) => __('только магазины, без складов', [], $language),

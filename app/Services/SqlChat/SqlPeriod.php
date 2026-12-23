@@ -151,6 +151,70 @@ final class SqlPeriod
         return $through === $today || ! ($window['last_day_complete'] ?? true) ? self::shift($through, -1) : $through;
     }
 
+    /**
+     * Два сравниваемых отрезка сильно разной длины («1–22 декабря» против всего ноября): разница сумм тогда в основном
+     * из-за числа дней. Отрезки берутся из условий по дате; дни вне загруженных данных не считаются.
+     *
+     * @param  string|null  $first  первый загруженный день
+     * @param  string|null  $last  последний загруженный день
+     * @return array{long: array{start: string, end: string, days: int}, short: array{start: string, end: string, days: int}}|null
+     */
+    public static function unequalWindows(string $sql, ?string $first, ?string $last): ?array
+    {
+        // Значения в среднем за день отрезки уравнивают.
+        $dates = self::datesIn($sql);
+
+        if (count($dates) < 2 || preg_match('/uniq(?:Exact)?(?:If)?\s*\(\s*(?:\w+\.)?date\b|\bdateDiff\b|\/\s*(?:2\d|3[01]|[2-9])\b(?![\d.])/i', $sql) === 1) {
+            return null;
+        }
+
+        $column = '(?:\w+\.)?date';
+        $day = "'(\d{4}-\d{2}-\d{2})'";
+        $overall = self::derivedFrom($sql);
+        $windows = [];
+
+        preg_match_all("/{$column}\s*>=\s*{$day}\s+AND\s+{$column}\s*(<=?)\s*{$day}/i", $sql, $ranges, PREG_SET_ORDER);
+
+        foreach ($ranges as [, $from, $operator, $to]) {
+            $windows[] = [$from, $operator === '<' ? $to : self::shift($to, 1)];
+        }
+
+        preg_match_all("/{$column}\s+BETWEEN\s+{$day}\s+AND\s+{$day}/i", $sql, $between, PREG_SET_ORDER);
+
+        foreach ($between as [, $from, $to]) {
+            $windows[] = [$from, self::shift($to, 1)];
+        }
+
+        // sumIf(revenue, date >= '…') и sumIf(revenue, date < '…'): вторая граница — край всего отрезка запроса.
+        preg_match_all("/If\s*\([^()']*,\s*{$column}\s*(>=|<)\s*{$day}\s*\)/i", $sql, $halves, PREG_SET_ORDER);
+
+        foreach ($halves as [, $operator, $bound]) {
+            $windows[] = $operator === '<' ? [$overall['start'], $bound] : [$bound, self::shift($overall['end'], 1)];
+        }
+
+        $measured = [];
+
+        foreach ($windows as [$from, $to]) {
+            $from = $first === null ? $from : max($from, $first);
+            $to = $last === null ? $to : min($to, self::shift($last, 1));
+
+            if ($from < $to) {
+                $measured[$from.$to] = ['start' => $from, 'end' => self::shift($to, -1), 'days' => (int) (new \DateTimeImmutable($from))->diff(new \DateTimeImmutable($to))->days];
+            }
+        }
+
+        foreach ($measured as $long) {
+            foreach ($measured as $short) {
+                // Отрезки, которые перекрываются (весь период в WHERE и его часть), не сравниваются между собой.
+                if (($long['end'] < $short['start'] || $short['end'] < $long['start']) && $short['days'] < 0.9 * $long['days']) {
+                    return ['long' => $long, 'short' => $short];
+                }
+            }
+        }
+
+        return null;
+    }
+
     public static function shift(string $date, int $days): string
     {
         return (new \DateTimeImmutable($date))->modify(($days >= 0 ? '+' : '').$days.' days')->format('Y-m-d');

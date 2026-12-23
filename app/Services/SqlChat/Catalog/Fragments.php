@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\SqlChat\Catalog;
 
+use App\Services\Analytics\CostRule;
 use App\Services\Analytics\SqlEscaper;
 
 /**
@@ -15,7 +16,7 @@ use App\Services\Analytics\SqlEscaper;
 final class Fragments
 {
     /** Себестоимость заведена, если её модуль больше этой доли выручки строки (config/semantic-layer.php, zero_cost). */
-    public const COST_RATIO = 0.01;
+    public const COST_RATIO = CostRule::RATIO;
 
     /** Себестоимость единицы, не превышающая это значение, — копейка-заглушка, а не себестоимость. */
     public const PLACEHOLDER_UNIT_COST = 0.01;

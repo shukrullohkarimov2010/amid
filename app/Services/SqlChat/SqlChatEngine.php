@@ -6,8 +6,10 @@ namespace App\Services\SqlChat;
 
 use App\DTO\ToolCall;
 use App\Enums\AnswerStatus;
+use App\Exceptions\LlmConnectionException;
 use App\Models\User;
 use App\Services\Authorization\AccessScope;
+use App\Services\Llm\LlmRouter;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\Verification\AnswerExtractor;
 use App\Services\Verification\NumericProvenanceChecker;
@@ -33,6 +35,7 @@ final class SqlChatEngine
         private readonly SalesConsultation $consultant,
         private readonly SupplierOverview $suppliers,
         private readonly RefusalReview $refusals,
+        private readonly ?LlmRouter $router = null,
     ) {}
 
     /**
@@ -170,6 +173,12 @@ final class SqlChatEngine
         );
 
         $run = yield from $this->loop->run($request, $scope);
+        $stronger = $run->failure === null ? null : $this->router?->strongerId();
+
+        if ($stronger !== null) {
+            yield ['id' => 'plan', 'title' => 'Пробую модель посильнее', 'status' => 'running'];
+            $run = yield from $this->runWith($stronger, $request, $scope, $run);
+        }
 
         $this->journal($run, $question);
 
@@ -247,6 +256,8 @@ final class SqlChatEngine
 
         yield ['id' => 'answer', 'title' => 'Формулирую ответ', 'status' => 'running'];
 
+        $run = CalendarLabels::apply($run, $question->language);
+        $plan = $run->plan;
         $meanings = $this->columns->resolve($plan, $run->result, $run->validated);
         $composed = $this->composer->compose($question->text, $run, $meanings, $question->language);
         $data = $composed->toolCall->result['data'] ?? [];
@@ -262,6 +273,34 @@ final class SqlChatEngine
             suggestions: $this->suggestions($plan, $question),
             extra: ['engine' => 'sql', 'interpretation' => $plan->interpretation, 'sql_turn' => $this->turn($question, $plan), 'sql_fixes' => count($run->problems)],
         );
+    }
+
+    /**
+     * Выбранная облегчённая модель не составила запрос: тот же вопрос один раз получает модель посильнее того же
+     * поставщика. Выбор человека после этого возвращается.
+     *
+     * @return Generator<int, array{id: string, title: string, status: string}, mixed, SqlRun>
+     */
+    private function runWith(string $model, SqlPlanRequest $request, ?AccessScope $scope, SqlRun $failed): Generator
+    {
+        $chosen = $this->router->selectedId();
+
+        try {
+            $this->router->select($model);
+            $run = yield from $this->loop->run($request, $scope);
+        } catch (LlmConnectionException $e) {
+            Log::warning('SQL-чат: модель посильнее недоступна', ['model' => $model, 'error' => $e->getMessage()]);
+
+            return $failed;
+        } finally {
+            $this->router->select($chosen);
+        }
+
+        Log::info('SQL-чат: выбранная модель не составила запрос, составляла модель посильнее', ['model' => $model, 'solved' => $run->failure === null, 'problems' => $failed->problems]);
+
+        return $run->failure !== null ? $failed : new SqlRun(...array_merge(get_object_vars($run), [
+            'notes' => [...$run->notes, __('Выбранная модель не смогла составить запрос, поэтому его составила модель посильнее.', [], $request->language)],
+        ]));
     }
 
     /**

@@ -36,6 +36,10 @@ final class FilterValueNotFoundNeighborsTest extends TestCase
     /** @var list<string> SQL всех запросов к витрине */
     private array $queries = [];
 
+    private ?float $totalMargin = 200.0;
+
+    private ?float $revenueWithCost = 1000.0;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -82,16 +86,35 @@ final class FilterValueNotFoundNeighborsTest extends TestCase
             str_contains($query, 'max(updated_at)') => [['updated_at' => '2026-10-01 07:50:03']],
             str_contains($query, 'AS available_rows') => [['available_rows' => 100, 'period_rows' => 0]],
             str_contains($query, 'AS period_label') => [
-                ['period_label' => 'current', 'source_row_count' => 10, 'revenue' => 1000.0, 'margin' => 200.0],
-                ['period_label' => 'comparison', 'source_row_count' => 8, 'revenue' => 800.0, 'margin' => 160.0],
+                ['period_label' => 'current', 'source_row_count' => 10, 'revenue' => 1000.0, 'margin' => 200.0, 'revenue_with_cost' => 1000.0],
+                ['period_label' => 'comparison', 'source_row_count' => 8, 'revenue' => 800.0, 'margin' => 160.0, 'revenue_with_cost' => 800.0],
             ],
-            str_contains($query, 'AS is_summary') => [['is_summary' => 1, 'source_row_count' => 10, 'total_orders' => 10, 'revenue' => 1000.0, 'margin' => 200.0]],
+            str_contains($query, 'AS is_summary') => [['is_summary' => 1, 'source_row_count' => 10, 'total_orders' => 10, 'revenue' => 1000.0, 'margin' => 200.0, 'revenue_with_cost' => 1000.0]],
             str_contains($query, 'GROUP BY name, sku') => [['name' => 'Молоко', 'sku' => 'ML', 'quantity' => 10, 'revenue' => 1000.0]],
             str_contains($query, 'AS group_key') => [['group_key' => '2026-09-01', 'total' => 1234.5]],
-            str_contains($query, 'sum(margin) AS total_margin') => [['total_revenue' => 1000.0, 'total_cost' => 800.0, 'total_margin' => 200.0]],
+            str_contains($query, 'AS total_margin') => [['total_revenue' => 1000.0, 'total_cost' => 800.0, 'total_margin' => $this->totalMargin, 'revenue_with_cost' => $this->revenueWithCost]],
             str_contains($query, 'count(DISTINCT document_id)') => [['total_transactions' => 10, 'total_revenue' => 1000.0]],
             default => [],
         };
+    }
+
+    public function test_the_margin_percent_is_counted_over_the_revenue_that_has_a_cost(): void
+    {
+        $this->revenueWithCost = 800.0;
+        $data = $this->salesData('margin', []);
+
+        $this->assertSame(25.0, $data['margin_percent']);
+        $this->assertSame(800.0, $data['revenue_with_cost']);
+    }
+
+    public function test_an_unknown_margin_is_not_reported_as_zero(): void
+    {
+        $this->totalMargin = null;
+        $this->revenueWithCost = null;
+        $data = $this->salesData('margin', []);
+
+        $this->assertNull($data['total_margin']);
+        $this->assertNull($data['margin_percent']);
     }
 
     private function sales(): SalesAnalyticsTool

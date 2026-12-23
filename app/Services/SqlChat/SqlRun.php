@@ -24,6 +24,7 @@ final readonly class SqlRun
      * @param  list<string>  $notes  пояснения кода к составу ответа: что попало в отбор, какие ещё единицы есть
      * @param  string|null  $joinFailure  соединение размножило строки и исправить его не удалось: чисел нет, есть объяснение
      * @param  list<array{column: string, exists: bool}>  $missingDimensions  условия вопроса, которых нет в выполненном запросе (exists — колонка в данных есть)
+     * @param  list<string>  $headlines  то, без чего ответ поймут неверно (расчёт не прошёл проверку, считано не по всему): первыми строками
      */
     public function __construct(
         public SqlPlan $plan,
@@ -41,6 +42,7 @@ final readonly class SqlRun
         public array $missingDimensions = [],
         public ?string $joinFailure = null,
         public array $reviews = [],
+        public array $headlines = [],
     ) {}
 
     public function hasResult(): bool

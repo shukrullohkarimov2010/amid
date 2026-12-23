@@ -49,12 +49,12 @@ final class StoreDirectoryToolTest extends TestCase
         ];
 
         $this->sales = [
-            ['warehouse' => 'Гипермаркет Москва Северный', 'revenue' => '7000000', 'margin' => '1750000', 'quantity' => '90'],
-            ['warehouse' => 'Супермаркет Москва Заречный', 'revenue' => '2520000', 'margin' => '700000', 'quantity' => '40'],
-            ['warehouse' => 'Экспресс Москва Парковый', 'revenue' => '5000000', 'margin' => '1300000', 'quantity' => '30'],
-            ['warehouse' => 'Гипермаркет Омск Северный', 'revenue' => '3600000', 'margin' => '900000', 'quantity' => '50'],
+            ['warehouse' => 'Гипермаркет Москва Северный', 'revenue' => '7000000', 'margin' => '1750000', 'revenue_with_cost' => '7000000', 'quantity' => '90'],
+            ['warehouse' => 'Супермаркет Москва Заречный', 'revenue' => '2520000', 'margin' => '700000', 'revenue_with_cost' => '2520000', 'quantity' => '40'],
+            ['warehouse' => 'Экспресс Москва Парковый', 'revenue' => '5000000', 'margin' => '1300000', 'revenue_with_cost' => '4000000', 'quantity' => '30'],
+            ['warehouse' => 'Гипермаркет Омск Северный', 'revenue' => '3600000', 'margin' => '900000', 'revenue_with_cost' => '3600000', 'quantity' => '50'],
             // Склад, которого нет в справочнике: его продажи не должны пропасть из отчёта.
-            ['warehouse' => 'Склад Неизвестный', 'revenue' => '100000', 'margin' => '10000', 'quantity' => '1'],
+            ['warehouse' => 'Склад Неизвестный', 'revenue' => '100000', 'margin' => '10000', 'revenue_with_cost' => '100000', 'quantity' => '1'],
         ];
 
         $this->departments = [
@@ -229,7 +229,8 @@ final class StoreDirectoryToolTest extends TestCase
         $this->assertSame(10800.0, $moscow['area_m2']);
         $this->assertSame(14520000.0, $moscow['revenue']);
         $this->assertSame(round(14520000 / 10800, 2), $moscow['revenue_per_m2']);
-        $this->assertSame(round(100 * 3750000 / 14520000, 2), $moscow['margin_percent']);
+        // У Паркового у 1 000 000 выручки себестоимости нет: процент считается от остальной выручки.
+        $this->assertSame(round(100 * 3750000 / 13520000, 2), $moscow['margin_percent']);
     }
 
     public function test_the_worst_end_of_the_ranking_is_available(): void

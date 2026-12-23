@@ -281,16 +281,16 @@ export function openProductStores({ product, period, currency, anchor }) {
 
             const stores = Array.isArray(payload.stores) ? payload.stores : [];
 
-            // Магазины, у которых часть продаж без себестоимости: маржа там равна выручке и завышена — об этом говорим прямо.
+            // Магазины, у которых часть продаж без себестоимости: эти строки в маржу не входят — об этом говорим прямо.
             const uncosted = stores.filter((row) => Number(row.cost_missing_percent) > 0);
             const markUncosted = (td, percentValue) => {
                 if (!(Number(percentValue) > 0)) return;
                 const star = el('sup', null, ' *');
-                star.title = `У ${percent(percentValue)} выручки нет себестоимости (или она ничтожна): маржа по ним почти равна выручке и завышена.`;
+                star.title = `У ${percent(percentValue)} выручки нет себестоимости (или она ничтожна): эти строки в маржу не вошли.`;
                 star.style.cssText = 'color:#c0392b;font-weight:700;cursor:help;';
                 td.append(star);
             };
-            if (uncosted.length > 0) notes.push('* у части продаж в данных нет себестоимости (или она ничтожна): маржа по ним почти равна выручке и завышена');
+            if (uncosted.length > 0) notes.push('* у части продаж в данных нет себестоимости (или она ничтожна): в маржу эти строки не вошли');
 
             if (stores.length === 0) {
                 message('За выбранный период этот товар не продавался ни в одном магазине.');

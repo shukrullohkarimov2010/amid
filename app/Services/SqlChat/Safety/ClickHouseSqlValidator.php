@@ -86,7 +86,8 @@ final class ClickHouseSqlValidator implements SqlValidator
 
         // Объединение оборачивается в подзапрос: предел строк тогда относится ко всему результату, а не к последней ветке.
         if (count($branches) > 1) {
-            $tokens = ['SELECT', '*', 'FROM', '(', ...$tokens, ')'];
+            [$body, $tail] = $this->unionTail($branches, $tokens);
+            $tokens = ['SELECT', '*', 'FROM', '(', ...$body, ')', ...$tail];
         }
 
         $last = count($tokens) - 1;
@@ -206,6 +207,50 @@ final class ClickHouseSqlValidator implements SqlValidator
         }
 
         return $fields ?? [];
+    }
+
+    /**
+     * `ORDER BY` после объединения пишут про весь результат, а ClickHouse относит его к последней ветке: там имя колонки
+     * читается как столбец источника, и запрос падает. Такая сортировка выносится за объединение.
+     *
+     * Только простые имена колонок и только когда остальные ветки сами не сортируются и не ограничиваются.
+     *
+     * @param  list<list<string>>  $branches
+     * @param  list<string>  $tokens
+     * @return array{0: list<string>, 1: list<string>} само объединение и вынесенный хвост
+     */
+    private function unionTail(array $branches, array $tokens): array
+    {
+        $topLevel = static function (array $branch): ?int {
+            $depth = 0;
+
+            foreach ($branch as $index => $token) {
+                $depth += $token === '(' ? 1 : ($token === ')' ? -1 : 0);
+
+                if ($depth === 0 && in_array(strtolower($token), ['order', 'limit'], true)) {
+                    return $index;
+                }
+            }
+
+            return null;
+        };
+        $last = $branches[count($branches) - 1];
+        $at = $topLevel($last);
+
+        if ($at === null || strtolower($last[$at]) !== 'order'
+            || array_filter(array_slice($branches, 0, -1), static fn (array $branch): bool => $topLevel($branch) !== null) !== []) {
+            return [$tokens, []];
+        }
+
+        $tail = array_slice($last, $at);
+
+        // Смещение и «LIMIT a, b» после выноса дали бы два предела подряд: такой хвост остаётся на месте.
+        if (array_filter($tail, static fn (string $token): bool => preg_match('/^(?:[A-Za-z_]\w*|\d+|,)$/D', $token) !== 1) !== []
+            || preg_match('/(?:^| )offset(?: |$)|(?:^| )limit \d+ ,/i', implode(' ', $tail)) === 1) {
+            return [$tokens, []];
+        }
+
+        return [array_slice($tokens, 0, count($tokens) - count($tail)), $tail];
     }
 
     /**

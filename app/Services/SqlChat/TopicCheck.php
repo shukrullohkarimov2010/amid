@@ -33,6 +33,75 @@ final class TopicCheck
     }
 
     /**
+     * Значение одной строки, названное общим итогом («списания по всей сети составили 448 004», а это первая причина
+     * из тринадцати). Фраза об итоге должна называть сумму колонки, а не одну её строку.
+     *
+     * @param  array<string, ColumnMeaning>  $meanings
+     * @param  string  $totals  строки с итогами, посчитанными кодом
+     * @param  bool  $complete  в таблице все строки, а не первые несколько
+     */
+    public static function falseTotal(string $text, SqlResult $result, array $meanings, string $totals, bool $complete): ?string
+    {
+        if (count($result->rows) < 2) {
+            return null;
+        }
+
+        $columns = [];
+
+        foreach ($meanings as $name => $meaning) {
+            $values = array_column($result->rows, $name);
+
+            if (in_array($meaning->kind, [ColumnMeaning::MONEY, ColumnMeaning::QUANTITY, ColumnMeaning::COUNT], true)
+                && preg_match('/price|avg|average|per_|_per|percent|share|rate|days|daily|change|diff|delta/i', $name) !== 1
+                && count(array_unique($values)) > 1) {
+                $columns[$name] = array_map('floatval', array_filter($values, 'is_numeric'));
+            }
+        }
+
+        foreach (preg_split('/(?<=[.!?;])\s+|\n+/u', $text) ?: [] as $clause) {
+            if (preg_match('/(?:больше|меньше|чаще|реже|дольше|дороже|дешевле)\s+всего|крупнейш|(?<!\p{L})сам(?:ый|ая|ое|ые|ых)(?!\p{L})|лидир|на первом месте/iu', $clause) === 1) {
+                continue;
+            }
+
+            preg_match_all('/(?<![\p{L}\d.,-])(\d{1,3}(?:[ \x{00A0}\x{202F}]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(\s*(?:тыс|млн))?/u', $clause, $numbers, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
+
+            foreach ($numbers as $number) {
+                $scale = str_contains($number[2][0] ?? '', 'тыс') ? 1000 : (str_contains($number[2][0] ?? '', 'млн') ? 1000000 : 1);
+                $said = (float) str_replace([' ', "\u{00A0}", "\u{202F}", ','], ['', '', '', '.'], $number[1][0]) * $scale;
+                $same = static fn (float $value): bool => abs($value - $said) <= max(0.51, abs($value) * ($scale === 1 ? 0.0001 : 0.01));
+
+                foreach ($columns as $name => $values) {
+                    $row = array_key_first(array_filter($values, $same));
+
+                    if ($row === null || $said < 100 || $same(array_sum($values))) {
+                        continue;
+                    }
+
+                    $before = mb_strtolower(substr($clause, 0, $number[0][1]));
+                    $labelled = array_filter($result->rows[$row], static fn (mixed $cell): bool => is_string($cell) && ! is_numeric($cell) && mb_strlen($cell) > 1 && str_contains($before, mb_strtolower($cell))) !== [];
+                    $claimed = preg_match('/(?<!\p{L})(?:итого|суммарно|в сумме|в общей сложности|общ(?:ая|ий|ую) (?:сумма|сумму|объ[её]м)|всего)(?!\p{L})/u', $before) === 1
+                        || (preg_match('/(?:списани|расход|закупк|продаж|выручк|возврат|оплат)/u', $before) === 1
+                            && preg_match('/по всей сети|за (?:январь|февраль|март|апрель|май|июнь|июль|август|сентябрь|октябрь|ноябрь|декабрь|месяц|период|неделю)|в (?:январе|феврале|марте|апреле|мае|июне|июле|августе|сентябре|октябре|ноябре|декабре)/u', $before) === 1
+                            && preg_match('/составил|равн|—/u', $before) === 1
+                            && preg_match('/по причине|по виду|категори|магазин|поставщик|товар|из них|в том числе|«/u', $before) !== 1);
+
+                    if ($labelled || ! $claimed) {
+                        continue;
+                    }
+
+                    $sum = SqlValueFormat::display(array_sum($values), $meanings[$name], 'ru');
+
+                    return $complete && str_contains($totals, $sum)
+                        ? "«{$number[1][0]}» — значение одной строки, а не общий итог. Общий итог по всем строкам — {$sum}: первое предложение должно назвать его."
+                        : "«{$number[1][0]}» — значение одной строки таблицы: не называй его общим итогом, назови, к чему оно относится.";
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * «Растёт от месяца к месяцу», когда значения идут не в одну сторону.
      *
      * @param  array<string, ColumnMeaning>  $meanings

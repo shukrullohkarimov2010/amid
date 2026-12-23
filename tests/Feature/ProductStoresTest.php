@@ -7,6 +7,7 @@ namespace Tests\Feature;
 use App\Exceptions\DataSourceUnavailableException;
 use App\Models\UploadedDataset;
 use App\Models\User;
+use App\Services\Analytics\CostRule;
 use App\Services\Data\ClickHouseService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
@@ -126,6 +127,25 @@ final class ProductStoresTest extends TestCase
             ->assertJsonPath('stores', [])
             ->assertJsonPath('totals.stores', 0)
             ->assertJsonPath('totals.share_percent', null);
+    }
+
+    public function test_a_product_without_any_recorded_cost_has_no_margin_rather_than_zero(): void
+    {
+        $this->warehouse([
+            ['store_name' => 'Магазин Амид- 3 (13 мкр.)', 'revenue_sum' => '100.5', 'margin_sum' => null, 'quantity_sum' => '2', 'orders_sum' => '2', 'uncosted_sum' => '100.5'],
+        ], ['revenue_sum' => '100.5', 'margin_sum' => null, 'quantity_sum' => '2', 'orders_sum' => '2', 'uncosted_sum' => '100.5']);
+
+        $this->actingAs($this->user())->postJson(route('chat.product-stores'), $this->body())
+            ->assertOk()
+            ->assertJsonPath('stores.0.margin', null)
+            ->assertJsonPath('totals.margin', null)
+            ->assertJsonPath('totals.cost_missing_percent', 100);
+
+        foreach ($this->queries as $sql) {
+            if (str_contains($sql, 'margin_sum')) {
+                $this->assertStringContainsString(CostRule::MARGIN.' AS margin_sum', $sql);
+            }
+        }
     }
 
     public function test_the_input_is_validated(): void
