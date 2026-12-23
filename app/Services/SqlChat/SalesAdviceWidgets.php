@@ -93,7 +93,7 @@ final class SalesAdviceWidgets
         if (! empty($facts['products'])) {
             $products = $this->table('Продажи по товарам · '.$period, [
                 'product_name' => 'Товар', 'sold' => 'Продано', 'unit' => 'Ед.', 'turnover' => 'Выручка',
-            ], $facts['products'], ['turnover' => 'money']);
+            ] + (isset($facts['products'][0]['receipts']) ? ['receipts' => 'Чеков'] : []), $facts['products'], ['turnover' => 'money']);
             array_splice($widgets, 1, 0, [$products]);
         }
 
@@ -181,7 +181,7 @@ final class SalesAdviceWidgets
             return $row;
         }, $section['rows']);
         $titles = array_map(static fn (string $column): string => mb_ucfirst(BusinessFacts::COLUMNS[$column] ?? $column), $columns);
-        $money = array_intersect($columns, ['revenue_total', 'revenue_now', 'revenue_before', 'difference', 'value_at_cost', 'amount_total', 'revenue_per_day']);
+        $money = array_intersect($columns, ['revenue_total', 'revenue_now', 'revenue_before', 'difference', 'value_at_cost', 'amount_total', 'revenue_per_day', 'turnover', 'stock_cost']);
 
         $units = array_fill_keys($money, 'money') + array_fill_keys(array_intersect($columns, ['margin_percent']), 'percent');
 

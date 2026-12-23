@@ -26,6 +26,7 @@ Chart.register(
     RadialLinearScale, ScatterController, Tooltip,
 );
 
+import { readableText } from './readable';
 import { INSIGHT_WIDGETS, note } from "./ai-insight-widgets";
 import { openCategoryProducts, openProductStores, openStoreDeadStock, openStoreShortages } from "./ai-drilldown";
 import { createPager, fetchTablePage, rangeLabel } from "./ai-table-pager";
@@ -653,7 +654,7 @@ function chartWidget(declaredKind, { radial = false, noScales = false } = {}) {
                                 remote = result;
                             } catch (error) {
                                 pager.busy(false);
-                                pager.fail(error.message);
+                                pager.fail(readableText(error.message));
                                 return;
                             }
                         }
@@ -1034,7 +1035,7 @@ function table(spec, { heat = false } = {}) {
                     box.dataset.page = String(result.page);
                     pager.show(result.page);
                 } catch (error) {
-                    if (mine === ticket) pager.fail(error.message);
+                    if (mine === ticket) pager.fail(readableText(error.message));
                 } finally {
                     if (mine === ticket) {
                         t.style.opacity = '';

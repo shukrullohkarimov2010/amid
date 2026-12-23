@@ -30,7 +30,16 @@
             </x-page.alert>
         @endif
 
-        @if ($permission !== 'module.analytics')
+        @if ($missing !== [])
+            <x-page.alert type="warning">Этих категорий в витрине больше нет: {{ implode(', ', $missing) }}. Они отмечены красным — уберите их и выберите нужные из списка.</x-page.alert>
+        @endif
+
+        @if ($permission !== 'module.analytics' && config('chat.engine') === 'sql')
+            <x-page.alert type="info">
+                В чате выбранные категории действуют на
+                {{ $permission === 'module.warehouse' ? 'остатки, списания и перемещения' : 'вопросы только по справочнику товаров (без продаж и остатков)' }}.
+            </x-page.alert>
+        @elseif ($permission !== 'module.analytics')
             <x-page.alert type="warning">
                 Для права «{{ $permissionLabel }}» ограничение по категориям пока закрывает его инструменты целиком: внутри карточек
                 номенклатуры и остатков категории ещё не отфильтровываются, а показывать чужие нельзя. Ограничение по категориям
@@ -67,7 +76,7 @@
                     </div>
 
                     <div x-show="mode === 'selected'" x-cloak class="mt-4">
-                        <x-page.category-picker :name="'categories['.$role->name.'][]'" :selected="$selected" :id="'category-search-'.$role->name" />
+                        <x-page.category-picker :name="'categories['.$role->name.'][]'" :selected="$selected" :missing="$missing" :id="'category-search-'.$role->name" />
                     </div>
                     <p x-show="mode === 'all'" class="field-hint !mt-3">Право действует на все категории (с учётом категорий, закреплённых за пользователем).</p>
                 </section>

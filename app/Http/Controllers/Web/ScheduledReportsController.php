@@ -46,7 +46,7 @@ final class ScheduledReportsController extends Controller
             'measureCatalog' => $catalog,
             'dimensions' => collect(array_keys($catalog))->mapWithKeys(fn (string $table): array => [$table => $this->catalog->dimensionsFor($table)])->all(),
             'periods' => WidgetSpec::PERIOD_LABELS,
-            'timezone' => ScheduleSlots::timezone(),
+            'timezone' => ScheduleSlots::timezoneTitle(),
         ]);
     }
 

@@ -95,12 +95,12 @@
                         </div>
                         <div class="dba-dl-row">
                             <dt>Отправлен</dt>
-                            <dd class="tabular-nums">{{ $requestModel->created_at?->format('d.m.Y в H:i') }}</dd>
+                            <dd class="tabular-nums">{{ $requestModel->created_at?->companyTime()->format('d.m.Y в H:i') }}</dd>
                         </div>
                         @if ($requestModel->expires_at && $status === \App\Enums\DatabaseAccessStatus::Pending)
                             <div class="dba-dl-row">
                                 <dt>Ждёт решения до</dt>
-                                <dd class="tabular-nums">{{ $requestModel->expires_at->format('d.m.Y в H:i') }}</dd>
+                                <dd class="tabular-nums">{{ $requestModel->expires_at->companyTime()->format('d.m.Y в H:i') }}</dd>
                             </div>
                         @endif
                     </dl>
@@ -120,7 +120,7 @@
                         <li>
                             <span class="dba-timeline-dot" aria-hidden="true"></span>
                             <p class="text-sm font-semibold text-graphite-900">Запрос отправлен</p>
-                            <p class="text-xs text-graphite-600">{{ $requestModel->requester?->name ?? 'Пользователь удалён' }}, <span class="tabular-nums">{{ $requestModel->created_at?->format('d.m.Y H:i') }}</span></p>
+                            <p class="text-xs text-graphite-600">{{ $requestModel->requester?->name ?? 'Пользователь удалён' }}, <span class="tabular-nums">{{ $requestModel->created_at?->companyTime()->format('d.m.Y H:i') }}</span></p>
                         </li>
 
                         @if ($requestModel->decided_at && $decisionTitle)
@@ -131,7 +131,7 @@
                                     @if ($requestModel->decider && $status !== \App\Enums\DatabaseAccessStatus::Cancelled)
                                         {{ $requestModel->decider->name }},
                                     @endif
-                                    <span class="tabular-nums">{{ $requestModel->decided_at->format('d.m.Y H:i') }}</span>
+                                    <span class="tabular-nums">{{ $requestModel->decided_at->companyTime()->format('d.m.Y H:i') }}</span>
                                 </p>
                                 @if (filled($requestModel->decision_comment))
                                     <blockquote class="dba-quote">{{ $requestModel->decision_comment }}</blockquote>

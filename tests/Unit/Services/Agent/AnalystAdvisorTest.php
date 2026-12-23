@@ -187,6 +187,8 @@ final class AnalystAdvisorTest extends TestCase
         $this->assertStringContainsString('только в облачных моделях OpenAI', $this->advisor->footer(null, true, false));
         $this->assertStringContainsString('Поиск в интернете не удался', $this->advisor->footer(null, true, true));
         $this->assertSame('', $this->advisor->footer(null, false, true));
+        $this->assertStringContainsString('Поиск в интернете отключён', $this->advisor->footer(null, true, false, false));
+        $this->assertStringNotContainsString('выберите', $this->advisor->footer(null, true, false, false));
     }
 
     public function test_the_search_request_carries_only_the_brief_and_the_links_come_from_the_provider_annotations(): void

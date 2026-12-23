@@ -6,7 +6,7 @@
         день без запросов — «нет данных», а не ноль.
     --}}
     @php
-        $rangeEnd = now();
+        $rangeEnd = now()->companyTime();
         $monthName = fn ($date): string => $date->translatedFormat('F');
         $rangeText = function (\Illuminate\Support\Carbon $from, \Illuminate\Support\Carbon $to): string {
             return $from->isSameMonth($to)
@@ -31,7 +31,7 @@
         $peakDay = $hasPeriod ? $periodDays->sortByDesc('total')->first() : null;
         $lastQuery = $recentQueries->first();
         $emptyText = $hasHistory
-            ? 'За выбранный период запросов не было. Последний был '.$lastQuery?->created_at?->format('d.m в H:i').'.'
+            ? 'За выбранный период запросов не было. Последний был '.$lastQuery?->created_at?->companyTime()->format('d.m в H:i').'.'
             : 'График появится, когда в чате будут заданы первые вопросы.';
 
         $sourceItems = $sources->map(fn (int $count, string $source): array => [
@@ -52,7 +52,7 @@
                 <select id="analytics-days" name="days" class="h-range-select" @change="$el.form.requestSubmit()">
                     @foreach ($periods as $period)
                         <option value="{{ $period }}" @selected($period === $days)>
-                            {{ $period === $days ? $currentRange : $rangeText(now()->subDays($period - 1)->startOfDay(), $rangeEnd) }}
+                            {{ $period === $days ? $currentRange : $rangeText(now()->companyTime()->subDays($period - 1)->startOfDay(), $rangeEnd) }}
                         </option>
                     @endforeach
                 </select>

@@ -39,8 +39,17 @@ it('rejects requests outside the chat SQL subset', function (string $sql): void 
     'SELECT * FROM file(1)', "SELECT * FROM url('x')", "SELECT dictGet('a','b',1) FROM sales",
     'SELECT sum(quantity) FROM sales', 'SELECT sum(quantity_real) FROM stock ORDER BY unit',
     'SELECT sum(quantity) FROM sales GROUP BY store ORDER BY unit',
+    'SELECT product_name, sum(quantity) FROM sales GROUP BY product_name', 'SELECT store, any(unit), sum(quantity) FROM sales GROUP BY store',
     "SELECT * FROM\u{00a0}sales", 'SELECT * FROM `sales`',
     'SELECT * FROM sales WHERE store = '.chr(39).'unclosed', 'SELECT count() FROM sales WHERE store IN (SELECT name FROM system.tables)',
+]);
+
+it('accepts a quantity summed per product together with its unit', function (string $sql): void {
+    expect(app(SqlValidator::class)->validate($sql)->sql)->toContain('quantity');
+})->with([
+    'SELECT product_name, any(unit) AS item_unit, sum(quantity) AS qty FROM sales GROUP BY product_name',
+    'SELECT c.name AS product, c.u AS unit_name, c.qty AS qty FROM (SELECT product_name AS name, any(unit) AS u, sum(quantity) AS qty FROM sales GROUP BY product_name) AS c ORDER BY qty DESC',
+    'SELECT store, product_name, any(unit) AS u, sum(quantity) AS qty FROM sales GROUP BY store, product_name ORDER BY qty DESC',
 ]);
 
 it('keeps quoted literals intact and limits only the outer result', function (): void {

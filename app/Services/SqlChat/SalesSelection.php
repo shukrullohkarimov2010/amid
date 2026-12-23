@@ -11,12 +11,16 @@ final class SalesSelection
     private const COLUMNS = ['sku', 'product_name', 'category', 'store', 'store_number', 'unit'];
 
     /**
+     * Условия отбора для запроса. Несколько «=» по одной колонке означают «любая из них» — так задаётся группа
+     * из нескольких категорий («напитки»): соединённые через «и», они не нашли бы ни одной строки.
+     *
      * @param  list<array{column:string,op:string,value:mixed}>  $filters
      * @return list<string>
      */
     public static function conditions(array $filters): array
     {
         $conditions = [];
+        $equal = [];
         foreach ($filters as $filter) {
             $column = $filter['column'];
             $value = $filter['value'];
@@ -33,14 +37,22 @@ final class SalesSelection
                 }
                 $literal = (string) (int) $value;
             }
+            if ($op === '=') {
+                // Место условия — по первому значению колонки, остальные добавляются к нему.
+                $equal[$column][$literal] = $literal;
+                $conditions['= '.$column] = count($equal[$column]) === 1
+                    ? "{$column} = {$literal}" : "{$column} IN (".implode(', ', $equal[$column]).')';
+
+                continue;
+            }
             $conditions[] = match ($op) {
-                '=', '!=' => "{$column} {$op} {$literal}",
+                '!=' => "{$column} != {$literal}",
                 'contains' => "positionCaseInsensitiveUTF8({$column}, {$literal}) > 0",
                 default => throw new PlanFormatException('Допустимые операции фильтров: =, !=, contains.'),
             };
         }
 
-        return $conditions;
+        return array_values($conditions);
     }
 
     /**
@@ -108,21 +120,27 @@ final class SalesSelection
             if ($column === 'positioncaseinsensitiveutf8' && count($tokens) === 8 && implode('', array_slice($tokens, 5)) === ')>0') {
                 $column = $name($tokens[2]);
                 $op = 'contains';
-                $literal = $tokens[4];
+                $literals = [$tokens[4]];
             } elseif (count($tokens) === 3 && in_array($op, ['=', '!='], true)) {
-                $literal = $tokens[2];
+                $literals = [$tokens[2]];
+            } elseif ($op === 'in' && ($tokens[2] ?? '') === '(' && end($tokens) === ')') {
+                // Группа («напитки» — это список категорий): каждое значение становится отдельным «=».
+                $op = '=';
+                $literals = array_values(array_filter(array_slice($tokens, 3, -1), static fn (string $token): bool => $token !== ','));
             } else {
                 return null;
             }
             if (! in_array($column, self::COLUMNS, true)) {
                 return null;
             }
-            if (str_starts_with($literal, "'")) {
-                $literal = strtr(substr($literal, 1, -1), ["''" => "'", "\\'" => "'", '\\\\' => '\\']);
-            } elseif (! ctype_digit($literal)) {
-                return null;
+            foreach ($literals as $literal) {
+                if (str_starts_with($literal, "'")) {
+                    $literal = strtr(substr($literal, 1, -1), ["''" => "'", "\\'" => "'", '\\\\' => '\\']);
+                } elseif (! ctype_digit($literal)) {
+                    return null;
+                }
+                $filters[] = ['column' => $column, 'op' => $op, 'value' => $literal];
             }
-            $filters[] = ['column' => $column, 'op' => $op, 'value' => $literal];
         }
 
         if (! array_diff(array_keys($keys), ['unit'])
@@ -170,7 +188,7 @@ final class SalesSelection
     public static function boundRanking(SqlPlan $plan, string $question): SqlPlan
     {
         if (! $plan->hasQuery() || $plan->forecast !== null
-            || ! preg_match('/\b(?:меньше|больше|хуже|лучше)\s+всего\s+прода\p{L}*/iu', $question)
+            || ! preg_match('/\b(?:меньше|больше|хуже|лучше|чаще|реже)\s+всего\s+прода\p{L}*/iu', $question)
             || preg_match('/\b(?:все|весь|полн\p{L}*|кажд\p{L}*|без\s+ограничений|топ|количеств\p{L}*|штук\p{L}*|кг|шт)\b|\b\d+\s+товар/iu', $question)
             || ! preg_match('/\bfrom\s+sales\b.*\bgroup\s+by\b.*\bproduct_name\b.*\border\s+by\b/is', $plan->sql)
             || preg_match('/\b(?:limit|qualify|union|partition)\b/i', $plan->sql)) {

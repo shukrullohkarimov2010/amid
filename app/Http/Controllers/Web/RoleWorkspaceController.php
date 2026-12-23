@@ -7,6 +7,7 @@ namespace App\Http\Controllers\Web;
 use App\Http\Controllers\Controller;
 use App\Models\Document;
 use App\Models\QueryLog;
+use App\Support\DateLabel;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\View\View;
@@ -50,7 +51,7 @@ final class RoleWorkspaceController extends Controller
                 ->get(),
             'userQueriesToday' => QueryLog::query()
                 ->where('user_id', $user->id)
-                ->whereDate('created_at', today())
+                ->where('created_at', '>=', DateLabel::startOfToday())
                 ->count(),
         ];
     }

@@ -146,6 +146,86 @@ final class SqlAnswerComposerTest extends TestCase
         $this->assertStringNotContainsString('Показано строк', $answer->content);
     }
 
+    public function test_a_ranking_split_by_unit_shows_the_start_of_both_lists(): void
+    {
+        config(['chat.sql.summary' => true]);
+        $rows = [];
+
+        foreach (['кг' => 'Весовой', 'шт' => 'Штучный'] as $unit => $kind) {
+            foreach (range(1, 20) as $place) {
+                $rows[] = ['product_name' => $kind.' товар '.$place, 'unit' => $unit, 'total_quantity' => (string) (1000 - $place), 'place' => (string) $place];
+            }
+        }
+
+        $run = $this->makeRun(new SqlResult(['product_name', 'unit', 'total_quantity', 'place'], ['String', 'String', 'Float64', 'UInt64'], $rows, 0.1, false), ['resultColumns' => [
+            ['name' => 'product_name', 'title' => 'Товар', 'kind' => 'label'],
+            ['name' => 'unit', 'title' => 'Единица', 'kind' => 'label'],
+            ['name' => 'total_quantity', 'title' => 'Количество', 'kind' => 'quantity'],
+            ['name' => 'place', 'title' => 'Место', 'kind' => 'number'],
+        ]]);
+        $llm = new ScriptedLlm(['Из весовых первым идёт «Весовой товар 1», из штучных — «Штучный товар 1».']);
+
+        $answer = $this->compose($llm, $run, 'что больше всего берут по количеству');
+
+        $this->assertStringContainsString('| Весовой товар 10 |', $answer->content);
+        $this->assertStringContainsString('| Штучный товар 10 |', $answer->content);
+        $this->assertStringNotContainsString('| Весовой товар 11 |', $answer->content);
+        $this->assertStringContainsString('Показано строк — 20 из 40.', $answer->content);
+
+        $sent = (string) json_encode($llm->calls[0], JSON_UNESCAPED_UNICODE);
+        $this->assertStringContainsString('по столбцу «Единица»', $sent);
+        $this->assertStringContainsString('Штучный товар 1 |', $sent);
+    }
+
+    public function test_a_ranking_with_the_unit_column_first_is_cut_the_same_way(): void
+    {
+        $rows = [];
+
+        foreach (['кг' => 'Весовой', 'шт' => 'Штучный'] as $unit => $kind) {
+            foreach (range(1, 20) as $place) {
+                $rows[] = ['unit' => $unit, 'product_name' => $kind.' товар '.$place, 'total_quantity' => (string) (1000 - $place)];
+            }
+        }
+
+        $run = $this->makeRun(new SqlResult(['unit', 'product_name', 'total_quantity'], ['String', 'String', 'Float64'], $rows, 0.1, false), ['resultColumns' => [
+            ['name' => 'unit', 'title' => 'Единица', 'kind' => 'label'],
+            ['name' => 'product_name', 'title' => 'Товар', 'kind' => 'label'],
+            ['name' => 'total_quantity', 'title' => 'Количество', 'kind' => 'quantity'],
+        ]]);
+
+        $answer = $this->compose(new ScriptedLlm, $run, 'что больше всего берут по количеству');
+
+        $this->assertStringContainsString('| Штучный товар 10 |', $answer->content);
+        $this->assertStringNotContainsString('| Весовой товар 11 |', $answer->content);
+        $this->assertStringContainsString('Показано строк — 20 из 40.', $answer->content);
+    }
+
+    public function test_a_ranking_within_each_store_shows_every_store_of_the_partition(): void
+    {
+        $rows = [];
+
+        foreach (range(1, 5) as $store) {
+            foreach (range(1, 10) as $place) {
+                $rows[] = ['product_name' => 'Товар '.$store.'-'.$place, 'store' => 'Амид-'.$store, 'revenue' => (string) (1000 - $place)];
+            }
+        }
+
+        $run = $this->makeRun(new SqlResult(['product_name', 'store', 'revenue'], ['String', 'String', 'Float64'], $rows, 0.1, false), [
+            'sql' => 'SELECT product_name, store, revenue FROM sales QUALIFY row_number() OVER (PARTITION BY store ORDER BY revenue DESC) <= 10 ORDER BY store, revenue DESC',
+            'resultColumns' => [
+                ['name' => 'product_name', 'title' => 'Товар', 'kind' => 'label'],
+                ['name' => 'store', 'title' => 'Магазин', 'kind' => 'label'],
+                ['name' => 'revenue', 'title' => 'Выручка', 'source' => 'sales.revenue', 'kind' => 'money'],
+            ],
+        ]);
+
+        $answer = $this->compose(new ScriptedLlm, $run, 'лучшие товары каждого магазина');
+
+        $this->assertStringContainsString('| Товар 5-5 |', $answer->content);
+        $this->assertStringNotContainsString('| Товар 1-6 |', $answer->content);
+        $this->assertStringContainsString('Показано строк — 25 из 50.', $answer->content);
+    }
+
     public function test_an_unconfirmed_number_is_rewritten_before_the_answer_is_dropped(): void
     {
         $llm = new ScriptedLlm(['Выручка за ноябрь — 999 999 999 сомони.', 'Выручка за ноябрь — 12 345 678,90 сомони.']);

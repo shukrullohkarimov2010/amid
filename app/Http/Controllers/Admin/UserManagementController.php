@@ -10,8 +10,10 @@ use App\Http\Controllers\Controller;
 use App\Models\Department;
 use App\Models\User;
 use App\Services\Analytics\MartCategories;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rules;
@@ -58,16 +60,19 @@ final class UserManagementController extends Controller
 
         $uniqueId = $this->generateUniqueId();
 
-        $user = User::create([
-            'unique_id' => $uniqueId,
-            'name' => $request->name,
-            'email' => $request->email,
-            'password' => Hash::make($request->password),
-            'department_id' => $request->integer('department_id') ?: null,
-        ]);
+        // Пользователь не должен остаться заведённым без категорий, если их не удалось записать.
+        DB::transaction(function () use ($request, $uniqueId, $categories): void {
+            $user = User::create([
+                'unique_id' => $uniqueId,
+                'name' => $request->name,
+                'email' => $request->email,
+                'password' => Hash::make($request->password),
+                'department_id' => $request->integer('department_id') ?: null,
+            ]);
 
-        $user->assignRole(Role::findOrCreate($request->string('role')->toString()));
-        $this->syncCategories($user, $categories);
+            $user->assignRole(Role::findOrCreate($request->string('role')->toString()));
+            $this->syncCategories($user, $categories);
+        });
 
         return to_route('admin.users.index')->with('status', 'Пользователь успешно создан.');
     }
@@ -76,6 +81,7 @@ final class UserManagementController extends Controller
     {
         return view('admin.users.show', [
             'user' => $user->load(['department', 'roles']),
+            'missingCategories' => app(MartCategories::class)->missing($user->assignedCategories()->pluck('category')->all()),
         ]);
     }
 
@@ -83,6 +89,7 @@ final class UserManagementController extends Controller
     {
         return view('admin.users.edit', [
             'user' => $user,
+            'missingCategories' => app(MartCategories::class)->missing($user->assignedCategories()->pluck('category')->all()),
             'departments' => Department::query()->where('is_active', true)->orderBy('name')->get(),
             'roles' => WorkspaceRole::cases(),
         ]);
@@ -200,12 +207,20 @@ final class UserManagementController extends Controller
      */
     private function syncCategories(User $user, array $categories): void
     {
-        $user->assignedCategories()->whereNotIn('category', $categories)->delete();
+        try {
+            DB::transaction(static function () use ($user, $categories): void {
+                $user->assignedCategories()->whereNotIn('category', $categories)->delete();
 
-        $existing = $user->assignedCategories()->pluck('category')->all();
+                $existing = $user->assignedCategories()->pluck('category')->all();
 
-        foreach (array_diff($categories, $existing) as $category) {
-            $user->assignedCategories()->create(['category' => $category]);
+                foreach (array_diff($categories, $existing) as $category) {
+                    $user->assignedCategories()->create(['category' => $category]);
+                }
+            });
+        } catch (UniqueConstraintViolationException) {
+            throw ValidationException::withMessages([
+                'categories' => 'Две выбранные категории отличаются только регистром букв (например, «Фен» и «ФЕН»), а база пока считает их одной. Примените обновление базы (php artisan migrate) или оставьте одну из них.',
+            ]);
         }
     }
 

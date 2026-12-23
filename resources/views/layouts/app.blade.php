@@ -52,7 +52,7 @@
                 <footer class="app-footer">
                     <div class="divider mb-6"></div>
                     <div class="flex flex-col gap-3 text-xs text-graphite-600 sm:flex-row sm:items-center sm:justify-between">
-                        <p>© {{ now()->year }} {{ config('app.name', 'Амид AI') }}. Защищённое рабочее пространство.</p>
+                        <p>© {{ now()->companyTime()->year }} {{ config('app.name', 'Амид AI') }}. Защищённое рабочее пространство.</p>
                         <p class="inline-flex items-center gap-2">
                             <span class="status-dot"></span> Доступ к данным определяется вашей ролью
                         </p>

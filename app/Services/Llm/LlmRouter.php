@@ -20,7 +20,8 @@ use App\DTO\LLMResponse;
  * Облачный вариант виден в списке, только если для него задан ключ: пункт, при выборе которого
  * ответом будет «ключ не задан», хуже отсутствия пункта. Данные магазина, которые инструменты
  * вернули модели, при облачном выборе уходят на серверы провайдера — поэтому в списке у каждой
- * модели есть вид (local | cloud), и чат показывает его рядом с названием.
+ * модели есть вид (local | cloud), и чат показывает его рядом с названием. Модели из настройки
+ * `services.llm.hidden_models` в список не попадают, их драйверы при этом остаются.
  *
  * Векторизация базы знаний всегда идёт через Ollama: смена модели чата не должна менять
  * пространство, в котором лежат документы.
@@ -50,13 +51,28 @@ final class LlmRouter implements LLMDriver
      */
     public function choices(): array
     {
-        $all = $this->known();
+        $all = $this->offered();
 
         if (! (bool) config('services.llm.allow_switch', true)) {
             return array_values(array_filter($all, fn (array $choice): bool => $choice['id'] === $this->defaultId()));
         }
 
         return $all;
+    }
+
+    /**
+     * Известные модели без скрытых. Если скрытыми оказались все (например, убран ключ облачной модели),
+     * список остаётся полным: без единой модели чат не ответил бы вовсе.
+     *
+     * @return list<array{id: string, kind: string, model: string, label: string, hint: string, web: bool}>
+     */
+    private function offered(): array
+    {
+        $known = $this->known();
+        $hidden = (array) config('services.llm.hidden_models', []);
+        $offered = array_values(array_filter($known, static fn (array $choice): bool => ! in_array($choice['model'], $hidden, true)));
+
+        return $offered === [] ? $known : $offered;
     }
 
     /**
@@ -120,7 +136,7 @@ final class LlmRouter implements LLMDriver
         return $choices;
     }
 
-    /** Модель по умолчанию — та, что задана LLM_DRIVER, если для неё есть всё нужное. */
+    /** Модель по умолчанию — из LLM_DRIVER, если она есть в списке; иначе локальная, а без неё первая в списке. */
     public function defaultId(): string
     {
         $configured = match ((string) config('services.llm.driver', 'ollama')) {
@@ -129,9 +145,15 @@ final class LlmRouter implements LLMDriver
             default => self::LOCAL,
         };
 
-        return in_array($configured, array_column($this->known(), 'id'), true) || $configured === self::LOCAL
-            ? $configured
-            : self::LOCAL;
+        $offered = array_column($this->offered(), 'id');
+
+        foreach ([$configured, self::LOCAL] as $id) {
+            if (in_array($id, $offered, true)) {
+                return $id;
+            }
+        }
+
+        return $offered[0];
     }
 
     public function isAvailable(string $id): bool

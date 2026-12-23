@@ -70,14 +70,14 @@
                                                 <span class="dba-new">Новый ответ</span>
                                             @endif
                                         </div>
-                                        <p class="mt-1.5 text-xs tabular-nums text-graphite-600 xl:hidden">{{ ($item->decided_at ?? $item->created_at)?->format('d.m.Y H:i') }}</p>
+                                        <p class="mt-1.5 text-xs tabular-nums text-graphite-600 xl:hidden">{{ ($item->decided_at ?? $item->created_at)?->companyTime()->format('d.m.Y H:i') }}</p>
                                     </td>
                                     <td class="hidden whitespace-nowrap text-graphite-600 xl:table-cell">
-                                        <span class="tabular-nums">{{ $item->created_at?->format('d.m.Y H:i') }}</span>
+                                        <span class="tabular-nums">{{ $item->created_at?->companyTime()->format('d.m.Y H:i') }}</span>
                                     </td>
                                     <td class="hidden text-graphite-600 xl:table-cell">
                                         @if ($item->decided_at)
-                                            <span class="block whitespace-nowrap tabular-nums">{{ $item->decided_at->format('d.m.Y H:i') }}</span>
+                                            <span class="block whitespace-nowrap tabular-nums">{{ $item->decided_at->companyTime()->format('d.m.Y H:i') }}</span>
                                             @if ($item->decider)
                                                 <span class="block truncate text-xs">{{ $item->decider->name }}</span>
                                             @endif

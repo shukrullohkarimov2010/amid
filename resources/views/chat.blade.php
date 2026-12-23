@@ -159,8 +159,12 @@
                     <h2 class="chat-welcome-title">Чем помочь?</h2>
                     <p class="chat-welcome-text">Спросите о продажах, остатках или товарах. Отвечаю по данным компании.</p>
                     <ul class="chat-welcome-list">
+                        @if (\App\Services\SqlChat\ViewAccess::allows(auth()->user(), ['sales']))
                         <li><button data-prompt="Какие продажи были за прошлую неделю?" type="button" class="chat-suggestion"><svg fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m2.25 18 6-6 4.3 4.3a11.95 11.95 0 0 1 5.82-5.52l2.74-1.22m0 0-5.94-2.28m5.94 2.28-2.28 5.94"/></svg>Продажи за неделю</button></li>
+                        @endif
+                        @if (\App\Services\SqlChat\ViewAccess::allows(auth()->user(), \App\Services\SqlChat\ViewAccess::WAREHOUSE_VIEWS))
                         <li><button data-prompt="Какие остатки по товару?" type="button" class="chat-suggestion"><svg fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m21 7.5-9-5.25L3 7.5m18 0-9 5.25m9-5.25v9l-9 5.25M3 7.5l9 5.25M3 7.5v9l9 5.25m0-9v9"/></svg>Остатки товаров</button></li>
+                        @endif
                         <li><button data-prompt="Найди информацию о возврате товара" type="button" class="chat-suggestion"><svg fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 15 3 9m0 0 6-6M3 9h12a6 6 0 0 1 0 12h-3"/></svg>Возврат товара</button></li>
                     </ul>
                 </div>
@@ -398,6 +402,17 @@
             let selectedLlm = null;
             try { selectedLlm = localStorage.getItem(LLM_KEY) || null; } catch (_) {}
 
+            // Подписи источников ответа: внутренний код («stock_value», «policy») на экран не выводится.
+            const SOURCE_LABELS = @json(\App\Support\QuerySources::labels());
+
+            // «claude-sonnet-5-6» → «Claude Sonnet 5.6»; незнакомое имя остаётся как есть.
+            function modelName(model) {
+                const found = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(model || '');
+                return found
+                    ? `Claude ${found[1][0].toUpperCase()}${found[1].slice(1)} ${found[2]}${found[3] ? '.' + found[3] : ''}`
+                    : model;
+            }
+
             async function loadLlmChoices() {
                 const select = document.getElementById('llm-select');
                 if (!select) return;
@@ -413,7 +428,7 @@
                     choices.forEach((choice) => {
                         const option = document.createElement('option');
                         option.value = choice.id;
-                        option.textContent = `${choice.label} · ${choice.model}` + (choice.web ? ' · интернет' : '');
+                        option.textContent = `${choice.label} · ${modelName(choice.model)}` + (choice.web ? ' · интернет' : '');
                         option.title = choice.hint || (choice.kind === 'cloud'
                             ? 'Облачная модель: результаты запросов к данным уходят на серверы провайдера'
                             : 'Локальная модель: данные остаются на сервере');
@@ -902,14 +917,14 @@
                     const details = document.createElement('div');
                     details.className = 'chat-meta';
                     const llmName = meta.llm && meta.llm.model
-                        ? `${meta.llm.kind === 'cloud' ? 'Облачная' : 'Локальная'} · ${meta.llm.model}`
+                        ? `${meta.llm.kind === 'cloud' ? 'Облачная' : 'Локальная'} · ${modelName(meta.llm.model)}`
                         : null;
                     const analystName = meta.analyst && meta.analyst.label
                         ? `${meta.analyst.label}${meta.analyst.web ? ' · с источниками из интернета' : ''}`
                         : null;
-                    const source = ({ clarification: 'Уточнение' })[meta.source]
-                        || (meta.source === 'llm' && llmName ? (analystName ? `${analystName} · ${llmName}` : llmName) : meta.source)
-                        || 'AI';
+                    const source = meta.source === 'llm' && llmName
+                        ? (analystName ? `${analystName} · ${llmName}` : llmName)
+                        : (meta.source ? (SOURCE_LABELS[meta.source] || 'Другое') : 'Амид AI');
                     const timing = meta.execution_time_ms ? `${meta.execution_time_ms} мс` : '';
                     const time = formatTime();
                     details.innerHTML = `
@@ -1503,7 +1518,7 @@
                         const payload = response.data || {};
 
                         if (!response.ok) {
-                            status.textContent = payload.message || 'Не удалось сохранить. Обновите страницу и повторите.';
+                            status.textContent = window.readableText(payload.message, 'Не удалось сохранить. Обновите страницу и повторите.');
                             submit.disabled = false;
                             return;
                         }
@@ -1603,7 +1618,7 @@
                 } catch (error) {
                     const message = error instanceof TypeError
                         ? 'Нет связи с сервером. Проверьте подключение и повторите.'
-                        : (error.message || 'Не удалось создать ветку. Повторите позже.');
+                        : window.readableText(error.message, 'Не удалось создать ветку. Повторите позже.');
                     showToast(message, 'warning');
                 } finally {
                     isBranching = false;
@@ -1764,8 +1779,8 @@
 
                     elements.messages.replaceChildren();
                     setBranchInfo(null);
-                    setError(error.message);
-                    elements.messages.append(messageNode('error', error.message));
+                    setError(window.readableText(error.message));
+                    elements.messages.append(messageNode('error', window.readableText(error.message)));
                 } finally {
                     // Belt and braces: whatever happened above, the spinner goes.
                     // Leaving it stuck is worse than showing an empty thread.
@@ -1798,7 +1813,7 @@
 
                     await fetchConversations();
                 } catch (error) {
-                    setError(error.message);
+                    setError(window.readableText(error.message));
                 }
             }
             async function deleteConversation(chatId) {
@@ -1823,7 +1838,7 @@
                     }
                     await fetchConversations();
                 } catch (error) {
-                    setError(error.message);
+                    setError(window.readableText(error.message));
                 }
             }
             /**
@@ -1856,7 +1871,7 @@
                     }
                     await fetchConversations();
                 } catch (error) {
-                    setError(error.message);
+                    setError(window.readableText(error.message));
                 }
             }
             /**
@@ -2279,7 +2294,7 @@
                 } catch (error) {
                     clearTimeout(watchdog);
 
-                    let message = error.message;
+                    let message = window.readableText(error.message);
 
                     if (error.name !== 'AbortError') console.warn('[chat] stream failed', error);
 
@@ -2372,7 +2387,7 @@
                     });
                     if (!response.ok) throw new Error('Не удалось очистить историю.');
                 } catch (error) {
-                    setError(error.message);
+                    setError(window.readableText(error.message));
                     return;
                 }
 
@@ -2657,7 +2672,7 @@
                         + `<a class="underline" href="${info.list_url ?? '/shared'}">«Переданные»</a>.</div>`;
                     share.done.classList.remove('hidden');
                 } catch (error) {
-                    showShareError(error.message);
+                    showShareError(window.readableText(error.message));
                 }
             };
 
@@ -2693,7 +2708,7 @@
 
                     renderRecipients(Array.isArray(response.data?.recipients) ? response.data.recipients : [], response.data?.needs_query === true);
                 } catch (error) {
-                    showShareError(error.message);
+                    showShareError(window.readableText(error.message));
                 }
             };
 
@@ -2942,7 +2957,7 @@
                     headers: { 'X-CSRF-TOKEN': csrfToken(), Accept: 'application/json' },
                 });
                 if (!ok) {
-                    ds.syncStatus.textContent = (data && data.message) || 'Не удалось запустить загрузку.';
+                    ds.syncStatus.textContent = window.readableText(data?.message, 'Не удалось запустить загрузку.');
                     ds.syncButton.disabled = false;
                     return;
                 }
@@ -2990,7 +3005,7 @@
                         ds.error.classList.remove('hidden');
                     }
                 } catch (error) {
-                    ds.error.textContent = error.message || 'Не удалось удалить файл. Попробуйте ещё раз.';
+                    ds.error.textContent = window.readableText(error.message, 'Не удалось удалить файл. Попробуйте ещё раз.');
                     ds.error.classList.remove('hidden');
                 }
                 await loadDatasets();
@@ -3019,11 +3034,11 @@
                         // Несколько листов — несколько источников; неудачные видны в списке с причиной.
                         const failed = (data?.datasets || []).filter((item) => item.status === 'failed');
                         if (failed.length > 0) {
-                            ds.error.textContent = failed.map((item) => `«${item.original_name}»: ${item.error_message || 'не удалось разобрать'}`).join(' ');
+                            ds.error.textContent = failed.map((item) => `«${item.original_name}»: ${window.readableText(item.error_message, 'не удалось разобрать')}`).join(' ');
                             ds.error.classList.remove('hidden');
                         }
                     } else {
-                        const message = data?.errors ? Object.values(data.errors).flat().join(' ') : (data?.message || 'Не удалось загрузить файл.');
+                        const message = window.readableText(data?.errors ? Object.values(data.errors).flat().join(' ') : data?.message, 'Не удалось загрузить файл.');
                         ds.error.textContent = message;
                         ds.error.classList.remove('hidden');
                     }

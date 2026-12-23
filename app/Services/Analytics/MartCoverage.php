@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Analytics;
 
 use App\Services\Data\ClickHouseService;
+use App\Support\DateLabel;
 use Illuminate\Support\Facades\Cache;
 use Throwable;
 
@@ -205,7 +206,7 @@ final class MartCoverage
 
         $finished = $recorded['finished_at'] ?? null;
 
-        return is_string($finished) && $finished !== '' ? $finished : null;
+        return is_string($finished) && $finished !== '' ? DateLabel::stored($finished)->format('Y-m-d H:i:s') : null;
     }
 
     /**

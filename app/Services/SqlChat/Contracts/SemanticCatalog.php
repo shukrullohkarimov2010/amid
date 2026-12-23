@@ -74,4 +74,11 @@ interface SemanticCatalog
      * @return array{last_date: string|null, last_day_complete: bool, first_date?: string|null}
      */
     public function dataWindow(string $view): array;
+
+    /**
+     * Все названия категорий товаров, как они записаны в базе; пустой список — проверить не с чем.
+     *
+     * @return list<string>
+     */
+    public function categoryNames(): array;
 }

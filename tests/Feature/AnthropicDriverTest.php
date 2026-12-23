@@ -114,6 +114,8 @@ class AnthropicDriverTest extends TestCase
         $body = $this->sentBody();
 
         $this->assertSame(['Правила', 'Подсказка о намерении'], array_column($body['system'], 'text'));
+        // Общая для вопросов часть кэшируется отдельно от вопроса.
+        $this->assertSame(['type' => 'ephemeral'], $body['system'][0]['cache_control']);
         $this->assertSame(['user'], array_column($body['messages'], 'role'));
     }
 

@@ -20,10 +20,12 @@ use App\Policies\ConversationExportPolicy;
 use App\Policies\DashboardPolicy;
 use App\Policies\DatabaseAccessRequestPolicy;
 use App\Services\Alerts\Notices;
+use App\Services\Alerts\ScheduleSlots;
 use App\Services\Analytics\SourceHealth;
 use App\Services\Data\MysqlReadGrantExecutor;
 use App\Services\Data\OneCMysqlProbe;
 use Illuminate\Contracts\View\View as ViewContract;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\View;
 use Illuminate\Support\ServiceProvider;
@@ -46,6 +48,12 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        // Время хранится в UTC, а человеку показывается по часам компании: приветствие, «сегодня», даты в таблицах.
+        Carbon::macro('companyTime', function (): Carbon {
+            /** @var Carbon $this */
+            return $this->copy()->setTimezone(ScheduleSlots::timezone());
+        });
+
         Gate::policy(Department::class, ChatAccessPolicy::class);
         Gate::policy(ConversationExport::class, ConversationExportPolicy::class);
         Gate::policy(DatabaseAccessRequest::class, DatabaseAccessRequestPolicy::class);

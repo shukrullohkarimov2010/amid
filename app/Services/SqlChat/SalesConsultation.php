@@ -12,6 +12,7 @@ use App\Services\Authorization\AccessScope;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\Contracts\SqlExecutor;
 use App\Services\SqlChat\Contracts\SqlValidator;
+use App\Support\NumberFormat;
 use DateTimeImmutable;
 use Illuminate\Support\Facades\Log;
 
@@ -30,8 +31,16 @@ final readonly class SalesConsultation
         $lowest = ! $stale && ($advice['scope'] === 'lowest' || (empty($last['selection']) && $advice['goal'] === 'sales'
             && preg_match('/товар\p{L}*.{0,25}(?:меньше|хуже)\s+всего\s+прода/iu', $request->question)));
         $previous = ! $lowest && $advice['scope'] === 'previous';
+        // Что человек просит показать: ходовые, медленные или и то и другое. Каждый список считается по всему отбору.
+        // Понимает это модель, читая вопрос любыми словами; шаблоны слов — страховка на случай, когда она не отметила.
+        $lists = [];
+        if (! $previous && ! $stale && config('chat.sql.advice', true)) {
+            $lists = array_values(array_intersect(Popularity::LISTS, [
+                ...($advice['show'] ?? []), ...Popularity::requestedLists($request->question), ...($lowest ? [Popularity::BOTTOM] : []),
+            ]));
+        }
         $selection = $previous ? ($last['selection'] ?? null) : ['rows' => [], 'filters' => []];
-        if ($selection === null || (! $previous && ! $lowest && preg_match('/\b(?:они|их|ним|них|эти(?:х|м|ми)?|этот|этого|этой|those|these|them)\b/iu', $request->question))) {
+        if ($selection === null || (! $previous && ! $lowest && $lists === [] && preg_match('/\b(?:они|их|ним|них|эти(?:х|м|ми)?|этот|этого|этой|those|these|them)\b/iu', $request->question))) {
             return $this->clarify('Какие именно товары или магазины нужно разобрать? Укажите название или повторите запрос списка, чтобы я сохранил точный отбор.');
         }
 
@@ -83,11 +92,18 @@ final readonly class SalesConsultation
                 }
             }
         }
+        if ($lists !== []) {
+            $listed = $this->listed($request, $plan, $lists, $selection, $filter, [
+                'start' => $start, 'end' => $end, 'baseline' => $compare ? $baseline : null, 'base_end' => $compare ? $baseEnd : null,
+            ], $window['last_date'], $scope);
+
+            return $listed ?? $this->clarify('Не удалось посчитать список товаров по этому отбору. Уточните период, магазин или категорию.');
+        }
         $products = [];
         if ($lowest) {
             $limit = preg_match('/\b(?:топ[- ]*)?(\d+)\s+товар/iu', $request->question, $requested) ? (int) $requested[1] : 20;
             if ($limit < 1 || $limit > 100 || preg_match('/\b(?:по количеству|полный список|все товары)\b/iu', $request->question)) {
-                return $this->clarify('Для консультации уточните ограниченный список товаров по выручке или сначала запросите нужный рейтинг.');
+                return $this->clarify('Для консультации уточните ограниченный список товаров или сначала запросите нужный рейтинг.');
             }
             $products = $this->productSales($dates, $filter, $limit, $scope, $queries);
             if (! $products || array_filter($products, static fn (array $row): bool => empty($row['unit']) || empty($row['product_name']))) {
@@ -98,11 +114,15 @@ final readonly class SalesConsultation
         }
         $where = "day_complete = 1 AND {$range}".$filter;
         $goal = $stale && ! array_intersect(['product_name', 'sku'], array_column($selection['filters'], 'column')) ? 'stock' : $advice['goal'];
+        // Залежалый товар — это остатки: без права на них по такому вопросу советовать не по чему.
+        if ($goal === 'stock') {
+            ViewAccess::assert(ViewAccess::actor(), ['stock_coverage'], true);
+        }
         $periodText = SqlValueFormat::rangeText($start, $end, $request->language);
         $report = new SalesAdviceReport($request->language);
         $labels = $report->labels($selection);
         if ($lowest) {
-            $labels[0] = 'позиций с наименьшей выручкой — '.count($products).' (только с продажами)';
+            $labels[0] = 'позиций, которые берут реже всего (по числу чеков) — '.count($products).' (только с продажами)';
         }
         $interval = ['start' => $start, 'end' => $end, 'named' => null];
         $common = [
@@ -142,7 +162,7 @@ final readonly class SalesConsultation
                 // Первый раздел — итоги продаж.
                 $rows = $sections[0]['rows'] ?? [];
 
-                return $this->answered($request, $plan, "**Что проверено:** {$heading}.\n\n{$text}", $common + [
+                return $this->answered($request, $plan, "**Что проверено:** {$heading}.\n\n{$text}".$this->marginNote($text, $sections, $request->language), $common + [
                     'rows' => $rows, 'row_count' => count($rows), 'total_rows' => count($rows),
                     'columns' => array_keys($rows[0] ?? []), 'truncated' => false, 'views' => $views, 'view_titles' => $titles,
                     'consultation' => $facts, 'advice_facts' => $sections,
@@ -163,7 +183,8 @@ final readonly class SalesConsultation
         }
         $current = (int) ($summary[0]['current_window'] ?? 0) === 1 ? $summary[0] : null;
         $before = $compare && isset($summary[1]) ? $summary[1] : null;
-        $stock = $this->read("SELECT sku, product_name, store, unit, as_of, sales_through,
+        $stockOpen = ViewAccess::allows(ViewAccess::actor(), ViewAccess::WAREHOUSE_VIEWS);
+        $stock = ! $stockOpen ? null : $this->read("SELECT sku, product_name, store, unit, as_of, sales_through,
             round(available_real, 3) AS available, days_without_sales, is_shortage, round(days_of_supply, 1) AS supply,
             row_number() OVER (PARTITION BY is_shortage ORDER BY value_at_cost DESC NULLS LAST, days_without_sales DESC, sku, store) AS priority_rank
             FROM stock_coverage WHERE store_number IS NOT NULL AND unit IS NOT NULL AND as_of IS NOT NULL
@@ -230,7 +251,7 @@ final readonly class SalesConsultation
         $facts = $basis + [
             'products' => $products,
             'comparison_text' => $before ? SqlValueFormat::rangeText($baseline, $baseEnd, $request->language) : null,
-            'current' => $current, 'previous' => $before, 'stock' => $stock, 'spot' => $spot, 'pair' => $pair,
+            'current' => $current, 'previous' => $before, 'stock' => $stock, 'spot' => $spot, 'pair' => $pair, 'stock_closed' => ! $stockOpen,
         ];
         $views = $stock === null ? ['sales'] : ['sales', 'stock_coverage'];
 
@@ -270,9 +291,207 @@ final readonly class SalesConsultation
      */
     private function productSales(string $dates, string $filter, int $limit, AccessScope $scope, array &$queries): array
     {
-        return $this->read("SELECT product_name, unit, round(sum(quantity), 3) AS sold, round(sum(revenue), 2) AS turnover
+        return $this->read("SELECT product_name, unit, uniqExact(document_id) AS receipts, round(sum(quantity), 3) AS sold, round(sum(revenue), 2) AS turnover
             FROM sales WHERE day_complete = 1 AND {$dates}{$filter}
-            GROUP BY product_name, unit ORDER BY turnover, product_name, unit LIMIT {$limit}", $scope, $queries) ?? [];
+            GROUP BY product_name, unit ORDER BY receipts, turnover, product_name, unit LIMIT {$limit}", $scope, $queries) ?? [];
+    }
+
+    /**
+     * Совет на вопрос, в котором просят показать ходовые и (или) медленные товары.
+     *
+     * Списки считает и печатает код — по числу чеков и по всему отбору, поэтому ни одна часть вопроса не теряется
+     * и ходовые не выбираются из медленных. Модель пишет только совет по этим же строкам.
+     *
+     * @param  list<'top'|'bottom'>  $lists
+     * @param  array{rows:list<array<string,string|int>>,filters:list<array{column:string,op:string,value:mixed}>}  $selection
+     * @param  array{start: string, end: string, baseline: string|null, base_end: string|null}  $days
+     */
+    private function listed(SqlPlanRequest $request, SqlPlan $plan, array $lists, array $selection, string $filter, array $days, string $lastDate, AccessScope $scope): ?SqlOutcome
+    {
+        // Названная в вопросе мера важнее; иначе та, что поняла модель (опечатки, другие слова); иначе чеки.
+        $measure = Popularity::measure($request->question);
+        if ($measure === 'receipts') {
+            $measure = $plan->consultation['by'] ?? $measure;
+        }
+        $limit = preg_match('/(?<!\p{L})(?:топ|top)[\s-]*(\d{1,2})(?!\d)|(?<!\d)(\d{1,2})\s+(?:сам\p{L}*|товар\p{L}*|позици\p{L}*)/iu', $request->question, $asked)
+            ? max(1, min(50, (int) ($asked[2] ?? $asked[1]))) : (count($lists) > 1 ? 10 : 20);
+        $bags = preg_match('/пакет/iu', $request->question) ? '' : ' AND '.Popularity::WITHOUT_BAGS;
+        $where = "day_complete = 1 AND date >= '{$days['start']}' AND date <= '{$days['end']}'{$filter}";
+        $by = ['money' => 'turnover', 'quantity' => 'sold', 'receipts' => 'receipts'][$measure];
+        $measured = ['money' => 'по выручке', 'quantity' => 'по количеству, отдельно кг и шт', 'receipts' => 'по числу чеков'][$measure];
+        $queries = [];
+        $sections = [];
+        $rows = [];
+
+        $stocked = false;
+        $onShelf = "store_number IS NOT NULL AND available_real > 0{$filter}";
+        $stockOpen = ViewAccess::allows(ViewAccess::actor(), ViewAccess::WAREHOUSE_VIEWS);
+
+        foreach ([Popularity::TOP, Popularity::BOTTOM] as $list) {
+            if (! in_array($list, $lists, true)) {
+                continue;
+            }
+            // Что «медленно продаётся» — это то, что лежит на полке: без остатка советовать нечего. При равном числе чеков
+            // первыми идут более дорогие продажи, иначе список заполняют копеечные разовые мелочи.
+            $top = $list === Popularity::TOP;
+            $order = $by.($top ? ' DESC' : '').', turnover DESC, product_name, unit';
+            $ranked = $this->cut($measure, $order, $limit);
+            // Не стрелочная функция: та получает копию $queries, и запрос списка пропадает из «Как получено».
+            $ranking = function (string $only) use ($where, $bags, $ranked, $scope, &$queries): ?array {
+                return $this->read("SELECT product_name, unit, uniqExact(document_id) AS receipts,
+                    round(sum(quantity), 3) AS sold, round(sum(revenue), 2) AS turnover, uniqExact(store) AS locations,
+                    count() OVER () AS positions, countIf(uniqExact(document_id) = 1) OVER () AS single
+                    FROM sales WHERE {$where}{$bags}{$only} GROUP BY product_name, unit {$ranked}", $scope, $queries);
+            };
+            $found = $top || ! $stockOpen ? null : $ranking(" AND sku IN (SELECT sku FROM stock WHERE {$onShelf})");
+            $shelved = (bool) $found;
+            $found = $found ?: $ranking('');
+            if (! $found) {
+                return null;
+            }
+            $counts[$list] = ['positions' => (int) ($found[0]['positions'] ?? 0), 'single' => (int) ($found[0]['single'] ?? 0)];
+            $rows[$list] = array_map(static fn (array $row): array => array_diff_key($row, ['positions' => 0, 'single' => 0]), $found);
+            if ($shelved) {
+                $stocked = true;
+                $rows[$list] = $this->withStock($rows[$list], $onShelf, $scope, $queries);
+            }
+        }
+
+        $titles = [Popularity::TOP => 'Берут чаще всего', Popularity::BOTTOM => 'Берут реже всего'];
+        foreach ($rows as $list => $found) {
+            $note = $measured.($bags === '' ? '' : ', кассовые пакеты не считаются');
+            if ($list === Popularity::BOTTOM && $stocked) {
+                $note .= '; только товары с остатком в магазинах, при равенстве первыми более дорогие';
+            }
+            $sections[] = ['title' => $titles[$list], 'note' => $note, 'rows' => $found];
+        }
+
+        $goal = $plan->consultation['goal'];
+        $collected = $this->businessFacts->collect($filter, $days, $scope, in_array($goal, ['sales', 'stock', 'general'], true) ? 'lists' : $goal);
+        [$current, $before] = BusinessFacts::periods($collected['sections']);
+        $sections = [...$sections, ...$collected['sections']];
+        array_push($queries, ...$collected['queries']);
+
+        $periodText = SqlValueFormat::rangeText($days['start'], $days['end'], $request->language);
+        $comparison = $before ? SqlValueFormat::rangeText($days['baseline'], $days['base_end'], $request->language) : null;
+        $labels = (new SalesAdviceReport($request->language))->labels($selection);
+        $heading = 'полные дни продаж за '.$periodText.'; отбор: '.implode(', ', $labels)
+            .'; списки товаров — '.$measured.($bags === '' ? '' : ', кассовые пакеты не считаются')
+            .($collected['warnings'] === [] ? '' : '; '.implode(', ', $collected['warnings']));
+        $text = $this->writer->write($request->question, $heading.' (списки уже показаны человеку таблицами)', $sections, $request->language);
+
+        $blocks = [];
+        foreach ($rows as $list => $found) {
+            $note = '';
+            if ($list === Popularity::BOTTOM) {
+                $all = $this->count($counts[$list]['positions'], $request->language);
+                $once = $this->count($counts[$list]['single'], $request->language);
+                $note = $stocked
+                    ? " Только то, что есть в остатке магазинов: таких позиций с продажами {$all}, из них с одним чеком — {$once}. При равном числе чеков первыми — более дорогие."
+                    : " Только товары с продажами за период: всего позиций {$all}, из них с одним чеком — {$once}.";
+            }
+            $blocks[] = '**'.$titles[$list].'** ('.$measured.($bags === '' ? '' : ', без кассовых пакетов').').'.$note."\n\n".$this->markdown($found, $request->language);
+        }
+        $blocks[] = $text === null ? 'Совет составить не удалось. Списки выше посчитаны по данным — повторите вопрос, чтобы получить рекомендации.'
+            : $text.$this->marginNote($text, $sections, $request->language);
+        $blocks[] = '**Что проверено:** '.$heading.'.';
+
+        // «Как поднять их продажи» после такого ответа относится к медленным, а если их не просили — к показанным.
+        $subject = $rows[Popularity::BOTTOM] ?? $rows[Popularity::TOP];
+        $selection['rows'] = array_map(static fn (array $row): array => array_filter(['product_name' => $row['product_name'], 'unit' => $row['unit'] ?? null]), $subject);
+        $used = implode(' ', $queries);
+        $views = array_values(array_filter(['sales', 'stock', 'stock_coverage', 'writeoffs'], static fn (string $view): bool => preg_match('/FROM '.$view.'\b/', $used) === 1));
+        $viewTitles = array_map($this->catalog->viewTitle(...), $views);
+        $facts = [
+            'goal' => $goal, 'period_text' => $periodText, 'selected_rows' => count($selection['rows']), 'clipped' => false,
+            'test_days' => 14, 'demand_days' => 30, 'products' => [], 'current' => $current, 'previous' => $before, 'comparison_text' => $comparison,
+        ];
+        $first = $rows[Popularity::TOP] ?? $rows[Popularity::BOTTOM];
+
+        return $this->answered($request, $plan, implode("\n\n", $blocks), [
+            'period' => ['start' => $days['start'], 'end' => $days['end'], 'named' => null], 'period_text' => $periodText,
+            'filters_text' => $labels, 'currency' => 'сомони', 'data_last_available_date' => $lastDate, 'partial_last_day' => false,
+            'consultation_selection' => $selection, 'rows' => $first, 'row_count' => count($first), 'total_rows' => count($first),
+            'columns' => array_keys($first[0]), 'truncated' => false, 'views' => $views, 'view_titles' => $viewTitles,
+            'consultation' => $facts, 'advice_facts' => $sections,
+            // Числа из подписей списков: проверка ответа блокирует всё, чего нет в данных.
+            'list_totals' => $counts,
+        ], $queries, $facts + ['sections' => $sections, 'view_titles' => $viewTitles], $queries[0], $selection['filters']);
+    }
+
+    private function count(int $value, string $language): string
+    {
+        return NumberFormat::number($value, 0, $language, "\u{00A0}");
+    }
+
+    /**
+     * Остаток в магазинах рядом с каждым товаром списка.
+     *
+     * @param  list<array<string,scalar|null>>  $rows
+     * @param  list<string>  $queries
+     * @return list<array<string,scalar|null>>
+     */
+    private function withStock(array $rows, string $onShelf, AccessScope $scope, array &$queries): array
+    {
+        $names = implode(', ', array_map(static fn (array $row): string => SqlEscaper::literal((string) $row['product_name']), $rows));
+        $found = $this->read("SELECT product_name, unit, round(sum(available_real), 3) AS stock_left, round(sum(value_at_cost), 2) AS stock_cost
+            FROM stock WHERE {$onShelf} AND product_name IN ({$names}) GROUP BY product_name, unit", $scope, $queries) ?? [];
+        $stock = [];
+        foreach ($found as $row) {
+            $stock[$row['product_name'].'|'.$row['unit']] = $row;
+        }
+
+        return array_map(static function (array $row) use ($stock): array {
+            $left = $stock[$row['product_name'].'|'.($row['unit'] ?? '')] ?? [];
+            unset($row['locations']);
+
+            return $row + ['stock_left' => $left['stock_left'] ?? null, 'stock_cost' => $left['stock_cost'] ?? null];
+        }, $rows);
+    }
+
+    /** Первые места рейтинга. Килограммы и штуки по количеству не сравниваются: у каждой единицы свои места. */
+    private function cut(string $measure, string $order, int $limit): string
+    {
+        return $measure === 'quantity'
+            ? "QUALIFY row_number() OVER (PARTITION BY unit ORDER BY {$order}) <= {$limit} ORDER BY unit, {$order}"
+            : "ORDER BY {$order} LIMIT {$limit}";
+    }
+
+    /**
+     * @param  list<array<string,scalar|null>>  $rows
+     */
+    private function markdown(array $rows, string $language): string
+    {
+        $number = static function (mixed $value) use ($language): string {
+            if ($value === null || $value === '') {
+                return '—';
+            }
+            $value = (float) $value;
+            $decimals = $value === round($value) ? 0 : (round($value, 2) === $value ? 2 : 3);
+
+            return NumberFormat::number($value, $decimals, $language, "\u{00A0}");
+        };
+        $money = static fn (mixed $value): string => $value === null ? '—' : NumberFormat::number((float) $value, 2, $language, "\u{00A0}");
+        $stocked = array_key_exists('stock_left', $rows[0]);
+        $lines = [
+            '| Товар | Чеков | Продано | Выручка, сомони | '.($stocked ? 'Остаток сейчас | Запас по себестоимости, сомони |' : 'Магазинов |'),
+            '|---|---:|---:|---:|---:|'.($stocked ? '---:|' : ''),
+        ];
+
+        foreach ($rows as $row) {
+            $unit = ' '.($row['unit'] ?? '');
+            $cells = [
+                str_replace(['|', "\r", "\n"], ['/', ' ', ' '], (string) $row['product_name']),
+                $number($row['receipts']),
+                trim($number($row['sold']).$unit),
+                $money($row['turnover']),
+            ];
+            $lines[] = '| '.implode(' | ', array_merge($cells, $stocked
+                ? [trim($number($row['stock_left']).$unit), $money($row['stock_cost'])]
+                : [$number($row['locations'])])).' |';
+        }
+
+        return implode("\n", $lines);
     }
 
     /**
@@ -297,5 +516,23 @@ final readonly class SalesConsultation
     private function clarify(string $text): SqlOutcome
     {
         return new SqlOutcome(SqlOutcome::DIALOGUE, $text, AnswerStatus::NeedsClarification, extra: ['engine' => 'sql']);
+    }
+
+    /**
+     * Маржа в совете посчитана только по строкам с известной себестоимостью: без этой оговорки процент читается как по всей выручке.
+     *
+     * @param  list<array{title?: string, rows?: list<array<string, scalar|null>>}>  $sections
+     */
+    private function marginNote(string $text, array $sections, string $language): string
+    {
+        foreach ($sections[0]['rows'] ?? [] as $row) {
+            $share = (float) ($row['without_cost_percent'] ?? 0);
+
+            if (($row['period_name'] ?? '') === 'выбранный период' && $share >= 0.5 && preg_match('/марж/iu', $text) === 1) {
+                return "\n\nМаржа посчитана только по продажам с известной себестоимостью: у ".NumberFormat::number($share, 1, $language, "\u{00A0}").'% выручки за период себестоимость не заведена.';
+            }
+        }
+
+        return '';
     }
 }

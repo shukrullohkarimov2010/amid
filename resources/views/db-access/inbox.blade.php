@@ -115,7 +115,7 @@
                                     </td>
                                     <td class="whitespace-nowrap max-sm:col-start-1 max-sm:row-start-3 max-sm:!border-0 max-sm:!p-0">
                                         <x-page.dbaccess-status :status="$item->status" />
-                                        <p class="mt-1.5 text-xs text-graphite-600" title="{{ $item->created_at?->format('d.m.Y H:i') }}">{{ $item->created_at?->locale('ru')->diffForHumans() }}</p>
+                                        <p class="mt-1.5 text-xs text-graphite-600" title="{{ $item->created_at?->companyTime()->format('d.m.Y H:i') }}">{{ $item->created_at?->locale('ru')->diffForHumans() }}</p>
                                     </td>
                                     <td class="max-sm:col-start-2 max-sm:row-start-3 max-sm:!border-0 max-sm:!p-0">
                                         <div class="flex items-center justify-end gap-3">

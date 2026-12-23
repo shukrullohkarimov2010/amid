@@ -58,7 +58,8 @@ class OneCGroupsBlockTest extends TestCase
             ->assertSee('Нет в витрине: Кассовые смены.')
             ->assertSee('Не проверено')
             ->assertSee('таблиц не проверено: 1')
-            ->assertSee('Проверено 18.12.2026 10:30');
+            // Отметка записана по Гринвичу, а показывается по часам компании (Душанбе, +5).
+            ->assertSee('Проверено 18.12.2026 15:30');
     }
 
     public function test_a_non_admin_does_not_see_the_page_at_all(): void

@@ -18,15 +18,16 @@ final class AnalyticsController extends Controller
     public function index(Request $request): View
     {
         $days = in_array((int) $request->query('days'), self::PERIODS, true) ? (int) $request->query('days') : self::PERIODS[0];
-        $start = now()->subDays($days - 1)->startOfDay();
+        // Дни считаются по часам компании: вопрос, заданный в 02:00, относится к новому дню.
+        $start = now()->companyTime()->subDays($days - 1)->startOfDay();
 
         // Ответы обычного чата и API читаются как один поток (см. UsageStats): раньше страница видела только API-журнал.
         $answers = $this->usage->answersSince($start);
-        $byDay = $answers->groupBy(fn (object $answer): string => $answer->at->toDateString());
+        $byDay = $answers->groupBy(fn (object $answer): string => $answer->at->companyTime()->toDateString());
 
         $dailyQueries = collect(range($days - 1, 0))
             ->map(function (int $daysAgo) use ($byDay): object {
-                $date = now()->subDays($daysAgo)->toDateString();
+                $date = now()->companyTime()->subDays($daysAgo)->toDateString();
                 /** @var Collection<int, object> $day */
                 $day = $byDay->get($date, collect());
                 $timed = $day->whereNotNull('ms');
@@ -40,7 +41,7 @@ final class AnalyticsController extends Controller
                 ];
             });
 
-        $today = $byDay->get(now()->toDateString(), collect());
+        $today = $byDay->get(now()->companyTime()->toDateString(), collect());
         $todayTimed = $today->whereNotNull('ms');
 
         return view('analytics', [

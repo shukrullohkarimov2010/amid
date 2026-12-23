@@ -11,6 +11,7 @@ use App\Models\QueryLog;
 use App\Models\User;
 use App\Services\Authorization\AccessControlService;
 use App\Services\Monitoring\ProductionReadiness;
+use App\Support\DateLabel;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -94,8 +95,8 @@ final class SystemController extends Controller
     public function stats(): JsonResponse
     {
         return response()->json([
-            'total_queries_today' => QueryLog::whereDate('created_at', today())->count(),
-            'avg_response_time_ms' => (int) QueryLog::whereDate('created_at', today())->avg('execution_time_ms') ?? 0,
+            'total_queries_today' => QueryLog::where('created_at', '>=', DateLabel::startOfToday())->count(),
+            'avg_response_time_ms' => (int) QueryLog::where('created_at', '>=', DateLabel::startOfToday())->avg('execution_time_ms') ?? 0,
             'cache_size' => CacheEntry::count(),
             'documents_indexed' => Document::count(),
             'users_count' => User::count(),

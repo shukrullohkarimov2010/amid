@@ -445,7 +445,7 @@ final class AnalystAdvisor
      *
      * @param  array{sources: list<array{title: string, url: string}>, queries: list<string>}|null  $web
      */
-    public function footer(?array $web, bool $webWanted, bool $webCapable): string
+    public function footer(?array $web, bool $webWanted, bool $webCapable, bool $webOffered = true): string
     {
         if ($web !== null) {
             $lines = ["\n\n**Источники из интернета**"];
@@ -466,8 +466,13 @@ final class AnalystAdvisor
             return '';
         }
 
-        return $webCapable
-            ? "\n\n_Поиск в интернете не удался — выводы выше основаны только на данных вашей базы._"
-            : "\n\n_Внешние источники из интернета доступны только в облачных моделях OpenAI: выберите такую модель в шапке чата, чтобы добавить сведения о рынке._";
+        if ($webCapable) {
+            return "\n\n_Поиск в интернете не удался — выводы выше основаны только на данных вашей базы._";
+        }
+
+        // Совет «выберите модель» уместен, лишь когда такая модель есть в списке чата.
+        return $webOffered
+            ? "\n\n_Внешние источники из интернета доступны только в облачных моделях OpenAI: выберите такую модель в шапке чата, чтобы добавить сведения о рынке._"
+            : "\n\n_Поиск в интернете отключён — выводы выше основаны только на данных вашей базы._";
     }
 }

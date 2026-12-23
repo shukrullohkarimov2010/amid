@@ -46,7 +46,7 @@ final class AlertsRulesController extends Controller
             'measureCatalog' => $measures,
             'periods' => WidgetSpec::PERIOD_LABELS,
             'operators' => ['<' => 'меньше', '<=' => 'не больше', '>' => 'больше', '>=' => 'не меньше', '=' => 'равно', '!=' => 'не равно'],
-            'timezone' => ScheduleSlots::timezone(),
+            'timezone' => ScheduleSlots::timezoneTitle(),
         ]);
     }
 

@@ -5,7 +5,7 @@
     --}}
     @php
         $hasHistory = $recentQueries->isNotEmpty();
-        $lastAt = $recentQueries->first()?->created_at?->format('d.m в H:i');
+        $lastAt = $recentQueries->first()?->created_at?->companyTime()->format('d.m в H:i');
         $recentAvg = $hasHistory ? (int) round((float) $recentQueries->avg('execution_time_ms')) : null;
         $steps = [
             ['title' => 'Задайте первый вопрос', 'text' => 'Назовите товар, артикул или категорию и уточните, что нужно: остаток, наличие или документ.', 'href' => route('chat'), 'cta' => 'Открыть чат'],

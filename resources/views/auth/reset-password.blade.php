@@ -11,7 +11,7 @@
         <input type="hidden" name="token" value="{{ $request->route('token') }}">
 
         <div>
-            <x-input-label for="email" value="Рабочий email" />
+            <x-input-label for="email" value="Рабочая почта" />
             <x-text-input id="email" class="block w-full" type="email" name="email" :value="old('email', $request->email)" required autofocus autocomplete="username" />
             <x-input-error :messages="$errors->get('email')" class="mt-2" />
         </div>

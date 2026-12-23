@@ -21,6 +21,7 @@ use App\DTO\ToolCall;
 use App\DTO\ToolCallDefinition;
 use App\Enums\AnswerStatus;
 use App\Enums\FinishReason;
+use App\Enums\WorkspaceRole;
 use App\Exceptions\DataSourceUnavailableException;
 use App\Models\OneCSetting;
 use App\Models\User;
@@ -3393,7 +3394,7 @@ class AgentService
                 .'guess, estimate, or answer from your own knowledge.',
                 $user->name,
                 $user->id,
-                $user->roles->pluck('name')->implode(', ') ?: 'без роли',
+                WorkspaceRole::titlesFor($user->roles->pluck('name')->implode(', ')) ?: 'без роли',
                 $available === [] ? 'ни одного' : implode(', ', $available),
             );
 
@@ -4966,6 +4967,13 @@ class AgentService
         return str_starts_with($selected['id'], 'openai') ? $selected['model'] : null;
     }
 
+    /** Есть ли в списке чата модель с поиском в интернете. */
+    private function webModelOffered(): bool
+    {
+        return ! $this->llm instanceof LlmRouter
+            || array_filter($this->llm->choices(), static fn (array $choice): bool => $choice['web']) !== [];
+    }
+
     /**
      * Ответ агента-аналитика: факты из базы по роли → сведения из интернета (общие запросы) → рекомендации.
      *
@@ -5035,7 +5043,7 @@ class AgentService
         }
 
         $messages = $advisor->messages($brief, $query, $blocks, $web['text'] ?? null, $brief['wantsWeb']);
-        $footer = $advisor->footer($web, $brief['wantsWeb'], $webModel !== null);
+        $footer = $advisor->footer($web, $brief['wantsWeb'], $webModel !== null, $this->webModelOffered());
         $content = '';
 
         for ($attempt = 0; $attempt < 2; $attempt++) {

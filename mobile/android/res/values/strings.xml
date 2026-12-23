@@ -2,7 +2,10 @@
 <resources>
     <string name="app_name">Амид AI</string>
     <string name="server_title">Адрес сервера</string>
-    <string name="server_hint">например, 192.168.1.10:8000</string>
+    <string name="server_hint">например, 192.168.1.10:8198</string>
+    <string name="find_server">Найти в Wi-Fi</string>
+    <string name="searching">Ищу сервер в сети Wi-Fi…</string>
+    <string name="not_found">Сервер не найден в этой сети Wi-Fi.\n\nПроверьте, что телефон и ноутбук в одной сети, а сервер на ноутбуке запущен.</string>
     <string name="server_invalid">Это не похоже на адрес сервера.</string>
     <string name="change_server">Изменить адрес</string>
     <string name="retry">Повторить</string>

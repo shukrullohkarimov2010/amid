@@ -49,7 +49,7 @@ final class WarehouseAudit extends Command
             if (config('services.openai.base_url') !== 'https://api.openai.com/v1' || ! config('services.openai.api_key')) {
                 throw new \RuntimeException('GPT-6 Luna not configured');
             }
-            config(['services.llm.driver' => 'openai', 'services.openai.models' => ['gpt-6-luna'], 'services.openai.model' => 'gpt-6-luna', 'services.openai.retries' => 0]);
+            config(['services.llm.driver' => 'openai', 'services.openai.models' => ['gpt-6-luna'], 'services.openai.model' => 'gpt-6-luna', 'services.openai.retries' => 0, 'services.llm.hidden_models' => []]);
             $limit = $this->option('api') ? 16 : 64;
             $limit = min($limit, (int) ($this->option('max-calls') ?? $limit));
             if ($limit < 1) {

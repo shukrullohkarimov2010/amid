@@ -30,6 +30,15 @@ final class ScheduleSlots
     }
 
     /**
+     * Часовой пояс словами для экрана: «Душанбе». Служебное имя «Asia/Dushanbe» человеку не показывается.
+     */
+    public static function timezoneTitle(): string
+    {
+        return ['Asia/Dushanbe' => 'Душанбе', 'Asia/Tashkent' => 'Ташкент', 'Europe/Moscow' => 'Москва'][self::timezone()]
+            ?? 'UTC'.CarbonImmutable::now(self::timezone())->format('P');
+    }
+
+    /**
      * Ближайшее прошедшее место расписания правила.
      */
     public static function latestForRule(AlertRule $rule, CarbonInterface $now): CarbonImmutable

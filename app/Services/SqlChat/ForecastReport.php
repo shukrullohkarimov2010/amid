@@ -23,7 +23,7 @@ final readonly class ForecastReport
         $period = $run->plan->period;
         $result = $run->result;
         $through = $period['end'];
-        $complete = $through < now()->toDateString() && $window['last'] !== null
+        $complete = $through < now()->companyTime()->toDateString() && $window['last'] !== null
             && ($through < $window['last'] || ($through === $window['last'] && $window['last_complete']));
         $history = self::range($period['start'], $through, $language);
         $target = self::range($forecast->start, $forecast->end, $language);
@@ -39,7 +39,9 @@ final readonly class ForecastReport
         $series = $forecast->evaluate($result, $period, $complete);
         $data['series'] = $series;
         $lines = [];
-        $filters = array_map(static function (array $filter): string {
+        // Несколько категорий одной группы — одна подпись, а не два десятка повторов слова «категория».
+        $named = [];
+        foreach ($run->plan->filters as $filter) {
             $dimension = match ($filter['column']) {
                 'store', 'store_number' => 'магазин',
                 'sku' => 'артикул',
@@ -47,9 +49,12 @@ final readonly class ForecastReport
                 'product_name' => 'товар',
                 'unit' => 'единица',
             };
-
-            return ($filter['op'] === '!=' ? 'кроме ' : '').$dimension.' '.$filter['value'];
-        }, $run->plan->filters);
+            $named[($filter['op'] === '!=' ? 'кроме ' : '').$dimension][] = $filter['value'];
+        }
+        $filters = [];
+        foreach ($named as $dimension => $values) {
+            $filters[] = $dimension.' '.implode(', ', array_slice($values, 0, 4)).(count($values) > 4 ? ' и ещё '.(count($values) - 4) : '');
+        }
         $title = $forecast->title().($filters === [] ? '' : ' · '.implode(', ', $filters));
         $lines[] = '**'.$title.'**';
         $checked = false;
@@ -92,7 +97,7 @@ final readonly class ForecastReport
         if ($checked) {
             $lines[] = 'Для проверки я исключил последние дни из расчёта и сравнил оценку с фактом. Сумму абсолютных ошибок разделил на фактический итог за эти дни. Порог — '.$data['max_wape_pct'].' %.';
         }
-        if ($estimated && $forecast->start <= now()->toDateString()) {
+        if ($estimated && $forecast->start <= now()->companyTime()->toDateString()) {
             $lines[] = 'Часть прогнозного периода уже прошла, но данные за неё ещё не загружены: для этих дней это тоже оценка, а не факт.';
         }
         if ($estimated) {

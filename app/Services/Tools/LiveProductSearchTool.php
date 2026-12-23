@@ -195,7 +195,7 @@ final class LiveProductSearchTool extends BaseTool implements RequiresGroundedTe
                     count($rows),
                 ),
                 'source' => 'Прямое чтение базы 1С, '.$this->driverLabel($settings),
-                'read_at' => now()->format('d.m.Y H:i'),
+                'read_at' => now()->companyTime()->format('d.m.Y H:i'),
                 'table' => $table,
                 'columns' => $found['columns'],
                 'searched_columns' => $found['searched'],

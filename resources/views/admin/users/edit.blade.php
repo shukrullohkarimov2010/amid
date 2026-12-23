@@ -26,7 +26,7 @@
 
         <div class="grid gap-6 lg:grid-cols-3">
             <div class="lg:col-span-2">
-                <x-page.user-form :user="$user" :roles="$roles" :departments="$departments" />
+                <x-page.user-form :missing-categories="$missingCategories" :user="$user" :roles="$roles" :departments="$departments" />
             </div>
             <div>
                 <x-page.role-guide />

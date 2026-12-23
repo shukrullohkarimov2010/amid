@@ -274,6 +274,9 @@ final class AnthropicDriver implements LLMDriver
         ];
 
         if ($system !== []) {
+            // Правила и список категорий у разных вопросов общие: отдельная отметка даёт читать их из кэша и в следующем
+            // вопросе, а не только внутри этого.
+            $system[0]['cache_control'] = ['type' => 'ephemeral'];
             $payload['system'] = $system;
         }
 

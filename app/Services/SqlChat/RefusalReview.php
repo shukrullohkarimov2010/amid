@@ -165,6 +165,10 @@ final class RefusalReview
         $questions = [];
 
         foreach ([...$this->topicViews($question), 'sales', 'purchases', 'stock'] as $view) {
+            if (! ViewAccess::allows(ViewAccess::actor(), [$view])) {
+                continue;
+            }
+
             foreach (self::READY[$view] ?? [] as $template) {
                 $questions[$template] = str_replace(':month', $month, $this->translated($template, $language));
             }

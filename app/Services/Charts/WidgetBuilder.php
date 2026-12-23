@@ -1745,7 +1745,8 @@ final class WidgetBuilder
             'name' => Measures::title((string) ($chart['datasets'][0]['label'] ?? '')),
             // Разрез, названный инструментом (столбец загруженного файла), —
             // по его подписи: «По: Наименование товара» вместо безликих «Данных».
-            default => Measures::isDeclared((string) $chart['label_field']) || Measures::title((string) $chart['label_field']) !== (string) $chart['label_field']
+            // Безымянное «label» ничего о разрезе не говорит: «По: Название» было бы пустой подписью.
+            default => Measures::isDeclared((string) $chart['label_field']) || ($chart['label_field'] !== 'label' && Measures::title((string) $chart['label_field']) !== (string) $chart['label_field'])
                 ? 'По: '.Measures::title((string) $chart['label_field'])
                 : 'Данные',
         };

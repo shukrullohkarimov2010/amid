@@ -21,7 +21,7 @@ final class DashboardPresenter
     private const TIME_DIMENSIONS = ['day', 'week', 'month', 'quarter', 'year', 'date'];
 
     /** Подписи типов виджетов для карточки: столбцы, линии и круги — все «график». */
-    private const KIND_WORDS = ['kpi' => 'KPI', 'line' => 'график', 'bar' => 'график', 'hbar' => 'график', 'pie' => 'график', 'doughnut' => 'график', 'table' => 'таблица'];
+    private const KIND_WORDS = ['kpi' => 'показатели', 'line' => 'график', 'bar' => 'график', 'hbar' => 'график', 'pie' => 'график', 'doughnut' => 'график', 'table' => 'таблица'];
 
     /**
      * «1 виджет», «3 виджета», «6 виджетов».

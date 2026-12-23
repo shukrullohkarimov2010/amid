@@ -9,7 +9,7 @@
     @endphp
 
     <x-slot name="header">
-        <x-page.header eyebrow="Отчёт по расписанию" :title="$report->name" :description="'Присылается '.\App\Services\Alerts\AlertPresenter::reportSchedule($report).' · '.\App\Services\Alerts\AlertPresenter::channels((array) $report->channels).' · время — '.$tz">
+        <x-page.header eyebrow="Отчёт по расписанию" :title="$report->name" :description="'Присылается '.\App\Services\Alerts\AlertPresenter::reportSchedule($report).' · '.\App\Services\Alerts\AlertPresenter::channels((array) $report->channels).' · время — '.\App\Services\Alerts\ScheduleSlots::timezoneTitle()">
             <a href="{{ route('alerts.index') }}" class="btn-secondary btn-sm"><x-page.icon name="arrow-left" class="h-4 w-4" /> К оповещениям</a>
             <form method="POST" action="{{ route('alerts.reports.run', $report) }}">
                 @csrf

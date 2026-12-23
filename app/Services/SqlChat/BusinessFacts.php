@@ -9,6 +9,7 @@ use App\Services\Authorization\AccessScope;
 use App\Services\SqlChat\Contracts\SqlExecutor;
 use App\Services\SqlChat\Contracts\SqlValidator;
 use App\Support\NumberFormat;
+use App\Support\PermissionCatalog;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -29,11 +30,12 @@ final readonly class BusinessFacts
         'store' => 'магазин', 'product_name' => 'товар', 'available' => 'остаток', 'days_of_supply' => 'дней запаса',
         'value_at_cost' => 'стоимость по себестоимости', 'positions' => 'позиций', 'days_without_sales' => 'дней без продаж',
         'operation' => 'вид списания', 'amount_total' => 'сумма', 'weekday' => 'день недели', 'revenue_per_day' => 'выручка в день',
-        'receipts_per_day' => 'чеков в день',
+        'receipts_per_day' => 'чеков в день', 'unit' => 'единица', 'sold' => 'количество', 'turnover' => 'выручка', 'locations' => 'магазинов', 'stock_left' => 'остаток', 'stock_cost' => 'запас по себестоимости',
     ];
 
     /** Что считать по каждой теме, кроме общих итогов продаж. */
     private const PARTS = [
+        'lists' => [],
         'sales' => ['categories', 'stores', 'top', 'shortage', 'weekdays'],
         'basket' => ['categories', 'top', 'weekdays'],
         'margin' => ['categories', 'top', 'low_margin', 'writeoffs'],
@@ -57,6 +59,13 @@ final readonly class BusinessFacts
         $skipped = [];
         $warnings = [];
         $queries = [];
+        $stockParts = array_intersect($parts, ['shortage', 'idle', 'writeoffs']);
+
+        if ($stockParts !== [] && ! ViewAccess::allows(ViewAccess::actor(), ['stock_coverage', 'writeoffs'])) {
+            $parts = array_values(array_diff($parts, $stockParts));
+            $warnings[] = 'остатки и списания не проверялись: у вашей роли нет права «'.PermissionCatalog::label(ViewAccess::WAREHOUSE).'»';
+        }
+
         $add = function (string $title, ?array $rows, ?string $note = null) use (&$sections, &$skipped): void {
             if ($rows === null) {
                 $skipped[] = $title;
@@ -81,7 +90,10 @@ final readonly class BusinessFacts
             round(100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0), 2) AS margin_percent,
             round(100 * sumIf(revenue, cost_known = 0) / nullIf(sum(revenue), 0), 2) AS without_cost_percent
             {$both} GROUP BY period_name ORDER BY period_name");
-        $add(self::TOTALS, $totals === null || $totals === [] ? $totals : [...$totals, ...$this->changes($totals)], 'margin_percent — только по строкам с известной себестоимостью');
+        // При отборе по товарам сумма на чек — это только они: назвать её средним чеком магазина значит ввести в заблуждение.
+        $note = 'margin_percent — только по строкам с известной себестоимостью'.(preg_match('/\b(?:product_name|category|sku)\b/', $filter) !== 1 ? ''
+            : '; отбор по товарам: «средний чек» здесь — сумма только этих товаров в одном чеке, «позиций в чеке» — только эти позиции, не называй это средним чеком магазина');
+        $add(self::TOTALS, $totals === null || $totals === [] ? $totals : [...$totals, ...$this->changes($totals)], $note);
 
         if ($compare && in_array('categories', $parts, true)) {
             $rows = $read("SELECT category, round(sumIf(revenue, date >= '{$window['start']}'), 2) AS revenue_now,
@@ -107,7 +119,7 @@ final readonly class BusinessFacts
         }
 
         if (in_array('top', $parts, true)) {
-            $add('Самые продаваемые товары', $read("SELECT product_name, round(sum(revenue), 2) AS revenue_total,
+            $add('Товары с самой большой выручкой', $read("SELECT product_name, round(sum(revenue), 2) AS revenue_total,
                 round(100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0), 2) AS margin_percent
                 {$sales} GROUP BY product_name ORDER BY revenue_total DESC, product_name LIMIT 8"));
         }

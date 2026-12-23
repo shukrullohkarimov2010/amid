@@ -17,7 +17,13 @@ final class FakeSqlCatalog implements SemanticCatalog
         public bool $salesLastComplete = true,
         public ?string $salesFirst = null,
         public array $windows = [],
+        public array $categories = [],
     ) {}
+
+    public function categoryNames(): array
+    {
+        return $this->categories;
+    }
 
     public function promptText(): string
     {

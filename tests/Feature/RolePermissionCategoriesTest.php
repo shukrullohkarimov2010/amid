@@ -13,6 +13,7 @@ use App\Services\Tools\LiveProductSearchTool;
 use App\Services\Tools\NomenclatureTool;
 use Database\Seeders\RoleAndPermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
 
@@ -30,6 +31,9 @@ final class RolePermissionCategoriesTest extends TestCase
         RoleCategoryAccess::forgetTableCheck();
 
         $this->seed(RoleAndPermissionSeeder::class);
+
+        // Категории «витрины»: страница принимает только названия, которые в ней есть.
+        Cache::put('mart.categories', array_map(static fn (string $name): array => ['name' => $name, 'products' => 1], ['Молоко', 'Сыр', 'Лишнее']), 600);
     }
 
     private function userWithRole(string $role): User

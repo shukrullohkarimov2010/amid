@@ -112,7 +112,7 @@ test('a fresh mart reports the period and the lag', function () {
         ->and($coverage['stock'])->toBe(['balance_date' => '2026-11-16', 'rows' => 42000])
         ->and($coverage['nomenclature_rows'])->toBe(1505)
         ->and($coverage['stores_rows'])->toBe(38)
-        ->and($coverage['loaded_at'])->toBe('2026-11-16 03:12:45')
+        ->and($coverage['loaded_at'])->toBe('2026-11-16 08:12:45')
         ->and($coverage['checked_at'])->toBeString();
 });
 
@@ -254,7 +254,7 @@ test('the admin sees coverage in the sync status', function () {
         ->assertJsonPath('coverage.stock.balance_date', '2026-11-16')
         ->assertJsonPath('coverage.nomenclature_rows', 1505)
         ->assertJsonPath('coverage.stores_rows', 38)
-        ->assertJsonPath('coverage.loaded_at', '2026-11-16 03:12:45');
+        ->assertJsonPath('coverage.loaded_at', '2026-11-16 08:12:45');
 });
 
 test('the sync status for an unavailable warehouse carries no technical text', function () {

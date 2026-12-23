@@ -115,7 +115,8 @@ final class RoleCategoryAccess
      */
     public static function sync(string $role, string $permission, array $categories): void
     {
-        $categories = array_values(array_unique(array_filter(array_map(trim(...), $categories), static fn (string $name): bool => $name !== '')));
+        // Без обрезки пробелов: ограничение сравнивает название с витриной точно.
+        $categories = array_values(array_unique(array_filter($categories, static fn (string $name): bool => trim($name) !== '')));
 
         DB::transaction(function () use ($role, $permission, $categories): void {
             RolePermissionCategory::query()

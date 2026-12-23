@@ -25,6 +25,7 @@ use App\Services\SqlChat\SqlRunLoop;
 use App\Services\SqlChat\UnsafeSqlException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Tests\Support\SqlChat\FakeSqlCatalog;
 use Tests\Support\SqlChat\FakeSqlExecutor;
@@ -151,6 +152,8 @@ function joinLoop(array $replies, array $results): array
     $llm = new ScriptedLlm($replies);
     $executor = recordingExecutor($results);
     $validator = app(SqlValidator::class);
+    // Список категорий — из кеша, чтобы тест не зависел от того, что сейчас лежит в витрине.
+    Cache::put('sqlchat.category_names', ['Молоко'], 600);
     $catalog = app(SemanticCatalog::class);
     $loop = new SqlRunLoop(new SqlPlanner($llm), $validator, $executor, $catalog, null, new CostProbe($validator, $executor), new FilterProbes($validator, $executor, $catalog), new JoinCheck($validator, $executor));
     $generator = $loop->run(new SqlPlanRequest('закупки молока по поставщикам за ноябрь', '2026-12-19', 'purchases'), null);

@@ -13,8 +13,8 @@ use App\Services\SqlChat\Contracts\SqlExecutor;
 use App\Services\SqlChat\Contracts\SqlResult;
 use App\Services\SqlChat\Contracts\SqlValidator;
 use App\Services\SqlChat\Contracts\ValidatedSql;
-use App\Services\SqlChat\SqlAccessDeniedException;
 use App\Services\SqlChat\SqlExecutionException;
+use App\Services\SqlChat\ViewAccess;
 use JsonException;
 
 final class ClickHouseSqlExecutor implements SqlExecutor
@@ -27,14 +27,12 @@ final class ClickHouseSqlExecutor implements SqlExecutor
 
     public function run(ValidatedSql $sql, ?AccessScope $scope): SqlResult
     {
-        $user = auth()->user();
-        if ($user !== null && ! $user->hasRole('admin') && ! $user->can('module.analytics')) {
-            throw SqlAccessDeniedException::noAnalytics();
-        }
-
         $sql = $this->validator->validate($sql->sql);
+        $user = ViewAccess::actor();
+        ViewAccess::assert($user, $sql->views);
+        $scope = ViewAccess::scope($user, $sql->views, $scope ?? AccessScope::unrestricted());
         $with = AccessScope::runFor($user, fn (): string => AccessScope::run(
-            $scope ?? AccessScope::unrestricted(),
+            $scope,
             fn (): string => $this->catalog->withClause($sql->views, AccessScope::active()),
         ));
         $query = preg_match('/^with /i', $sql->sql)

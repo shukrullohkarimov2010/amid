@@ -30,11 +30,11 @@
             </x-page.alert>
         @endif
 
-        <div class="grid gap-6 lg:grid-cols-3">
+        <div class="grid grid-cols-1 gap-6 lg:grid-cols-3">
             <section class="card lg:col-span-2">
-                <div class="flex items-center gap-4 border-b border-line px-5 py-5 sm:px-6">
+                <div class="flex flex-wrap items-center gap-4 border-b border-line px-5 py-5 sm:px-6">
                     <x-page.avatar :name="$user->name" size="lg" />
-                    <div class="min-w-0">
+                    <div class="min-w-0 flex-1 basis-40">
                         <h2 class="truncate text-lg font-bold text-graphite-950">{{ $user->name }}</h2>
                         <p class="truncate text-sm text-graphite-600">{{ $user->email }}</p>
                     </div>
@@ -44,7 +44,7 @@
                 <h2 class="sr-only">Информация об учётной записи</h2>
                 <dl class="divide-y divide-line">
                     <div class="grid gap-1 px-5 py-3.5 sm:grid-cols-3 sm:gap-4 sm:px-6">
-                        <dt class="text-sm font-semibold text-graphite-600">ID в системе</dt>
+                        <dt class="text-sm font-semibold text-graphite-600">Номер в системе</dt>
                         <dd class="text-sm text-graphite-900 sm:col-span-2">#{{ $user->id }}</dd>
                     </div>
                     <div class="grid gap-1 px-5 py-3.5 sm:grid-cols-3 sm:gap-4 sm:px-6">
@@ -58,7 +58,7 @@
                         <dd class="text-sm text-graphite-900 sm:col-span-2">{{ $user->name }}</dd>
                     </div>
                     <div class="grid gap-1 px-5 py-3.5 sm:grid-cols-3 sm:gap-4 sm:px-6">
-                        <dt class="text-sm font-semibold text-graphite-600">Email</dt>
+                        <dt class="text-sm font-semibold text-graphite-600">Почта</dt>
                         <dd class="min-w-0 break-words text-sm text-graphite-900 sm:col-span-2">
                             <a href="mailto:{{ $user->email }}" class="link">{{ $user->email }}</a>
                         </dd>
@@ -75,8 +75,8 @@
                         <dt class="text-sm font-semibold text-graphite-600">Данные</dt>
                         <dd class="text-sm text-graphite-900 sm:col-span-2">
                             @php($scoped = \App\Services\Authorization\CategoryScope::forUser($user))
-                            @if (! $user->hasRole('admin') && ! $user->can('module.analytics'))
-                                Аналитика продаж для роли не включена
+                            @if (! \App\Services\SqlChat\ViewAccess::hasAnyData($user))
+                                Разделы с данными (продажи, остатки, номенклатура) для роли выключены
                             @elseif ($scoped === null)
                                 Все категории
                             @elseif ($scoped === [])
@@ -84,19 +84,22 @@
                             @else
                                 {{ implode(', ', $scoped) }}
                             @endif
+                            @if (($missingCategories ?? []) !== [])
+                                <p class="mt-1 font-semibold text-red-700">Нет в витрине: {{ implode(', ', $missingCategories) }}</p>
+                            @endif
                         </dd>
                     </div>
                     <div class="grid gap-1 px-5 py-3.5 sm:grid-cols-3 sm:gap-4 sm:px-6">
                         <dt class="text-sm font-semibold text-graphite-600">Дата регистрации</dt>
-                        <dd class="text-sm text-graphite-900 sm:col-span-2">{{ $user->created_at?->format('d.m.Y в H:i') ?? '—' }}</dd>
+                        <dd class="text-sm text-graphite-900 sm:col-span-2">{{ $user->created_at?->companyTime()->format('d.m.Y в H:i') ?? '—' }}</dd>
                     </div>
                     <div class="grid gap-1 px-5 py-3.5 sm:grid-cols-3 sm:gap-4 sm:px-6">
-                        <dt class="text-sm font-semibold text-graphite-600">Email подтверждён</dt>
+                        <dt class="text-sm font-semibold text-graphite-600">Почта подтверждена</dt>
                         <dd class="text-sm sm:col-span-2">
                             @if ($user->email_verified_at)
                                 <span class="badge-success">
                                     <x-page.icon name="check-circle" class="h-3.5 w-3.5" />
-                                    Подтверждён {{ $user->email_verified_at->format('d.m.Y в H:i') }}
+                                    Подтверждён {{ $user->email_verified_at->companyTime()->format('d.m.Y в H:i') }}
                                 </span>
                             @else
                                 <span class="badge-warning">Не подтверждён</span>

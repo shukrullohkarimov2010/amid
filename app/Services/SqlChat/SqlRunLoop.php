@@ -160,6 +160,82 @@ final class SqlRunLoop
     }
 
     /**
+     * Просит ли вопрос совет: прямо («что с этим делать», «что посоветуешь», «как продвинуть») или как поднять показатель.
+     */
+    private static function asksForAdvice(string $question): bool
+    {
+        if (preg_match('/\bчто\s+(?:мне\s+|нам\s+)?(?:(?:с\s+(?:ним|ними|этим|этими|такими)|теперь|дальше)\s+)?(?:делать|сделать|предпринять)\b|\b(?:посовет\p{L}*|порекоменд\p{L}*|рекомендаци\p{L}*|подскажи\p{L}*,?\s+что\s+делать)\b|\b(?:дай|нужен|какой)\s+совет\b|\bкак\s+(?:\p{L}+\s+){0,3}?(?:продвинуть|расшевелить|разогнать|распродать|подтолкнуть)\b/iu', $question) === 1) {
+            return true;
+        }
+
+        return preg_match('/\bкак\b.{0,85}\b(?:прода\p{L}*|выруч\p{L}*|марж\p{L}*|средн\p{L}*\s+чек\p{L}*|списани\p{L}*)\b/iu', $question) === 1
+            && preg_match('/\b(?:лучше|рост\p{L}*|увелич\p{L}*|поднять|повыс\p{L}*|улучш\p{L}*|нараст\p{L}*|уменьш\p{L}*|сократ\p{L}*|снизить)\b/iu', $question) === 1;
+    }
+
+    /**
+     * Категории, названные в плане, которых в базе нет. Запрос по ним не падает, а молча отвечает не про всё, что
+     * спросили: «Конфеты» и «Торты» не совпадают ни с чем, хотя в базе есть «Конфеты батончики» и «Торты (все) СП».
+     *
+     * @return array{error: string, plan: SqlPlan}|null
+     */
+    private function unknownCategories(SqlPlan $plan, ?AccessScope $scope): ?array
+    {
+        $named = [];
+        $byFilters = $plan->consultation !== null || $plan->forecast !== null;
+
+        if ($byFilters) {
+            foreach ($plan->filters as $filter) {
+                if ($filter['column'] === 'category' && in_array($filter['op'], ['=', '!='], true)) {
+                    $named[] = (string) $filter['value'];
+                }
+            }
+        } elseif ($plan->hasQuery()) {
+            $literal = "'(?:[^'\\\\]|\\\\.|'')*'";
+            preg_match_all("/(?<![\w.])(?:\w+\.)?category\s*(?:=|!=|<>|(?:not\s+)?in\s*\()\s*((?:{$literal}\s*,?\s*)+)/iu", (string) $plan->sql, $conditions);
+
+            foreach ($conditions[1] as $list) {
+                preg_match_all("/{$literal}/u", $list, $values);
+                foreach ($values[0] as $value) {
+                    $named[] = strtr(substr($value, 1, -1), ["''" => "'", "\\'" => "'", '\\\\' => '\\']);
+                }
+            }
+        }
+
+        $known = $named === [] ? [] : $this->catalog->categoryNames();
+
+        if ($known !== [] && $scope?->categories !== null) {
+            $known = array_values(array_intersect($known, $scope->categories));
+        }
+
+        $missing = $known === [] ? [] : array_values(array_unique(array_diff($named, $known)));
+
+        if ($missing === []) {
+            return null;
+        }
+
+        // Настоящие названия по первому слову выдуманного: «Конфеты» → все «Конфеты …».
+        $similar = [];
+        foreach ($missing as $name) {
+            $word = preg_split('/[^\p{L}]+/u', $name, -1, PREG_SPLIT_NO_EMPTY)[0] ?? '';
+            $stem = mb_substr($word, 0, max(4, mb_strlen($word) - 2));
+            foreach ($stem === '' ? [] : $known as $real) {
+                if (mb_stripos($real, $stem) !== false) {
+                    $similar[$real] = $real;
+                }
+            }
+        }
+        sort($similar);
+        $list = static fn (array $names): string => '«'.implode('», «', $names).'»';
+        $error = 'Таких категорий в базе нет: '.$list($missing).'. Бери только точные названия.'
+            .($similar === [] ? '' : ' Похожие настоящие: '.$list(array_slice($similar, 0, 80)).'. Если названа группа общим словом, перечисли все подходящие из них и остальные категории этой группы.');
+
+        return ['error' => $error, 'plan' => ! $byFilters ? $plan : $plan->withFilters(array_values(array_filter(
+            $plan->filters,
+            static fn (array $filter): bool => $filter['column'] !== 'category' || ! in_array((string) $filter['value'], $missing, true),
+        )))];
+    }
+
+    /**
      * Запрос выполнится, но ответит не то: такие ошибки модели известны заранее и возвращаются ей до выполнения.
      *
      * @return list<array{kind: string, error: string}>
@@ -184,6 +260,12 @@ final class SqlRunLoop
             $errors[] = ['kind' => 'writeoffs', 'error' => 'Списания бывают разных видов (operation): брак, просрочка, питание, недостача по инвентаризации — это разные вещи, одной суммой их давать нельзя. Добавь operation в группировку или отбор по смыслу вопроса; «чаще» — это число документов, а не сумма.'];
         }
 
+        if (in_array('sales', $validated->views, true)) {
+            foreach (Popularity::objections($question, $sql) as $complaint) {
+                $errors[] = ['kind' => 'measure', 'error' => $complaint];
+            }
+        }
+
         if (SqlClauses::countsBeforeFilter($sql)) {
             $errors[] = ['kind' => 'count', 'error' => 'count() OVER () посчитан во вложенном запросе, а внешний запрос ещё отбирает строки: общее число не совпадёт со списком. Считай общий итог во внешнем запросе после отбора.'];
         }
@@ -206,7 +288,7 @@ final class SqlRunLoop
             ...array_column($this->meaningErrors($plan, $validated, $request->question), 'error'),
             self::groupSearchError($plan, $request->question),
             $period !== null && $period['hard'] ? $period['message'] : null,
-            SqlClauses::ranksDifferentUnitsTogether($sql) ? 'В одном рейтинге смешаны кг и шт: ранжируй их отдельно или по выручке.' : null,
+            SqlClauses::ranksDifferentUnitsTogether($sql) ? 'В одном рейтинге смешаны кг и шт: ранжируй их отдельно или по числу чеков.' : null,
             SqlClauses::lagsOverTextLabel($sql) ? 'lag по текстовой подписи периода идёт по алфавиту: посчитай оба периода в одной строке через sumIf.' : null,
             SqlClauses::idleByPlaceMaximum($sql) !== null ? 'max(days_without_sales) показывает место, а не товар: бери min(days_without_sales).' : null,
             $this->joinCheck?->multiplication($validated, $scope) !== null ? 'Соединение размножает строки: сначала агрегируй каждую сторону до ключа соединения.' : null,
@@ -301,9 +383,8 @@ final class SqlRunLoop
             try {
                 $plan = $savedPlan ?? SalesSelection::boundRanking(SqlPlanner::parse($raw), $request->question);
                 if ($attempt === 0 && ! $final && $plan->consultation === null && $plan->clarification === null && $plan->forecast === null
-                    && preg_match('/\b(?:как|посоветуй\p{L}*|что\s+(?:сделать|делать)|рекомендаци\p{L}*)\b.{0,85}\b(?:прода\p{L}*|выруч\p{L}*|марж\p{L}*|средн\p{L}*\s+чек\p{L}*|списани\p{L}*)\b/iu', $request->question)
-                    && preg_match('/\b(?:лучше|рост\p{L}*|увелич\p{L}*|поднять|повыс\p{L}*|улучш\p{L}*|нараст\p{L}*|уменьш\p{L}*|сократ\p{L}*|снизить)\b/iu', $request->question)) {
-                    throw new PlanFormatException('Если просят совет, как улучшить показатель, верни consultation. Для ссылки на прошлый список нужен scope=previous. Если спрашивают только о фактах, повтори исходный план.');
+                    && self::asksForAdvice($request->question)) {
+                    throw new PlanFormatException('Если просят совет, как улучшить показатель или что делать, верни consultation. Если вместе с советом просят список, перечисли его в show: список и совет даются одним ответом, не откладывай совет на следующий вопрос. Для ссылки на прошлый список нужен scope=previous. Если спрашивают только о фактах, повтори исходный план.');
                 }
                 if ($plan->forecast === null && $plan->clarification === null && $attempt === 0 && ! $final
                     && preg_match('/\b(?:прогноз\p{L}*|спрогноз\p{L}*|forecast\w*)\b/iu', $request->question)
@@ -316,6 +397,21 @@ final class SqlRunLoop
                 $corrections[] = ['raw' => $raw, 'error' => $lastError];
 
                 continue;
+            }
+
+            $unknown = $this->unknownCategories($plan, $scope);
+
+            if ($unknown !== null) {
+                $problems[] = ['kind' => 'category', 'error' => $unknown['error']];
+
+                if (! $final) {
+                    $corrections[] = ['raw' => $raw, 'error' => $unknown['error']];
+
+                    continue;
+                }
+
+                // Попытки кончились: в отборе остаются только настоящие категории.
+                $plan = $unknown['plan'];
             }
 
             yield ['id' => 'plan', 'title' => 'Запрос составлен', 'status' => 'done'];
@@ -354,7 +450,7 @@ final class SqlRunLoop
             $periodError = SqlPeriod::mismatch($plan, $request->periodOverride);
 
             if (SqlClauses::ranksDifferentUnitsTogether((string) $plan->sql)) {
-                $errors[] = ['kind' => 'units', 'error' => 'В одном рейтинге количества смешаны кг и шт. Для общего рейтинга без указанной метрики упорядочи по сумме выручки. Если человек попросил количество, используй row_number() OVER (PARTITION BY unit ORDER BY sum(quantity) ...) и QUALIFY, без общего LIMIT.'];
+                $errors[] = ['kind' => 'units', 'error' => 'В одном рейтинге количества смешаны кг и шт. Для общего рейтинга без указанной метрики упорядочи по числу чеков uniqExact(document_id). Если человек попросил количество, используй row_number() OVER (PARTITION BY unit ORDER BY sum(quantity) ...) и QUALIFY, без общего LIMIT.'];
             }
 
             if ($periodError !== null) {
@@ -426,8 +522,11 @@ final class SqlRunLoop
             }
 
             if ($errors === [] && $validated !== null) {
+                // Права проверяются до чтения: ни окно данных, ни пустой результат не должны говорить о закрытом разделе.
+                ViewAccess::assert(ViewAccess::actor(), $validated->views, true, $scope);
+
                 if ($scope?->isRestricted()) {
-                    $this->catalog->withClause($validated->views, $scope);
+                    $this->catalog->withClause($validated->views, ViewAccess::scope(ViewAccess::actor(), $validated->views, $scope));
                 }
                 $absent = $this->absentWindow($plan, $validated);
 

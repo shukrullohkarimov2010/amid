@@ -154,6 +154,28 @@ class LlmChoiceTest extends TestCase
         $this->router()->select('openai');
     }
 
+    public function test_a_hidden_model_is_not_offered_and_the_default_moves_to_the_first_offered(): void
+    {
+        config([
+            'services.llm.driver' => 'openai',
+            'services.llm.hidden_models' => ['qwen3.5:9b', 'gpt-6-luna'],
+            'services.openai.api_key' => 'sk-test', 'services.openai.models' => ['gpt-6-luna'],
+            'services.anthropic.api_key' => 'sk-ant-test', 'services.anthropic.model' => 'claude-sonnet-5-6',
+            'services.anthropic.models' => ['claude-haiku-5-5'],
+        ]);
+        $router = $this->router();
+
+        $this->assertSame(['claude-sonnet-5-6', 'claude-haiku-5-5'], array_column($router->choices(), 'model'));
+        $this->assertSame('anthropic', $router->defaultId());
+        $this->assertFalse($router->isAvailable('local'));
+        $this->assertFalse($router->isAvailable('openai'));
+
+        // Без ключей облачных моделей скрывать нечем: список не должен остаться пустым.
+        config(['services.anthropic.api_key' => '', 'services.openai.api_key' => '']);
+        $this->assertSame(['local'], array_column($router->choices(), 'id'));
+        $this->assertSame('local', $router->defaultId());
+    }
+
     public function test_switching_can_be_turned_off(): void
     {
         config(['services.openai.api_key' => 'sk-test', 'services.llm.driver' => 'openai', 'services.llm.allow_switch' => false]);

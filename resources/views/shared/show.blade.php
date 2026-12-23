@@ -79,8 +79,8 @@
         --}}
         <details class="alert-warning mb-4 block !px-5" open>
             <summary class="cursor-pointer list-none font-medium marker:content-none">
-                Диалог передал <strong>{{ $export->sender?->name ?? 'неизвестный пользователь' }}</strong>@if ($export->sender_role) ({{ $export->sender_role }})@endif
-                {{ $export->created_at?->format('d.m.Y в H:i') }}
+                Диалог передал <strong>{{ $export->sender?->name ?? 'неизвестный пользователь' }}</strong>@if ($export->sender_role) ({{ \App\Enums\WorkspaceRole::titlesFor($export->sender_role) }})@endif
+                {{ $export->created_at?->companyTime()->format('d.m.Y в H:i') }}
                 <span class="ml-1 text-amber-800/80">— подробности</span>
             </summary>
             <p class="mt-2 text-amber-900">
@@ -107,8 +107,10 @@
         // где лежат chart и widgets, собранные из результатов инструментов.
         $snapshot = collect($export->messages())->map(fn (array $message): array => [
             'role' => $message['role'] ?? 'assistant',
-            'content' => (string) ($message['content'] ?? ''),
-            'meta' => $message['meta'] ?? null,
+            'content' => ($message['role'] ?? 'assistant') === 'assistant'
+                ? \App\Support\PlainTerms::clean((string) ($message['content'] ?? ''))
+                : (string) ($message['content'] ?? ''),
+            'meta' => \App\Support\PlainTerms::meta(is_array($message['meta'] ?? null) ? $message['meta'] : null),
             'created_at' => $message['created_at'] ?? null,
         ])->values();
     @endphp

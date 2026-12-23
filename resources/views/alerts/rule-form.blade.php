@@ -119,7 +119,7 @@
                         @endif
                     </p>
                     @unless (\App\Services\Alerts\MailDelivery::works())
-                        <p class="mt-1 text-xs leading-5 text-amber-800">Почтовый сервер приложения пока не настроен: письма сохраняются в журнале, а не доставляются. Попросите администратора указать SMTP.</p>
+                        <p class="mt-1 text-xs leading-5 text-amber-800">Почтовый сервер приложения пока не настроен: письма сохраняются в журнале, а не доставляются. Попросите администратора указать почтовый сервер.</p>
                     @endunless
                     <x-input-error :messages="$errors->get('channels')" />
                 </fieldset>

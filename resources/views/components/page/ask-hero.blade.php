@@ -29,6 +29,13 @@
 @endphp
 
 <section {{ $attributes->class(['g-ask', 'g-ask--v2' => $variant === 'v2']) }} data-ask data-url="{{ route('chat.source-status') }}" aria-labelledby="ask-title">
+    {{-- Волны в правом верхнем углу карточки на телефоне. --}}
+    <svg class="g-ask-waves" viewBox="0 0 680 130" preserveAspectRatio="none" fill="none" stroke="currentColor" aria-hidden="true">
+        <path d="M0 18C60 -2 140 14 220 52S340 96 420 68S520 12 590 24S650 66 680 80" vector-effect="non-scaling-stroke"/>
+        <path d="M60 8C150 2 220 34 290 68S410 112 490 90S600 36 680 58" vector-effect="non-scaling-stroke"/>
+        <path d="M230 64C310 100 370 134 440 122S560 64 680 46" vector-effect="non-scaling-stroke"/>
+    </svg>
+
     <div class="{{ $variant === 'v2' ? '' : 'max-w-4xl' }}">
         @if ($variant === 'v2')
             <h2 id="ask-title" class="h-ask-title"><x-page.icon name="waveform" class="h-9 w-9" /> Спросите ассистента</h2>
@@ -46,7 +53,7 @@
                 maxlength="500"
                 autocomplete="off"
                 class="g-ask-input"
-                placeholder="Например, выручка за прошлую неделю"
+                placeholder="Какая выручка за неделю?"
             >
             <button type="submit" class="g-ask-send" aria-label="Открыть чат с этим вопросом" title="Спросить">
                 <x-page.icon name="arrow-right" class="h-5 w-5" />
@@ -91,7 +98,7 @@
         </div>
 
         @if ($count > 0)
-            <p class="g-ask-today">{{ $todayLabel }} {{ number_format($count, 0, ',', "\u{00A0}") }} {{ $word }}</p>
+            <p class="g-ask-today"><x-page.icon name="clock" class="g-ask-clock h-3.5 w-3.5" /> {{ $todayLabel }} {{ number_format($count, 0, ',', "\u{00A0}") }} {{ $word }}</p>
         @endif
     </div>
 </section>

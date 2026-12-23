@@ -274,6 +274,7 @@ final class ClickHouseSqlValidator implements SqlValidator
         $level = 0;
         $group = [];
         $aggregateQuantity = false;
+        $selectsUnit = false;
         $insideGroup = false;
         $aggregates = [];
         $aliasExpression = [];
@@ -299,6 +300,9 @@ final class ClickHouseSqlValidator implements SqlValidator
             $field = str_contains($word, '.') ? explode('.', $word, 2)[1] : $word;
             if (in_array($field, ['quantity', 'quantity_real', 'available_real', 'reserved', 'daily_sales'], true) && in_array(true, $aggregates, true)) {
                 $aggregateQuantity = true;
+            }
+            if ($field === 'unit' && $from === null) {
+                $selectsUnit = true;
             }
             if ($level !== 0) {
                 continue;
@@ -327,7 +331,10 @@ final class ClickHouseSqlValidator implements SqlValidator
                 $group[] = $word;
             }
         }
-        if ($aggregateQuantity && ! in_array('unit', $group, true) && ! in_array('unit', array_map(static fn (string $token): string => substr($token, (int) strrpos('.'.$token, '.')), $group), true)) {
+        $groupFields = array_map(static fn (string $token): string => substr($token, (int) strrpos('.'.$token, '.')), $group);
+        // У одного товара одна единица: группа по товару с его единицей в SELECT кг и штуки не смешивает.
+        $perItem = $selectsUnit && array_intersect(['sku', 'product_name'], $groupFields) !== [];
+        if ($aggregateQuantity && ! $perItem && ! in_array('unit', $groupFields, true)) {
             throw new UnsafeSqlException('Не смешивай кг и штуки. Используй GROUP BY unit или раздельные колонки _pcs и _kg.');
         }
         if ($from === null) {

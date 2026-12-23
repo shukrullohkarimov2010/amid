@@ -33,10 +33,10 @@
                             <p class="mt-1 text-xs leading-5 text-graphite-600">
                                 От {{ $export->sender?->name ?? 'неизвестного пользователя' }}
                                 @if ($export->sender_role)
-                                    <span class="text-graphite-400">·</span> {{ $export->sender_role }}
+                                    <span class="text-graphite-400">·</span> {{ \App\Enums\WorkspaceRole::titlesFor($export->sender_role) }}
                                 @endif
                                 <span class="text-graphite-400">·</span>
-                                <time class="tabular-nums" datetime="{{ $export->created_at?->toDateTimeString() }}">{{ $export->created_at?->format('d.m.Y H:i') }}</time>
+                                <time class="tabular-nums" datetime="{{ $export->created_at?->toDateTimeString() }}">{{ $export->created_at?->companyTime()->format('d.m.Y H:i') }}</time>
                             </p>
                         </div>
                         <span class="flex flex-none flex-col items-end gap-1.5 text-xs text-graphite-600">
@@ -76,10 +76,10 @@
                         <p class="mt-1 text-xs leading-5 text-graphite-600">
                             Кому: {{ $export->recipient?->name ?? 'удалённому пользователю' }}
                             @if ($export->recipient_role)
-                                <span class="text-graphite-400">·</span> {{ $export->recipient_role }}
+                                <span class="text-graphite-400">·</span> {{ \App\Enums\WorkspaceRole::titlesFor($export->recipient_role) }}
                             @endif
                             <span class="text-graphite-400">·</span>
-                            отправлено <time class="tabular-nums" datetime="{{ $export->created_at?->toDateTimeString() }}">{{ $export->created_at?->format('d.m.Y H:i') }}</time>
+                            отправлено <time class="tabular-nums" datetime="{{ $export->created_at?->toDateTimeString() }}">{{ $export->created_at?->companyTime()->format('d.m.Y H:i') }}</time>
                             @if ($export->isRevoked())
                                 <span class="badge-neutral ml-1.5">отозвано</span>
                             @endif
@@ -95,7 +95,7 @@
                             @if ($export->isRead())
                                 <span class="inline-flex items-center gap-1.5 font-semibold text-brand-700">
                                     <x-page.icon name="check-circle" class="h-4 w-4" />
-                                    Открыт получателем {{ $export->read_at?->format('d.m.Y в H:i') }}
+                                    Открыт получателем {{ $export->read_at?->companyTime()->format('d.m.Y в H:i') }}
                                 </span>
                             @else
                                 <span class="inline-flex items-center gap-1.5 font-medium text-graphite-600">

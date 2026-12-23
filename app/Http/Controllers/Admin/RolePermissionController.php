@@ -5,14 +5,20 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Admin;
 
 use App\Enums\WorkspaceRole;
+use App\Exceptions\DataSourceUnavailableException;
 use App\Http\Controllers\Controller;
+use App\Models\RolePermissionCategory;
 use App\Models\User;
+use App\Models\UserCategory;
+use App\Services\Analytics\MartCategories;
 use App\Services\Authorization\RoleCategoryAccess;
 use App\Support\PermissionCatalog;
 use Database\Seeders\RoleAndPermissionSeeder;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rule;
 use Illuminate\View\View;
@@ -29,6 +35,10 @@ use Spatie\Permission\PermissionRegistrar;
 final class RolePermissionController extends Controller
 {
     private const MIGRATION_PENDING = 'Выбор категорий ещё не подключён: примените миграцию базы (php artisan migrate).';
+
+    private const CASE_COLLISION = 'Две выбранные категории отличаются только регистром букв (например, «Фен» и «ФЕН»), а база пока считает их одной. Примените обновление базы (php artisan migrate) или оставьте одну из них.';
+
+    public function __construct(private readonly MartCategories $martCategories) {}
 
     public function index(): View
     {
@@ -47,6 +57,7 @@ final class RolePermissionController extends Controller
             'withoutCategories' => $this->managersWithoutCategories(),
             'scopable' => RoleCategoryAccess::SCOPABLE,
             'categoryCounts' => RoleCategoryAccess::counts(),
+            'staleCategories' => $this->martCategories->missing($this->chosenCategories()),
         ]);
     }
 
@@ -63,12 +74,15 @@ final class RolePermissionController extends Controller
 
         $roles = $this->roles()->reject(fn (Role $role): bool => $role->name === WorkspaceRole::Admin->value)->values();
 
+        $chosen = $roles->mapWithKeys(fn (Role $role): array => [$role->name => array_values((array) old('categories.'.$role->name, RoleCategoryAccess::forRole($role->name, $permission) ?? []))])->all();
+
         return view('admin.role-categories', [
             'permission' => $permission,
             'permissionLabel' => PermissionCatalog::label($permission),
             'roles' => $roles,
             'holds' => $roles->mapWithKeys(fn (Role $role): array => [$role->name => $role->hasPermissionTo($permission)])->all(),
-            'chosen' => $roles->mapWithKeys(fn (Role $role): array => [$role->name => array_values((array) old('categories.'.$role->name, RoleCategoryAccess::forRole($role->name, $permission) ?? []))])->all(),
+            'chosen' => $chosen,
+            'missing' => $this->martCategories->missing(array_merge([], ...array_values($chosen))),
         ]);
     }
 
@@ -103,18 +117,39 @@ final class RolePermissionController extends Controller
             }
         }
 
+        $before = [];
+        $after = [];
+
         foreach ($roleNames as $roleName) {
-            $before = RoleCategoryAccess::forRole($roleName, $permission) ?? [];
-            $after = ($scope[$roleName] ?? 'all') === 'selected' ? array_values((array) ($categories[$roleName] ?? [])) : [];
+            $before[$roleName] = RoleCategoryAccess::forRole($roleName, $permission) ?? [];
+            $after[$roleName] = ($scope[$roleName] ?? 'all') === 'selected' ? array_values((array) ($categories[$roleName] ?? [])) : [];
+        }
 
-            RoleCategoryAccess::sync($roleName, $permission, $after);
+        // Добавляемые названия должны быть в витрине; уже сохранённые остаются, даже если из неё пропали.
+        $added = array_merge([], ...array_values(array_map(static fn (array $new, array $old): array => array_values(array_diff($new, $old)), $after, $before)));
+        $problem = $this->unknownCategories($added);
 
-            if ($before !== (RoleCategoryAccess::forRole($roleName, $permission) ?? [])) {
+        if ($problem !== null) {
+            return back()->withInput()->withErrors(['categories' => $problem]);
+        }
+
+        try {
+            DB::transaction(static function () use ($roleNames, $permission, $after): void {
+                foreach ($roleNames as $roleName) {
+                    RoleCategoryAccess::sync($roleName, $permission, $after[$roleName]);
+                }
+            });
+        } catch (UniqueConstraintViolationException) {
+            return back()->withInput()->withErrors(['categories' => self::CASE_COLLISION]);
+        }
+
+        foreach ($roleNames as $roleName) {
+            if ($before[$roleName] !== (RoleCategoryAccess::forRole($roleName, $permission) ?? [])) {
                 Log::info('Role permission categories changed', [
                     'admin_id' => $request->user()?->id,
                     'role' => $roleName,
                     'permission' => $permission,
-                    'categories' => $after,
+                    'categories' => $after[$roleName],
                 ]);
             }
         }
@@ -208,6 +243,40 @@ final class RolePermissionController extends Controller
     }
 
     /**
+     * @param  list<string>  $names
+     */
+    private function unknownCategories(array $names): ?string
+    {
+        if ($names === []) {
+            return null;
+        }
+
+        try {
+            $missing = array_values(array_diff(array_unique($names), $this->martCategories->existing($names)));
+        } catch (DataSourceUnavailableException) {
+            return 'Витрина сейчас недоступна, названия категорий проверить нельзя. Повторите позже.';
+        }
+
+        return $missing === [] ? null : 'Таких категорий нет в витрине: '.implode(', ', $missing).'.';
+    }
+
+    /**
+     * Все категории, выбранные для ролей и закреплённые за пользователями.
+     *
+     * @return list<string>
+     */
+    private function chosenCategories(): array
+    {
+        $names = UserCategory::query()->distinct()->pluck('category')->all();
+
+        if (RoleCategoryAccess::available()) {
+            $names = [...$names, ...RolePermissionCategory::query()->distinct()->pluck('category')->all()];
+        }
+
+        return array_values(array_unique(array_map('strval', $names)));
+    }
+
+    /**
      * Пользователи ролей, у которых данные ограничены категориями, но ни одна категория не закреплена: они ничего не увидят.
      *
      * @return array<string, int>
@@ -217,7 +286,9 @@ final class RolePermissionController extends Controller
         $result = [];
 
         foreach ($this->roles() as $role) {
-            if ($role->name === WorkspaceRole::Admin->value || ! $role->hasPermissionTo('module.analytics') || $role->hasPermissionTo('view_all_categories')) {
+            $readsData = $role->hasAnyPermission(['module.analytics', 'module.nomenclature', 'module.warehouse']);
+
+            if ($role->name === WorkspaceRole::Admin->value || ! $readsData || $role->hasPermissionTo('view_all_categories')) {
                 continue;
             }
 

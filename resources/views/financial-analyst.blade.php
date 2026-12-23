@@ -5,7 +5,7 @@
     --}}
     @php
         $hasHistory = $recentQueries->isNotEmpty();
-        $lastAt = $recentQueries->first()?->created_at?->format('d.m в H:i');
+        $lastAt = $recentQueries->first()?->created_at?->companyTime()->format('d.m в H:i');
         $recentAvg = $hasHistory ? (int) round((float) $recentQueries->avg('execution_time_ms')) : null;
         $steps = [
             ['title' => 'Посмотрите общую картину', 'text' => 'В аналитике — нагрузка по дням, скорость ответов и источники: с этого удобно начинать проверку.', 'href' => route('analytics'), 'cta' => 'Открыть аналитику'],

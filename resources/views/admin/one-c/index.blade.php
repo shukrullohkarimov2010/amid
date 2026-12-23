@@ -35,9 +35,9 @@
             <section class="card">
                 <div class="flex items-start gap-3.5 p-5 pb-0 sm:p-6 sm:pb-0">
                     <span class="stat-icon text-sm font-extrabold">1С</span>
-                    <div>
+                    <div class="min-w-0">
                         <h2 class="card-title">HTTP-сервис</h2>
-                        <p class="mt-1 text-sm leading-6 text-graphite-600">Укажите полный адрес опубликованного сервиса: например, <code class="rounded bg-graphite-100 px-1.5 py-0.5 text-xs text-graphite-800">https://1c.company.ru/hs/exchange</code>. Адрес OData необязателен.</p>
+                        <p class="mt-1 text-sm leading-6 text-graphite-600">Укажите полный адрес опубликованного сервиса: например, <code class="break-all rounded bg-graphite-100 px-1.5 py-0.5 text-xs text-graphite-800">https://1c.company.ru/hs/exchange</code>. Адрес OData необязателен.</p>
                     </div>
                 </div>
 
@@ -51,7 +51,7 @@
                     <div>
                         <label for="username" class="label">Пользователь 1С</label>
                         <input id="username" name="username" type="text" value="{{ old('username', $settings?->username ?? config('services.one_c.username')) }}" @class(['input', 'input-invalid' => $errors->has('username')]) autocomplete="username" placeholder="exchange">
-                        <p class="field-hint">Оставьте пустым, если HTTP-сервис не использует Basic Auth.</p>
+                        <p class="field-hint">Оставьте пустым, если HTTP-сервис не требует имени пользователя и пароля.</p>
                         @error('username') <p class="field-error">{{ $message }}</p> @enderror
                     </div>
 
@@ -215,7 +215,7 @@
                             но не с MySQL. Заполнять необязательно.
                         </p>
                         <p class="mt-2 text-sm font-semibold text-brand-700">
-                            Только чтение: сеанс переводится в режим read only средствами СУБД, а каждый запрос
+                            Только чтение: сеанс переводится в режим «только чтение» средствами СУБД, а каждый запрос
                             проходит тот же сторож, что и запросы к витрине.
                         </p>
                         <p class="mt-1 text-xs leading-5 text-graphite-600">
@@ -276,9 +276,9 @@
                 <p class="text-sm text-graphite-600">
                     Последнее изменение:
                     @if ($settings?->updatedBy)
-                        <span class="font-medium text-graphite-800">{{ $settings->updatedBy->name }}, {{ $settings->updated_at?->format('d.m.Y H:i') }}</span>
+                        <span class="font-medium text-graphite-800">{{ $settings->updatedBy->name }}, {{ $settings->updated_at?->companyTime()->format('d.m.Y H:i') }}</span>
                     @elseif ($settings?->updated_at)
-                        <span class="font-medium text-graphite-800">неизвестный пользователь, {{ $settings->updated_at->format('d.m.Y H:i') }}</span>
+                        <span class="font-medium text-graphite-800">неизвестный пользователь, {{ $settings->updated_at->companyTime()->format('d.m.Y H:i') }}</span>
                     @else
                         <span class="font-medium text-graphite-800">ещё не сохранялось</span>
                     @endif
@@ -332,7 +332,7 @@
                                     </td>
                                     <td class="hidden md:table-cell">{{ $entry->username ?: 'Без авторизации' }}</td>
                                     <td><span class="{{ $entry->is_active ? 'badge-success' : 'badge-neutral' }}">{{ $entry->is_active ? 'Активно' : 'Архив' }}</span></td>
-                                    <td class="whitespace-nowrap text-xs tabular-nums">{{ $entry->created_at->format('d.m.Y H:i') }}</td>
+                                    <td class="whitespace-nowrap text-xs tabular-nums">{{ $entry->created_at->companyTime()->format('d.m.Y H:i') }}</td>
                                 </tr>
                             @endforeach
                         </tbody>
@@ -384,7 +384,7 @@
                     result.textContent = `${responseData.success ? '✓' : '✕'} ${responseData.message}`;
                 } catch (error) {
                     result.className = 'text-sm font-medium text-rose-700';
-                    result.textContent = `✕ ${error.message || 'Не удалось проверить соединение.'}`;
+                    result.textContent = `✕ ${window.readableText(error.message, 'Не удалось проверить соединение.')}`;
                 } finally {
                     button.disabled = false;
                     label.textContent = 'Проверить соединение';
@@ -448,7 +448,7 @@
                     }
                 } catch (error) {
                     mysqlResult.className = 'text-sm font-medium text-rose-700';
-                    mysqlResult.textContent = `✕ ${error.message || 'Не удалось проверить подключение к базе.'}`;
+                    mysqlResult.textContent = `✕ ${window.readableText(error.message, 'Не удалось проверить подключение к базе.')}`;
                 } finally {
                     mysqlButton.disabled = false;
                     mysqlLabel.textContent = 'Проверить базу';

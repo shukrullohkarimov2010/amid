@@ -23,6 +23,12 @@ enum WorkspaceRole: string
         };
     }
 
+    /** Русские названия ролей по их внутренним именам («category-manager, client»); незнакомая роль остаётся как есть. */
+    public static function titlesFor(string $names): string
+    {
+        return implode(', ', array_map(static fn (string $name): string => self::tryFrom(trim($name))?->label() ?? trim($name), explode(',', $names)));
+    }
+
     public function routeName(): string
     {
         return match ($this) {

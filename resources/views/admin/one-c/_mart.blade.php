@@ -247,7 +247,7 @@
             line.textContent = textLine;
             warn.classList.toggle('hidden', !r.stale);
             warn.textContent = r.stale
-                ? 'Автообновление не выполняется: проверьте, что запущен планировщик Laravel (schedule:run раз в минуту) и права подключённой учётной записи.'
+                ? 'Автообновление не выполняется: проверьте, что на сервере запущен планировщик задач (раз в минуту) и права подключённой учётной записи.'
                 : '';
 
             ['border-line', 'bg-white', 'border-amber-200', 'bg-amber-50'].forEach((cls) => box.classList.remove(cls));
@@ -354,7 +354,7 @@
                 }
                 case 'no_time': {
                     $('mart-live-title').textContent = 'Данные за сегодня (не за час)';
-                    note(data.message || '', 'warn');
+                    note(window.readableText(data.message, ''), 'warn');
                     const today = data.today || {};
                     body.append(el('p', 'text-sm font-semibold text-graphite-800', `За сегодня, ${fmtDate(today.date) ?? dash}`));
                     if (today.has_sales) {
@@ -366,7 +366,7 @@
                 }
                 default:
                     $('mart-live-title').textContent = data.state === 'unavailable' ? 'Источник недоступен' : (data.state === 'unsupported' ? 'Недоступно для этого подключения' : 'Подключение не настроено');
-                    note(data.message || 'Не удалось прочитать данные источника.', data.state === 'unavailable' ? 'warn' : undefined);
+                    note(window.readableText(data.message, 'Не удалось прочитать данные источника.'), data.state === 'unavailable' ? 'warn' : undefined);
             }
         }
 
@@ -462,7 +462,7 @@
                     credentials: 'same-origin',
                 });
                 const data = await response.json().catch(() => ({}));
-                message.textContent = data.message || (response.ok ? 'Запущено.' : 'Не удалось запустить загрузку.');
+                message.textContent = window.readableText(data.message, response.ok ? 'Запущено.' : 'Не удалось запустить загрузку.');
             } catch (_) {
                 message.textContent = 'Не удалось запустить загрузку.';
             }

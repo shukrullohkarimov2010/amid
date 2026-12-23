@@ -51,7 +51,8 @@ final class SqlWidgetBuilder
             ? $this->guidance(AnswerStatus::NoData, $period === null ? 'По заданным условиям совпадений нет.' : 'Нет подходящих строк за '.$this->periodCaption($period).'.')
             : $this->widgetsFor($result, $meanings, $period, [$context['data_first_available_date'] ?? null, $dataLast], $totalRows, $this->isComplete($result, $totalRows, $query), RequestedChartType::fromQuestion($question),
                 $query === null ? [] : array_keys(SqlClauses::constantTotals($query->sql, $result)),
-                $question === null ? [] : TopicColumns::offTopic($question, $result, $meanings));
+                $question === null ? [] : TopicColumns::offTopic($question, $result, $meanings),
+                $this->asksQuantity($question, $query));
 
         $widgets = self::complete($widgets, $context + [
             'period_text' => $period === null ? null : $this->periodCaption($period),
@@ -81,7 +82,7 @@ final class SqlWidgetBuilder
      * @param  list<string>  $offTopic  служебные колонки, о которых не спрашивали
      * @return list<array<string, mixed>>
      */
-    private function widgetsFor(SqlResult $result, array $meanings, ?array $period, array $window, ?int $totalRows, bool $complete, ?string $requested, array $totals = [], array $offTopic = []): array
+    private function widgetsFor(SqlResult $result, array $meanings, ?array $period, array $window, ?int $totalRows, bool $complete, ?string $requested, array $totals = [], array $offTopic = [], bool $quantityAsked = false): array
     {
         $meanings = array_diff_key($meanings, array_flip($offTopic));
         $visible = array_filter($meanings, fn (ColumnMeaning $meaning): bool => preg_match(self::SERVICE, $meaning->name) !== 1 && ! $this->isFlag($meaning, $result));
@@ -105,6 +106,7 @@ final class SqlWidgetBuilder
         $dimensions = array_filter($visible, static fn (ColumnMeaning $meaning): bool => ! $meaning->isNumeric());
         $rows = $result->rows;
         $widgets = [];
+        $byUnit = [];
 
         if ($visible === [] && $summary !== []) {
             return $summary;
@@ -122,10 +124,14 @@ final class SqlWidgetBuilder
             $dimension = $this->chartDimension($rows, $dimensions);
             $unit = array_key_first(array_filter($dimensions, static fn (ColumnMeaning $column): bool => preg_match('/(?:^|_)unit(?:_|$)/i', $column->name) === 1));
             if ($unit !== null && count(array_unique(array_column($rows, $unit))) > 1) {
-                $measures = array_filter($measures, static fn (ColumnMeaning $column): bool => $column->kind !== ColumnMeaning::QUANTITY || $column->unit !== null);
+                $mixed = array_filter($measures, static fn (ColumnMeaning $column): bool => $column->kind === ColumnMeaning::QUANTITY && $column->unit === null);
+                $byUnit = $this->chartsByUnit($rows, $dimension, $mixed, $unit, $period, $window);
+                $measures = array_diff_key($measures, $mixed);
             }
             $measures = array_filter($measures, static fn (ColumnMeaning $column): bool => array_filter(array_column($rows, $column->name), 'is_numeric') !== []);
             $widgets = $this->analysed($rows, $dimension, $measures, $period, $window, $complete, $requested);
+            // Графики количества идут вперёд, когда спрошено именно количество; иначе они дополняют остальные.
+            $widgets = $quantityAsked ? [...$byUnit, ...$widgets] : [...$widgets, ...$byUnit];
         }
 
         if ($widgets === [] && $complete && isset($dimensions['product_name']) && count($rows) >= 5) {
@@ -139,6 +145,55 @@ final class SqlWidgetBuilder
         $widgets[] = $this->table($result, $visible, $totalRows);
 
         return $widgets;
+    }
+
+    /**
+     * Спрошено ли количество: по словам вопроса или по сортировке запроса (в уточнении «а в магазине 3?» слова нет).
+     */
+    private function asksQuantity(?string $question, ?ValidatedSql $query): bool
+    {
+        return ($question !== null && (Popularity::measure($question) === 'quantity' || preg_match('/количеств|сколько\s+(?:штук|килограмм|кг)/iu', $question) === 1))
+            || ($query !== null && preg_match('/\bORDER\s+BY\s+(?:sum\s*\(\s*)?(?:\w+\.)?\w*(?:quantity|qty)/i', $query->sql) === 1);
+    }
+
+    /**
+     * Штуки и килограммы на одной шкале не сопоставимы, поэтому у каждой единицы свой график количества.
+     *
+     * @param  list<array<string, scalar|null>>  $rows
+     * @param  array<string, ColumnMeaning>  $measures  количества без общей единицы
+     * @param  array{start: string, end: string, named: string|null}|null  $period
+     * @param  array{0: string|null, 1: string|null}  $window
+     * @return list<array<string, mixed>>
+     */
+    private function chartsByUnit(array $rows, ColumnMeaning $dimension, array $measures, string $unitColumn, ?array $period, array $window): array
+    {
+        $charts = [];
+
+        foreach (array_unique(array_map(static fn (array $row): string => (string) ($row[$unitColumn] ?? ''), $rows)) as $unit) {
+            $own = array_values(array_filter($rows, static fn (array $row): bool => (string) ($row[$unitColumn] ?? '') === $unit));
+
+            if ($unit === '' || count($own) < 2) {
+                continue;
+            }
+
+            foreach ($measures as $name => $meaning) {
+                $values = array_filter(array_column($own, $name), 'is_numeric');
+
+                // Ряд одинаковых столбиков ничего не показывает.
+                if (count($values) < 2 || (float) min($values) === (float) max($values)) {
+                    continue;
+                }
+
+                $series = [$name => new ColumnMeaning($name, $meaning->title.', '.$unit, $meaning->kind, $meaning->currency, $unit)];
+                $chart = $this->isTime($dimension) ? $this->timeChart($own, $dimension, $series, $period, $window) : $this->categoryChart($own, $dimension, $series);
+
+                if ($chart !== null) {
+                    $charts[] = $chart;
+                }
+            }
+        }
+
+        return array_slice($charts, 0, 4);
     }
 
     /**
@@ -449,7 +504,9 @@ final class SqlWidgetBuilder
             return reset($dimensions);
         }
         $varying = array_filter($dimensions, static fn (ColumnMeaning $column): bool => count(array_unique(array_column($rows, $column->name))) > 1);
-        $names = array_filter($varying, static fn (ColumnMeaning $column): bool => ! preg_match('/^(?:sku|article|code|unit|unit_name|unit_label|store_number)$/i', $column->name));
+        // Номер места в рейтинге — не подпись: «1 · Банан» читается как часть названия.
+        $names = array_filter($varying, static fn (ColumnMeaning $column): bool => ! preg_match('/^(?:sku|article|code|unit|unit_name|unit_label|store_number)$/i', $column->name)
+            && preg_match(self::RANK_NAMES, $column->name) !== 1 && preg_match(self::RANK_TITLES, $column->title) !== 1);
         if (count($names) === 1 && count(array_unique(array_column($rows, array_key_first($names)))) === count($rows)) {
             return reset($names);
         }

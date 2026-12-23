@@ -8,6 +8,7 @@ use App\Enums\WorkspaceRole;
 use App\Http\Controllers\Controller;
 use App\Models\Document;
 use App\Services\Analytics\UsageStats;
+use App\Support\DateLabel;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -40,8 +41,8 @@ final class DashboardController extends Controller
 
         try {
             // Ответы обычного чата и API читаются как один поток (см. UsageStats).
-            $answers = $this->usage->answersSince(now()->subDays(6)->startOfDay());
-            $today = $answers->filter(fn (object $answer): bool => $answer->at->isToday());
+            $answers = $this->usage->answersSince(now()->companyTime()->subDays(6)->startOfDay());
+            $today = $answers->filter(fn (object $answer): bool => $answer->at->companyTime()->isToday());
             $timedToday = $today->whereNotNull('ms');
 
             $stats = [
@@ -83,15 +84,15 @@ final class DashboardController extends Controller
      */
     private function weekSeries(Collection $answers): array
     {
-        $start = now()->subDays(6)->startOfDay();
-        $byDay = $answers->groupBy(fn (object $answer): string => $answer->at->toDateString());
+        $start = DateLabel::startOfToday()->subDays(6);
+        $byDay = $answers->groupBy(fn (object $answer): string => $answer->at->companyTime()->toDateString());
 
         $documentsBefore = Document::query()->where('created_at', '<', $start)->count();
+        // День документа тоже по часам компании, поэтому группируется здесь, а не функцией DATE() базы.
         $documentsAdded = Document::query()
-            ->selectRaw('DATE(created_at) as date, COUNT(*) as total')
             ->where('created_at', '>=', $start)
-            ->groupBy('date')
-            ->pluck('total', 'date');
+            ->get(['created_at'])
+            ->countBy(fn (Document $document): string => $document->created_at->companyTime()->toDateString());
 
         $queries = [];
         $time = [];
@@ -100,7 +101,7 @@ final class DashboardController extends Controller
         $running = $documentsBefore;
 
         foreach (range(6, 0) as $daysAgo) {
-            $date = now()->subDays($daysAgo)->toDateString();
+            $date = now()->companyTime()->subDays($daysAgo)->toDateString();
             $day = $byDay->get($date, collect());
             $timed = $day->whereNotNull('ms');
             $total = $day->count();

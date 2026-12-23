@@ -65,7 +65,7 @@ class OverviewPagesTest extends TestCase
 
         $this->actingAs($admin)->get(route('dashboard'))
             ->assertOk()
-            ->assertSee('Добрый день, Фарид!')
+            ->assertSee('Добрый вечер, Фарид!')
             ->assertSee('Диалогов пока нет');
     }
 
@@ -141,11 +141,11 @@ class OverviewPagesTest extends TestCase
         $this->assertStringContainsString('ответа', $html);
     }
 
-    public function test_a_known_source_has_a_label_and_an_unknown_one_is_shown_as_is(): void
+    public function test_a_known_source_has_a_label_and_an_unknown_code_is_never_shown(): void
     {
         $this->assertSame('Из кэша', QuerySources::label('cache'));
-        $this->assertSame('новый_источник', QuerySources::label('новый_источник'));
-        $this->assertSame('#9aa59a', QuerySources::color('новый_источник'));
+        $this->assertSame('Другое', QuerySources::label('brand_new_source'));
+        $this->assertSame('#9aa59a', QuerySources::color('brand_new_source'));
     }
 
     public function test_documents_are_counted_in_the_kpi(): void
@@ -175,5 +175,37 @@ class OverviewPagesTest extends TestCase
             ->assertSee('Какие остатки по магазинам?')
             ->assertSee('Источники ответов')
             ->assertSee('4,2 с');
+    }
+
+    /**
+     * Сервер живёт по Гринвичу, а люди — по Душанбе (на пять часов позже): приветствие и дата берутся по их часам.
+     */
+    public function test_the_greeting_and_the_date_follow_the_company_clock(): void
+    {
+        $this->actingAs($this->admin());
+
+        // 16:40 по Гринвичу — в Душанбе уже 21:40.
+        Carbon::setTestNow('2026-12-22 16:40:00');
+        $this->get(route('dashboard'))->assertSee('Добрый вечер, Фарид!')->assertSee('22 декабря 2026');
+
+        // 20:30 по Гринвичу — в Душанбе 01:30 следующих суток.
+        Carbon::setTestNow('2026-12-22 20:30:00');
+        $this->get(route('dashboard'))->assertSee('Доброй ночи, Фарид!')->assertSee('23 декабря 2026');
+    }
+
+    public function test_a_question_asked_after_local_midnight_counts_as_today(): void
+    {
+        $admin = $this->admin();
+        Carbon::setTestNow('2026-12-22 21:00:00'); // в Душанбе 23 декабря, 02:00
+        $this->log($admin, 'llm', 1000, '2026-12-22 19:30:00', 'Ночной вопрос'); // 00:30 23-го
+        $this->log($admin, 'llm', 1000, '2026-12-22 18:00:00', 'Вечерний вопрос'); // 23:00 22-го
+
+        $this->actingAs($admin)->get(route('analytics'))
+            ->assertViewHas('metrics', fn (array $metrics): bool => $metrics['total_queries'] === 1);
+
+        $this->get(route('dashboard'))
+            ->assertViewHas('stats', fn (array $stats): bool => $stats['total_queries_today'] === 1)
+            ->assertSee('Сегодня, 00:30')
+            ->assertSee('Вчера, 23:00');
     }
 }

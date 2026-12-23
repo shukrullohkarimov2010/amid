@@ -18,6 +18,7 @@ use App\Services\SqlChat\SqlPlanner;
 use App\Services\SqlChat\SqlPlanRequest;
 use App\Services\SqlChat\SqlRunLoop;
 use App\Services\Verification\NumericProvenanceChecker;
+use Database\Seeders\RoleAndPermissionSeeder;
 use Tests\Support\SqlChat\FakeSqlExecutor;
 use Tests\Support\SqlChat\ScriptedLlm;
 
@@ -203,6 +204,24 @@ it('asks only for what the topic needs and skips the old report queries when adv
         ->and(app(NumericProvenanceChecker::class)->findUnsourced($answer->content, $answer->toolCalls))->toBeEmpty();
 });
 
+it('says how much revenue has no cost whenever the advice talks about margin', function (string $advice, bool $noted): void {
+    config(['chat.sql.advice' => true]);
+    $totals = ['period_name' => 'выбранный период', 'revenue_total' => 1000, 'receipts' => 20, 'avg_receipt' => 50,
+        'lines_per_receipt' => 2, 'margin_percent' => 14.34, 'without_cost_percent' => 11.9];
+    $empty = array_map(static fn (): mixed => FakeSqlExecutor::result([], [], []), range(1, 12));
+    app()->instance(SqlExecutor::class, new FakeSqlExecutor([FakeSqlExecutor::result([], [], [$totals]), ...$empty]));
+    app()->instance(LLMDriver::class, new ScriptedLlm([$advice]));
+    $plan = SqlPlanner::parse('{"consultation":{"goal":"sales","scope":"network"}}');
+    $answer = app(SalesConsultation::class)->answer(salesAdviceRequest([], 'Как повысить выручку?'), $plan, AccessScope::unrestricted());
+    $note = 'Маржа посчитана только по продажам с известной себестоимостью: у 11,9% выручки за период себестоимость не заведена.';
+
+    expect(str_contains($answer->content, $note))->toBe($noted)
+        ->and(app(NumericProvenanceChecker::class)->findUnsourced($answer->content, $answer->toolCalls))->toBeEmpty();
+})->with([
+    'совет о марже' => ['Маржа снизилась: проверьте закупочные цены.', true],
+    'без маржи' => ['Проверьте наличие ходовых товаров.', false],
+]);
+
 it('treats goods that do not sell as stale stock, not as the lowest twenty by revenue', function (): void {
     config(['chat.sql.advice' => true]);
     $idle = ['product_name' => 'Торт', 'store' => 'Магазин Амид-2', 'days_without_sales' => 40, 'cost_value' => 500, 'total_value' => 900, 'total_positions' => 3];
@@ -329,4 +348,61 @@ it('only considers redistribution between stores for the same sku', function ():
         $answer = app(SalesConsultation::class)->answer(salesAdviceRequest([], 'Как поднять продажи?'), $plan, AccessScope::unrestricted());
         expect(str_contains($answer->content, 'возможность перемещения'))->toBe($sku === 'S');
     }
+});
+
+// Ответ с числом, которого нет в данных, человек не видит вовсе: вместо него ошибка. Поэтому каждая цель консультации
+// проверяется той же проверкой чисел, что и перед показом, на крупных несовпадающих числах.
+it('keeps every number of the template report traceable to the data', function (string $goal, array $turns): void {
+    config(['chat.sql.advice' => false]);
+    $current = [
+        'current_window' => 1, 'receipts' => 5123, 'locations' => 19, 'items' => 4310, 'names_count' => 4290,
+        'turnover' => 987654.32, 'per_receipt' => 192.79, 'pieces' => 4321, 'weight' => 876.543, 'unknown_units' => 0,
+        'missing_cost' => 1150, 'sales_lines' => 12345, 'known_profit' => 54321.09,
+    ];
+    $before = ['current_window' => 0, 'receipts' => 4987, 'turnover' => 912345.67, 'per_receipt' => 182.94] + $current;
+    $spot = [
+        'sku' => 'AB', 'product_name' => 'Сыр', 'unit' => 'кг', 'store' => 'Точка', 'receipt_count' => 430,
+        'amount_now' => 12345.5, 'amount_before' => 15000.25, 'lost_revenue' => 2654.75, 'unpriced_revenue' => 1111.11,
+        'profit_amount' => 2222.22, 'price_now' => 114.4, 'price_before' => 112.2,
+    ];
+    $short = ['sku' => 'S', 'store' => 'Юг', 'product_name' => 'Сок', 'unit' => 'кг', 'available' => 125.432, 'is_shortage' => 1, 'as_of' => '2026-12-10', 'sales_through' => '2026-12-09', 'supply' => 1.5, 'days_without_sales' => 0];
+    $idle = ['store' => 'Север', 'available' => 300.125, 'is_shortage' => 0, 'days_without_sales' => 156, 'supply' => 1234.5] + $short;
+    // Пары «что берут вместе» считаются только для роста продаж и среднего чека, список товаров — только для прошлого списка.
+    $pairs = in_array($goal, ['sales', 'basket'], true) ? [
+        FakeSqlExecutor::result([], [], [['shop_checks' => 2345]]),
+        FakeSqlExecutor::result([], [], [['product_name' => 'Хлеб', 'companion_checks' => 300, 'together' => 200]]),
+    ] : [];
+    app()->instance(SqlExecutor::class, new FakeSqlExecutor([
+        FakeSqlExecutor::result([], [], [$current, $before]),
+        FakeSqlExecutor::result([], [], [$short, $idle]),
+        FakeSqlExecutor::result([], [], [$spot]),
+        ...$pairs,
+        FakeSqlExecutor::result([], [], [['product_name' => 'Товар 1', 'unit' => 'шт', 'receipts' => 999, 'sold' => 1999, 'turnover' => 1500.5]]),
+    ]));
+    $plan = SqlPlanner::parse(json_encode(['consultation' => ['goal' => $goal, 'scope' => $turns === [] ? 'network' : 'previous']], JSON_THROW_ON_ERROR));
+    $answer = app(SalesConsultation::class)->answer(salesAdviceRequest($turns, 'Что улучшить?'), $plan, AccessScope::unrestricted());
+
+    expect($answer->status)->toBe(AnswerStatus::Ok)
+        ->and(app(NumericProvenanceChecker::class)->findUnsourced($answer->content, $answer->toolCalls, 'Что улучшить?'))->toBe([]);
+})->with(['sales', 'basket', 'margin', 'stock', 'price', 'writeoffs', 'general'])->with([
+    'сеть' => [[]],
+    'прошлый список' => fn (): array => [salesAdviceHistory()['sql_turn'] + ['selection' => SalesSelection::previous(salesAdviceHistory())]],
+]);
+
+it('advises a role without the stock section from sales alone and says so', function (): void {
+    $this->seed(RoleAndPermissionSeeder::class);
+    $user = User::factory()->create();
+    $user->assignRole('marketer');
+    $this->actingAs($user);
+    // Только итоги продаж и один товар: запроса к остаткам нет, иначе заготовки кончились бы раньше.
+    $executor = new FakeSqlExecutor([
+        FakeSqlExecutor::result([], [], [salesAdviceTotals()]), FakeSqlExecutor::result([], [], []),
+    ]);
+    app()->instance(SqlExecutor::class, $executor);
+    $plan = SqlPlanner::parse('{"consultation":{"goal":"sales","scope":"network"}}');
+    $answer = app(SalesConsultation::class)->answer(salesAdviceRequest([], 'Как увеличить продажи?'), $plan, AccessScope::unrestricted());
+
+    expect($answer->content)->toContain('нет права «Остатки и склады»')
+        ->and($executor->runs)->toBe(2)
+        ->and($answer->toolCalls[0]->result['data']['views'])->toBe(['sales']);
 });

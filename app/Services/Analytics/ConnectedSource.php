@@ -6,6 +6,7 @@ namespace App\Services\Analytics;
 
 use App\Models\OneCSetting;
 use App\Models\User;
+use App\Support\DateLabel;
 use Throwable;
 
 /**
@@ -185,7 +186,7 @@ final class ConnectedSource
             'server' => $isSql && $showServer
                 ? ($parts['host'] ?? '').(isset($parts['port']) ? ':'.$parts['port'] : '')
                 : null,
-            'exported_at' => $recorded['finished_at'],
+            'exported_at' => DateLabel::stored($recorded['finished_at'])->format('d.m.Y H:i'),
         ];
     }
 

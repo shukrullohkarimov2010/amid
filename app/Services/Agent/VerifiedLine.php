@@ -8,6 +8,7 @@ use App\DTO\ToolCall;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Support\Currency;
 use App\Support\NumberFormat;
+use App\Support\PlainTerms;
 
 /**
  * Строка «Проверено: источник, период, фильтры, формула» под ответом.
@@ -379,7 +380,10 @@ final class VerifiedLine
 
         $line = config('chat.verified_line', true) ? $this->for($toolCalls, $answer) : '';
 
-        return implode("\n\n", array_filter([...array_values($appendices), ...array_values($notes), $question, $line], static fn (string $part): bool => $part !== ''));
+        $tail = implode("\n\n", array_filter([...array_values($appendices), ...array_values($notes), $question, $line], static fn (string $part): bool => $part !== ''));
+
+        // Имена колонок из расчёта и пояснений модели под ответом не показываются; SQL в блоке кода остаётся как есть.
+        return PlainTerms::clean($tail, $this->language);
     }
 
     /**

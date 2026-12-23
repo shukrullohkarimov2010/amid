@@ -9,19 +9,11 @@
         $hasHistory = $recentQueries->isNotEmpty();
         $queriesToday = (int) $stats['total_queries_today'];
         $documents = (int) $stats['documents_indexed'];
-        $hour = now()->hour;
+        $hour = now()->companyTime()->hour;
         $greeting = $hour < 5 ? 'Доброй ночи' : ($hour < 12 ? 'Доброе утро' : ($hour < 18 ? 'Добрый день' : 'Добрый вечер'));
         $hasWeek = (int) $week['total'] > 0;
         $documentsGrow = max($week['documents']) > min($week['documents']);
         $seconds = $week['average_time'] === null ? null : number_format($week['average_time'] / 1000, 1, ',', ' ');
-        $when = function ($moment): string {
-            if ($moment === null) {
-                return '';
-            }
-            $time = $moment->format('H:i');
-
-            return $moment->isToday() ? 'Сегодня, '.$time : ($moment->isYesterday() ? 'Вчера, '.$time : $moment->translatedFormat('j M').', '.$time);
-        };
         $dialogIcons = [['chart', 'green'], ['layers', 'violet'], ['cart', 'blue'], ['pie', 'amber']];
 
         $steps = [
@@ -51,7 +43,7 @@
     <x-slot name="header">
         <div class="h-head">
             <h1 class="h-title">{{ $greeting }}, {{ auth()->user()->name }}!</h1>
-            <p class="h-date"><x-page.icon name="calendar" class="h-5 w-5" /> {{ now()->translatedFormat('j F Y') }}</p>
+            <p class="h-date"><x-page.icon name="calendar" class="h-5 w-5" /> {{ now()->companyTime()->translatedFormat('j F Y') }}</p>
         </div>
     </x-slot>
 
@@ -112,7 +104,7 @@
                                     <a href="{{ route('chat', ['prompt' => $query->query]) }}" class="dlg-link" title="Задать этот вопрос в чате ещё раз">
                                         <span class="dlg-icon dlg-icon--{{ $dialogTone }}"><x-page.icon :name="$dialogIcon" class="h-5 w-5" /></span>
                                         <span class="dlg-title">{{ $query->query }}</span>
-                                        <time class="dlg-when" datetime="{{ $query->created_at?->toDateTimeString() }}">{{ $when($query->created_at) }}</time>
+                                        <time class="dlg-when" datetime="{{ $query->created_at?->toDateTimeString() }}">{{ $query->created_at === null ? '' : \App\Support\DateLabel::moment($query->created_at) }}</time>
                                         <x-page.icon name="chevron-right" class="dlg-chevron h-4 w-4" />
                                     </a>
                                 </li>

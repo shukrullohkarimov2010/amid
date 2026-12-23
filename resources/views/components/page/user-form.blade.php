@@ -1,4 +1,4 @@
-@props(['user' => null, 'roles', 'departments'])
+@props(['user' => null, 'roles', 'departments', 'missingCategories' => []])
 
 {{--
     Форма пользователя: одна на создание и правку.
@@ -26,7 +26,7 @@
                     <p class="truncate text-sm font-semibold text-graphite-950">{{ $user->name }}</p>
                     <p class="mt-0.5 text-xs text-graphite-600">
                         Уникальный ID: <span class="font-mono font-semibold text-brand-800">{{ $user->unique_id ?? '—' }}</span>
-                        <span class="mx-1 text-graphite-400">·</span> ID в системе: #{{ $user->id }}
+                        <span class="mx-1 text-graphite-400">·</span> Номер в системе: {{ $user->id }}
                     </p>
                 </div>
             </div>
@@ -36,7 +36,7 @@
             <legend class="sr-only">Учётная запись</legend>
             <div class="mb-5">
                 <h2 class="card-title">Учётная запись</h2>
-                <p class="field-hint !mt-1">Имя видно в интерфейсе, email используется для входа.</p>
+                <p class="field-hint !mt-1">Имя видно в интерфейсе, почта используется для входа.</p>
             </div>
 
             <div class="grid gap-5 sm:grid-cols-2">
@@ -47,7 +47,7 @@
                 </div>
 
                 <div>
-                    <label class="label" for="email">Email</label>
+                    <label class="label" for="email">Почта</label>
                     <input id="email" class="{{ $control('email') }}" type="email" name="email" value="{{ old('email', $user?->email) }}" required placeholder="user@company.com" @error('email') aria-invalid="true" @enderror>
                     <x-input-error :messages="$errors->get('email')" />
                 </div>
@@ -88,55 +88,7 @@
         </fieldset>
 
         {{-- Закреплённые категории: действуют, когда у роли нет права «Все категории». Список ищется в витрине. --}}
-        <fieldset
-            class="p-5 sm:p-6"
-            x-data="{
-                selected: {{ \Illuminate\Support\Js::from(array_values((array) old('categories', $user?->assignedCategories()->orderBy('category')->pluck('category')->all() ?? []))) }},
-                query: '',
-                results: [],
-                loading: false,
-                failed: '',
-                timer: null,
-                seq: 0,
-                url: '{{ route('admin.categories.search') }}',
-                async search() {
-                    // Ответ на более ранний запрос может прийти позже нового и затереть его: берётся только последний.
-                    const mine = ++this.seq;
-                    this.loading = true;
-                    this.failed = '';
-                    try {
-                        const response = await fetch(this.url + '?q=' + encodeURIComponent(this.query), {
-                            headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-                            credentials: 'same-origin',
-                        });
-                        const body = await response.json().catch(() => ({}));
-                        if (mine !== this.seq) return;
-                        if (!response.ok) {
-                            this.failed = body.message || 'Не удалось получить список категорий.';
-                            this.results = [];
-                        } else {
-                            this.results = body.categories || [];
-                        }
-                    } catch (e) {
-                        if (mine !== this.seq) return;
-                        this.failed = 'Нет связи с сервером.';
-                        this.results = [];
-                    } finally {
-                        if (mine === this.seq) this.loading = false;
-                    }
-                },
-                typed() {
-                    clearTimeout(this.timer);
-                    this.timer = setTimeout(() => this.search(), 300);
-                },
-                add(name) {
-                    if (!this.selected.includes(name)) this.selected.push(name);
-                },
-                remove(name) {
-                    this.selected = this.selected.filter((n) => n !== name);
-                },
-            }"
-        >
+        <fieldset class="p-5 sm:p-6">
             <legend class="sr-only">Закреплённые категории</legend>
             <div class="mb-5">
                 <h2 class="card-title">Закреплённые категории</h2>
@@ -147,50 +99,15 @@
                 </p>
             </div>
 
-            <div class="flex flex-wrap gap-2" aria-live="polite">
-                <template x-for="name in selected" :key="name">
-                    <span class="inline-flex items-center gap-1.5 rounded-full bg-brand-50 px-3 py-1 text-sm font-medium text-brand-800">
-                        <span x-text="name"></span>
-                        <button type="button" class="text-brand-700 hover:text-brand-950" @click="remove(name)" :aria-label="'Убрать категорию ' + name">&times;</button>
-                        <input type="hidden" name="categories[]" :value="name">
-                    </span>
-                </template>
-                <p x-show="selected.length === 0" class="text-sm text-graphite-600">Категории не закреплены.</p>
-            </div>
-
-            <div class="mt-4">
-                <label class="label" for="category-search">Найти категорию в витрине</label>
-                <input
-                    id="category-search"
-                    class="input"
-                    type="search"
-                    x-model="query"
-                    @input="typed()"
-                    @focus="if (results.length === 0 && !loading) search()"
-                    placeholder="Например: игрушки"
-                    autocomplete="off"
-                >
-                <p x-show="loading" class="field-hint">Поиск…</p>
-                <p x-show="failed" x-text="failed" class="mt-1 text-sm text-red-700"></p>
-
-                <ul x-show="results.length > 0" class="mt-2 max-h-64 divide-y divide-line overflow-y-auto rounded-lg border border-line">
-                    <template x-for="item in results" :key="item.name">
-                        <li class="flex items-center justify-between gap-3 px-3 py-2 text-sm">
-                            <span class="min-w-0 break-words">
-                                <span x-text="item.name"></span>
-                                <span class="ml-1 text-xs text-graphite-500" x-text="'товаров: ' + item.products"></span>
-                            </span>
-                            <button
-                                type="button"
-                                class="btn-secondary !px-2 !py-1 text-xs"
-                                :disabled="selected.includes(item.name)"
-                                @click="add(item.name)"
-                                x-text="selected.includes(item.name) ? 'Закреплена' : 'Закрепить'"
-                            ></button>
-                        </li>
-                    </template>
-                </ul>
-            </div>
+            <x-page.category-picker
+                name="categories[]"
+                id="category-search"
+                :selected="(array) old('categories', $user?->assignedCategories()->orderBy('category')->pluck('category')->all() ?? [])"
+                :missing="$missingCategories"
+                empty-text="Категории не закреплены."
+                add-label="Закрепить"
+                added-label="Закреплена"
+            />
             <x-input-error :messages="$errors->get('categories')" />
         </fieldset>
 

@@ -121,7 +121,7 @@ final class DashboardExporter
         $summary->setTitle('Сводка');
         $summary->setCellValue('A1', $dashboardTitle);
         $summary->getStyle('A1')->getFont()->setBold(true)->setSize(14);
-        $summary->setCellValue('A2', 'Выгрузка для: '.$viewer->name.', '.now()->format('d.m.Y H:i').'. Числа посчитаны по вашим правам доступа.');
+        $summary->setCellValue('A2', 'Выгрузка для: '.$viewer->name.', '.now()->companyTime()->format('d.m.Y H:i').'. Числа посчитаны по вашим правам доступа.');
         $summary->fromArray(['№', 'Виджет', 'Состояние', 'Период', 'Строк'], null, 'A4');
         $this->header($summary, 'A4:E4');
 

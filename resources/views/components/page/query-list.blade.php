@@ -3,15 +3,14 @@
 {{--
     Журнал запросов. Строки — из переданной коллекции QueryLog (query, source,
     execution_time_ms, created_at); ничего не досчитывается и не выдумывается.
-    Технические источники ответа показываются понятным словом, неизвестный — как есть.
+    Технические источники ответа показываются понятным словом из App\Support\QuerySources.
 --}}
 @php
-    $sources = [
-        'llm' => ['Ответ модели', 'badge-brand'],
-        'cache' => ['Из кэша', 'badge-neutral'],
-        'policy' => ['Правила доступа', 'badge-warning'],
-        'clarification' => ['Уточнение', 'badge-info'],
-        'error' => ['Ошибка', 'badge-danger'],
+    $badges = [
+        'llm' => 'badge-brand',
+        'policy' => 'badge-warning',
+        'clarification' => 'badge-info',
+        'error' => 'badge-danger',
     ];
 @endphp
 
@@ -24,13 +23,13 @@
 @else
     <ul class="-my-1 divide-y divide-line">
         @foreach ($queries as $query)
-            @php([$sourceLabel, $sourceClass] = $sources[$query->source] ?? [$query->source, 'badge-neutral'])
+            @php([$sourceLabel, $sourceClass] = [\App\Support\QuerySources::label($query->source), $badges[$query->source] ?? 'badge-neutral'])
             <li class="flex flex-col gap-2 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
                 <p class="min-w-0 truncate text-sm font-medium text-graphite-900" title="{{ $query->query }}">{{ $query->query }}</p>
                 <div class="flex flex-none flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-graphite-600">
                     <span class="{{ $sourceClass }}">{{ $sourceLabel }}</span>
                     <span class="tabular-nums">{{ $query->execution_time_ms }} мс</span>
-                    <time class="tabular-nums" datetime="{{ $query->created_at?->toDateTimeString() }}">{{ $query->created_at?->format('d.m H:i') }}</time>
+                    <time class="tabular-nums" datetime="{{ $query->created_at?->toDateTimeString() }}">{{ $query->created_at?->companyTime()->format('d.m H:i') }}</time>
                 </div>
             </li>
         @endforeach

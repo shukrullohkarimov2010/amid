@@ -10,7 +10,7 @@
     <form method="POST" action="{{ route('login') }}" class="space-y-5">
         @csrf
         <div>
-            <label class="field-label" for="email">Рабочий email</label>
+            <label class="field-label" for="email">Рабочая почта</label>
             <input id="email" class="field-control" type="email" name="email" value="{{ old('email') }}" required autofocus autocomplete="username" placeholder="name@company.com">
             <x-input-error :messages="$errors->get('email')" class="mt-2 text-sm text-rose-700" />
         </div>

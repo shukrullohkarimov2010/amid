@@ -7,14 +7,24 @@ namespace App\Services\SqlChat;
 use RuntimeException;
 
 /**
- * Роли закрыт доступ: нет права на аналитику либо представление нельзя показывать при её ограничениях по категориям
- * или магазинам. Текст исключения готов для показа пользователю.
+ * Роли закрыт доступ: нет права на раздел данных, не открыта ни одна категория либо представление нельзя показывать
+ * при её ограничениях по категориям или магазинам. Текст исключения готов для показа пользователю.
  */
 final class SqlAccessDeniedException extends RuntimeException
 {
     public static function noAnalytics(): self
     {
         return new self('У вашей роли нет права на аналитику продаж, поэтому данные по этому вопросу показать нельзя.');
+    }
+
+    public static function noPermission(string $label): self
+    {
+        return new self(sprintf('У вашей роли нет права «%s», поэтому эти данные показать нельзя. Если они нужны, попросите администратора включить это право.', $label));
+    }
+
+    public static function noCategories(): self
+    {
+        return new self('Вам не открыта ни одна категория товаров, поэтому данные показать нельзя. Это не значит, что данных нет: попросите администратора открыть вам категории.');
     }
 
     public static function viewWithoutCategories(string $view): self

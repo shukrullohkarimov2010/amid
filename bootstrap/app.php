@@ -18,6 +18,8 @@ return Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->statefulApi();
+        // Названия категорий сравниваются с витриной точно: пробелы по краям в них не обрезаются.
+        $middleware->trimStrings(except: ['categories', 'categories.*']);
         $middleware->prepend(EnsureOneCReadOnly::class);
         $middleware->append(SecurityHeaders::class);
         $middleware->alias([

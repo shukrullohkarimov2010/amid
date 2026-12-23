@@ -9,6 +9,9 @@ use App\Services\Data\ClickHouseService;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\Safety\ClickHouseSqlValidator;
 use App\Services\SqlChat\UnsafeSqlException;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 
 final class AmidSemanticCatalog implements SemanticCatalog
 {
@@ -17,6 +20,9 @@ final class AmidSemanticCatalog implements SemanticCatalog
 
     /** @var array<string,array{last_date:string|null,last_day_complete:bool,first_date:string|null}> */
     private array $windows = [];
+
+    /** @var list<string>|null */
+    private ?array $categories = null;
 
     public function __construct(private readonly ClickHouseService $warehouse)
     {
@@ -132,6 +138,23 @@ final class AmidSemanticCatalog implements SemanticCatalog
 
         // Количество без единицы («штуки ИЛИ килограммы»): сумма по строкам разных единиц ничего не значит.
         return ['currency' => $field?->currency(), 'unit' => $field?->unit, 'mixed_units' => $field !== null && $field->unit === null && str_contains($field->description, 'ИЛИ килограммы')];
+    }
+
+    public function categoryNames(): array
+    {
+        if ($this->categories !== null) {
+            return $this->categories;
+        }
+
+        try {
+            return $this->categories = Cache::remember('sqlchat.category_names', 600, fn (): array => array_map('strval', array_column($this->warehouse->readQuery(
+                'SELECT DISTINCT category FROM (SELECT category FROM '.Fragments::table('nomenclature').' UNION ALL SELECT category FROM '.Fragments::table('sales').") WHERE category != ''",
+            ), 'category')));
+        } catch (Throwable $e) {
+            Log::warning('Не удалось прочитать список категорий', ['error' => $e->getMessage()]);
+
+            return [];
+        }
     }
 
     public function dataWindow(string $view): array

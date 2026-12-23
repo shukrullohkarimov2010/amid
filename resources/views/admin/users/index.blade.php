@@ -39,8 +39,8 @@
                 <table class="table max-sm:block">
                     <thead class="max-sm:hidden">
                         <tr>
-                            <th class="hidden lg:table-cell">ID</th>
-                            <th class="hidden xl:table-cell">Уникальный ID</th>
+                            <th class="hidden lg:table-cell">№</th>
+                            <th class="hidden xl:table-cell">Уникальный номер</th>
                             <th>Пользователь</th>
                             <th>Роль</th>
                             <th class="hidden md:table-cell">Отдел</th>
@@ -72,7 +72,7 @@
                                 </td>
                                 <td class="max-sm:col-start-1 max-sm:row-start-2 max-sm:!border-0 max-sm:!p-0"><x-page.role-badge :role="$user->getRoleNames()->first()" /></td>
                                 <td class="hidden text-graphite-700 md:table-cell">{{ $user->department?->name ?? '—' }}</td>
-                                <td class="hidden whitespace-nowrap tabular-nums text-graphite-600 lg:table-cell">{{ $user->created_at?->format('d.m.Y H:i') ?? '—' }}</td>
+                                <td class="hidden whitespace-nowrap tabular-nums text-graphite-600 lg:table-cell">{{ $user->created_at?->companyTime()->format('d.m.Y H:i') ?? '—' }}</td>
                                 <td class="max-sm:col-start-2 max-sm:row-start-1 max-sm:!border-0 max-sm:!p-0">
                                     <div class="flex items-center justify-end gap-0.5">
                                         <a href="{{ route('admin.users.show', $user) }}" class="grid h-9 w-9 place-items-center rounded-control text-graphite-600 transition-colors hover:bg-brand-50 hover:text-brand-700" title="Просмотр" aria-label="Просмотр: {{ $user->name }}">

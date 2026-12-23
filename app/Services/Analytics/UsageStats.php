@@ -27,6 +27,9 @@ final class UsageStats
      */
     public function answersSince(Carbon $from): Collection
     {
+        // Граница может прийти по часам компании, а в базе время сервера.
+        $from = $from->copy()->setTimezone((string) config('app.timezone', 'UTC'));
+
         $logged = QueryLog::query()
             ->where('created_at', '>=', $from)
             ->get(['created_at', 'user_id', 'source', 'execution_time_ms'])

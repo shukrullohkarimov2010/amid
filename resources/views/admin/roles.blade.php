@@ -34,6 +34,13 @@
             </x-page.alert>
         @endif
 
+        @if ($staleCategories !== [])
+            <x-page.alert type="warning">
+                Выбраны категории, которых в витрине больше нет: {{ implode(', ', array_slice($staleCategories, 0, 10)) }}{{ count($staleCategories) > 10 ? ' и ещё '.(count($staleCategories) - 10) : '' }}.
+                Откройте выбор категорий права или карточку пользователя и замените их.
+            </x-page.alert>
+        @endif
+
         @foreach ($withoutCategories as $roleName => $count)
             @if ($count > 0)
                 <x-page.alert type="warning">

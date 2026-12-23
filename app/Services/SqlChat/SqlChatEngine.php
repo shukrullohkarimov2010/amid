@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace App\Services\SqlChat;
 
+use App\DTO\ToolCall;
 use App\Enums\AnswerStatus;
+use App\Models\User;
 use App\Services\Authorization\AccessScope;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\Verification\AnswerExtractor;
 use App\Services\Verification\NumericProvenanceChecker;
+use App\Support\PlainTerms;
 use Generator;
 use Illuminate\Support\Facades\Log;
 
@@ -37,22 +40,69 @@ final class SqlChatEngine
      */
     public function answer(SqlQuestion $question): Generator
     {
+        ViewAccess::actingAs($question->user);
+
         try {
             $outcome = yield from $this->answerWithin($question);
         } catch (SqlAccessDeniedException $e) {
             // Роли закрыт доступ к этим данным: текст исключения написан для человека.
             $outcome = new SqlOutcome(SqlOutcome::DIALOGUE, $e->getMessage(), AnswerStatus::Forbidden, extra: ['engine' => 'sql']);
+        } finally {
+            ViewAccess::actingAs(null);
         }
 
-        if ($outcome->isAnswer() || $outcome->widgets !== []) {
-            return $outcome;
+        // Текст модели (ответ, уточнение, отказ) может назвать колонку витрины: человеку она показывается словами.
+        $content = PlainTerms::clean($outcome->content, $question->language);
+        $widgets = $outcome->isAnswer() || $outcome->widgets !== []
+            ? $outcome->widgets
+            : $this->widgets->guidance($outcome->status, $content, $outcome->clarification['options'] ?? []);
+
+        $toolCalls = $outcome->toolCalls;
+        $note = $outcome->isAnswer() ? $this->scopeNote($question, $toolCalls) : null;
+
+        // Цифры по закреплённым категориям читаются как по всей сети, если об этом сказано только внизу ответа.
+        if ($note !== null) {
+            $content = $note."\n\n".$content;
+            // Число и названия из этой строки — тоже данные ответа: без них проверка чисел их не найдёт.
+            $toolCalls = array_map(static fn (ToolCall $call): ToolCall => new ToolCall(
+                $call->id, $call->name, $call->arguments, array_replace_recursive($call->result ?? [], ['data' => ['access_note' => $note]]),
+            ), $toolCalls);
         }
 
         return new SqlOutcome(
-            $outcome->kind, $outcome->content, $outcome->status, $outcome->toolCalls,
-            $this->widgets->guidance($outcome->status, $outcome->content, $outcome->clarification['options'] ?? []),
+            $outcome->kind, $content, $outcome->status, $toolCalls, $widgets,
             $outcome->suggestions, $outcome->clarification, $outcome->extra,
         );
+    }
+
+    /**
+     * Первая строка ответа для того, кому открыта только часть категорий или магазинов.
+     *
+     * @param  list<ToolCall>  $toolCalls
+     */
+    private function scopeNote(SqlQuestion $question, array $toolCalls): ?string
+    {
+        $listed = static fn (array $names): string => count($names).': '
+            .implode(', ', array_map(static fn (string $name): string => '«'.$name.'»', array_slice($names, 0, 5))).(count($names) > 5 ? ', …' : '');
+        $language = $question->language;
+        $views = array_values(array_unique(array_merge([], ...array_map(static fn (ToolCall $call): array => (array) ($call->result['data']['views'] ?? []), $toolCalls))));
+        $base = AccessScope::forUser($question->user);
+        $warehouse = array_values(array_intersect($views, ViewAccess::WAREHOUSE_VIEWS));
+        $other = array_values(array_diff($views, ViewAccess::WAREHOUSE_VIEWS));
+        $scope = ViewAccess::scope($question->user, $other === [] ? $views : $other, $base);
+        $stock = $other === [] || $warehouse === [] ? null : ViewAccess::scope($question->user, $warehouse, $base);
+        $stockNote = $stock !== null && $stock->categories !== null && $stock->categories !== $scope->categories
+            ? ' '.__('**Остатки и списания — только по категориям** (:list).', ['list' => $listed($stock->categories)], $language)
+            : '';
+
+        $note = match (true) {
+            $scope->categories !== null && $scope->stores !== null => __('**Только по вашим категориям** (:categories) **и магазинам** (:stores) — это не вся сеть.', ['categories' => $listed($scope->categories), 'stores' => $listed($scope->stores)], $language),
+            $scope->categories !== null => __('**Только по вашим категориям** (:list) — это не вся сеть.', ['list' => $listed($scope->categories)], $language),
+            $scope->stores !== null => __('**Только по вашим магазинам** (:list) — это не вся сеть.', ['list' => $listed($scope->stores)], $language),
+            default => null,
+        };
+
+        return $note === null ? (trim($stockNote) === '' ? null : trim($stockNote)) : $note.$stockNote;
     }
 
     /**
@@ -60,7 +110,7 @@ final class SqlChatEngine
      */
     private function answerWithin(SqlQuestion $question): Generator
     {
-        if ($question->user !== null && ! $question->user->can('module.analytics')) {
+        if ($question->user !== null && ! ViewAccess::hasAnyData($question->user)) {
             throw SqlAccessDeniedException::noAnalytics();
         }
         $scope = AccessScope::forUser($question->user);
@@ -107,13 +157,13 @@ final class SqlChatEngine
 
         $request = new SqlPlanRequest(
             question: $question->text,
-            today: now()->format('Y-m-d'),
-            catalogText: $this->catalog->promptText(),
+            today: now()->companyTime()->format('Y-m-d'),
+            catalogText: $this->catalog->promptText().$this->categoryList($scope),
             windows: $this->windows(),
             history: $question->history,
             turns: $question->turns,
             hints: $hints,
-            roleNote: $this->roleNote($scope),
+            roleNote: $this->roleNote($scope, $question->user),
             periodOverride: $question->periodOverride,
             language: $question->language,
             candidates: $this->hints->candidates(),
@@ -163,6 +213,13 @@ final class SqlChatEngine
         $plan = $run->plan;
 
         if ($plan->consultation !== null) {
+            // Совет строится по продажам; про залежи и списания без права на остатки советовать не по чему.
+            ViewAccess::assert($question->user, ['sales'], true, $scope);
+
+            if (in_array($plan->consultation['goal'], ['stock', 'writeoffs'], true)) {
+                ViewAccess::assert($question->user, ['stock_coverage'], true, $scope);
+            }
+
             yield ['id' => 'fetch', 'title' => 'Проверяю продажи, чеки и запас', 'status' => 'running'];
             $outcome = $this->consultant->answer($request, $plan, $scope);
             yield ['id' => 'fetch', 'title' => 'Проверка завершена', 'status' => 'done'];
@@ -287,7 +344,22 @@ final class SqlChatEngine
         return $windows;
     }
 
-    private function roleNote(AccessScope $scope): string
+    /**
+     * Все категории точными названиями. Без списка модель угадывает их («Конфеты», которых в базе нет) или ищет слово
+     * в названиях товаров — и в «косметику» попадает автомобильный полироль.
+     */
+    private function categoryList(AccessScope $scope): string
+    {
+        $names = $this->catalog->categoryNames();
+        if ($scope->categories !== null) {
+            $names = array_values(array_intersect($names, $scope->categories));
+        }
+        sort($names);
+
+        return $names === [] ? '' : "\n\nКАТЕГОРИИ ТОВАРОВ — все, точными названиями. Группу из вопроса («косметика», «сладости», «бытовая химия») набирай из этого списка по смыслу, а не словом в названии товара:\n".implode('; ', $names);
+    }
+
+    private function roleNote(AccessScope $scope, ?User $user): string
     {
         $notes = [];
 
@@ -297,6 +369,17 @@ final class SqlChatEngine
 
         if ($scope->stores !== null) {
             $notes[] = 'видны только магазины: '.$this->listed($scope->stores);
+        }
+
+        // Закрытые разделы: модель пишет обычный запрос, а отказ объясняет код — так вместо остатков не подставят продажи.
+        if (! ViewAccess::allows($user, ViewAccess::WAREHOUSE_VIEWS)) {
+            $notes[] = 'нет права на остатки, списания и перемещения: если вопрос о них, всё равно пиши запрос к stock, stock_coverage, writeoffs или transfers — приложение само объяснит отказ, не подменяй их продажами';
+        } elseif (($stock = ViewAccess::scope($user, ViewAccess::WAREHOUSE_VIEWS, $scope))->categories !== $scope->categories) {
+            $notes[] = 'остатки, списания и перемещения видны только по категориям: '.$this->listed($stock->categories);
+        }
+
+        if (! ViewAccess::allows($user, ['products'])) {
+            $notes[] = 'нет права на справочник товаров сам по себе: товары и категории бери из sales и других представлений, products только вместе с ними; вопрос только о справочнике всё равно запиши запросом к products — приложение объяснит отказ';
         }
 
         return implode('; ', $notes);
@@ -393,7 +476,7 @@ final class SqlChatEngine
         $named = $period['named'] ?? null;
         $dates = SqlValueFormat::rangeText($absent['start'], $absent['end'], $language);
         $label = $named === null ? $dates : '«'.$named.'» ('.$dates.')';
-        $today = now()->format('Y-m-d');
+        $today = now()->companyTime()->format('Y-m-d');
 
         if ($absent['start'] > $today) {
             $text = __('За :label фактических данных ещё нет. Данные загружены по :last. Для оценки будущих продаж попросите прогноз.', ['label' => $label, 'last' => SqlValueFormat::humanDate($absent['last'], $language)], $language);
@@ -439,10 +522,13 @@ final class SqlChatEngine
     private function suggestions(SqlPlan $plan, SqlQuestion $question): array
     {
         $seen = array_map(static fn (string $text): string => mb_strtolower(trim($text)), [...$question->askedBefore, $question->text]);
+        // Вопрос об остатках не предлагается тому, у кого этот раздел закрыт: нажатие кончилось бы отказом.
+        $noStock = ! ViewAccess::allows($question->user, ViewAccess::WAREHOUSE_VIEWS);
 
         return array_values(array_filter(
             $plan->followups,
-            static fn (string $text): bool => mb_strlen($text) <= 200 && ! in_array(mb_strtolower(trim($text)), $seen, true),
+            static fn (string $text): bool => mb_strlen($text) <= 200 && ! in_array(mb_strtolower(trim($text)), $seen, true)
+                && ! ($noStock && preg_match('/остат|запас|списан|перемещ|не хватает|залеж|склад/iu', $text) === 1),
         ));
     }
 }

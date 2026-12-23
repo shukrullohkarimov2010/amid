@@ -38,7 +38,7 @@
                         </td>
                         <td><span class="qt-badge {{ $badge !== '' ? 'qt-badge--'.$badge : '' }}">{{ \App\Support\QuerySources::label($query->source) }}</span></td>
                         <td class="qt-num">{{ $query->execution_time_ms === null ? '—' : number_format($query->execution_time_ms / 1000, 1, ',', ' ').' с' }}</td>
-                        <td class="qt-num"><time datetime="{{ $query->created_at?->toDateTimeString() }}">{{ $query->created_at?->translatedFormat('j M, H:i') }}</time></td>
+                        <td class="qt-num"><time datetime="{{ $query->created_at?->toDateTimeString() }}">{{ $query->created_at?->companyTime()->translatedFormat('j M, H:i') }}</time></td>
                     </tr>
                 @endforeach
             </tbody>

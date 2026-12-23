@@ -112,7 +112,7 @@
                     <select id="dashboard-version" name="version" class="dv-select" @change="$el.form.requestSubmit()" title="Версия дашборда">
                         @foreach ($dashboard->versions()->get(['id', 'number', 'created_at']) as $item)
                             <option value="{{ $item->number }}" @selected($item->number === $versionNumber)>
-                                Версия № {{ $item->number }} · {{ $item->created_at?->format('d.m.Y H:i') }}{{ $loop->first ? ' (текущая)' : '' }}
+                                Версия № {{ $item->number }} · {{ $item->created_at?->companyTime()->format('d.m.Y H:i') }}{{ $loop->first ? ' (текущая)' : '' }}
                             </option>
                         @endforeach
                     </select>
@@ -165,7 +165,7 @@
                                 <label for="share-role" class="label">Роли целиком</label>
                                 <select id="share-role" name="role_name" required class="input">
                                     @foreach ($roles as $role)
-                                        <option value="{{ $role }}">{{ $role }}</option>
+                                        <option value="{{ $role }}">{{ \App\Enums\WorkspaceRole::titlesFor($role) }}</option>
                                     @endforeach
                                 </select>
                                 <label class="flex items-center gap-2 text-sm text-graphite-700"><input type="checkbox" name="can_edit" value="1" class="rounded border-graphite-300"> Разрешить менять состав виджетов</label>
@@ -179,7 +179,7 @@
                                         @foreach ($shares as $share)
                                             <li class="flex items-center justify-between gap-2">
                                                 <span class="min-w-0 truncate">
-                                                    {{ $share->user_id ? ($share->user?->name ?? 'Пользователь') : 'Роль «'.$share->role_name.'»' }}
+                                                    {{ $share->user_id ? ($share->user?->name ?? 'Пользователь') : 'Роль «'.\App\Enums\WorkspaceRole::titlesFor($share->role_name).'»' }}
                                                     <span class="text-xs text-graphite-600">· {{ $share->can_edit ? 'правка' : 'просмотр' }}</span>
                                                 </span>
                                                 <form method="POST" action="{{ route('dashboards.shares.destroy', [$dashboard, $share]) }}">
@@ -669,7 +669,7 @@
                 .then((card) => { renderCard(article, card); done.push({ article, card }); })
                 .catch((error) => {
                     // Нет ответа сервера — это «проверить не удалось», а не пустой виджет и не ноль.
-                    const card = { status: 'unverified', status_label: 'Проверить не удалось', message: error.message && error.message.indexOf('status ') !== 0 ? error.message : 'Не удалось получить расчёт виджета. Это не значит, что данных нет, — обновите страницу.', notes: [] };
+                    const card = { status: 'unverified', status_label: 'Проверить не удалось', message: window.readableText(error.message, 'Не удалось получить расчёт виджета. Это не значит, что данных нет, — обновите страницу.'), notes: [] };
                     renderCard(article, card);
                     done.push({ article, card });
                 }))).then(() => {
@@ -680,7 +680,8 @@
 
         // Меню «⋯» и «Поделиться» закрываются щелчком мимо и клавишей Esc.
         document.addEventListener('click', (event) => {
-            document.querySelectorAll('details.dv-pop[open]').forEach((menu) => { if (!menu.contains(event.target)) menu.removeAttribute('open'); });
+            // event.target === menu — нажатие по затемнению на телефоне.
+            document.querySelectorAll('details.dv-pop[open]').forEach((menu) => { if (!menu.contains(event.target) || event.target === menu) menu.removeAttribute('open'); });
         });
         document.addEventListener('keydown', (event) => {
             if (event.key === 'Escape') document.querySelectorAll('details.dv-pop[open]').forEach((menu) => menu.removeAttribute('open'));

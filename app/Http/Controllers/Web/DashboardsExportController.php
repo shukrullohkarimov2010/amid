@@ -133,6 +133,6 @@ final class DashboardsExportController extends Controller
     {
         $slug = Str::slug(mb_substr($title, 0, 80), '-', 'ru');
 
-        return ($slug === '' ? 'dashboard' : $slug).'-'.now()->format('Y-m-d').'.'.$extension;
+        return ($slug === '' ? 'dashboard' : $slug).'-'.now()->companyTime()->format('Y-m-d').'.'.$extension;
     }
 }

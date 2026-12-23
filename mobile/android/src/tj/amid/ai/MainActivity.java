@@ -68,8 +68,12 @@ public class MainActivity extends Activity {
     private ProgressBar progress;
     private LinearLayout errorPanel;
     private TextView errorText;
+    private ProgressBar searchSpinner;
+    private Button retryButton;
     private ValueCallback<Uri[]> fileChoice;
     private boolean failed;
+    private boolean searching;
+    private boolean searchedAfterError;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -77,13 +81,130 @@ public class MainActivity extends Activity {
         buildLayout();
         configureWeb();
 
-        if (server() == null || CHANGE_SERVER.equals(getIntent().getAction())) {
+        if (CHANGE_SERVER.equals(getIntent().getAction())) {
             askServer();
         }
 
-        if (server() != null && (state == null || web.restoreState(state) == null)) {
-            web.loadUrl(server());
+        if (server() == null || state == null || web.restoreState(state) == null) {
+            connect(false);
         }
+    }
+
+    /** Телефон могли перевести в другую сеть, пока приложение было свёрнуто. */
+    @Override
+    protected void onResume() {
+        super.onResume();
+        final String saved = server();
+
+        if (searching || web.getUrl() == null || !ServerFinder.isLocal(saved)) {
+            return;
+        }
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                if (ServerFinder.answers(saved, 2000) || ServerFinder.reachable(saved)) {
+                    return;
+                }
+
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        connect(false);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    /**
+     * Открывает сервер. Адрес в локальной сети сначала проверяется, и если он не отвечает (ноутбук получил другой
+     * адрес), сервер ищется в той же сети. Интернет-адрес открывается как есть.
+     *
+     * @param anew искать заново, не глядя на сохранённый адрес
+     */
+    private void connect(final boolean anew) {
+        final String saved = server();
+
+        if (!anew && saved != null && !ServerFinder.isLocal(saved)) {
+            open(saved);
+
+            return;
+        }
+
+        if (searching) {
+            return;
+        }
+
+        searching = true;
+        showSearching();
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String found = !anew && saved != null && ServerFinder.answers(saved, 1500) ? saved : null;
+
+                if (found == null) {
+                    found = ServerFinder.find(ServerFinder.ownAddresses(), ServerFinder.PORT);
+                }
+
+                if (found == null && saved != null && ServerFinder.reachable(saved)) {
+                    found = saved;
+                }
+
+                final String address = found;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        connected(saved, address);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void connected(String saved, String found) {
+        searching = false;
+
+        // Пока шёл поиск, приложение могли закрыть или ввести адрес вручную.
+        if (isDestroyed() || (saved == null ? server() != null : !saved.equals(server()))) {
+            return;
+        }
+
+        if (found == null) {
+            failed = true;
+            showError(getString(R.string.not_found));
+
+            return;
+        }
+
+        // Тот же сервер, и страница на месте: не перезагружать, чтобы не потерять набранное.
+        if (found.equals(saved) && web.getUrl() != null && !failed) {
+            errorPanel.setVisibility(View.GONE);
+
+            return;
+        }
+
+        if (!found.equals(saved)) {
+            preferences().edit().putString(SERVER, found).apply();
+            web.clearHistory();
+        }
+
+        open(found);
+    }
+
+    private void showSearching() {
+        errorText.setText(R.string.searching);
+        searchSpinner.setVisibility(View.VISIBLE);
+        retryButton.setVisibility(View.GONE);
+        errorPanel.setVisibility(View.VISIBLE);
+    }
+
+    private void showError(String message) {
+        errorText.setText(message);
+        searchSpinner.setVisibility(View.GONE);
+        retryButton.setVisibility(View.VISIBLE);
+        errorPanel.setVisibility(View.VISIBLE);
     }
 
     @Override
@@ -143,18 +264,29 @@ public class MainActivity extends Activity {
         errorPanel.setBackgroundColor(getColor(R.color.surface));
         errorPanel.setVisibility(View.GONE);
 
+        searchSpinner = new ProgressBar(this);
+        searchSpinner.setVisibility(View.GONE);
+        errorPanel.addView(searchSpinner, new LinearLayout.LayoutParams(dp(48), dp(48)));
+
         errorText = new TextView(this);
         errorText.setTextColor(getColor(R.color.text));
         errorText.setTextSize(16);
         errorText.setGravity(Gravity.CENTER);
-        errorText.setPadding(0, 0, 0, dp(16));
+        errorText.setPadding(0, dp(8), 0, dp(16));
         errorPanel.addView(errorText);
-        errorPanel.addView(button(R.string.retry, new View.OnClickListener() {
+        retryButton = button(R.string.retry, new View.OnClickListener() {
             @Override
             public void onClick(View view) {
-                open(web.getUrl() == null ? server() : web.getUrl());
+                String saved = server();
+
+                if (saved == null || ServerFinder.isLocal(saved)) {
+                    connect(false);
+                } else {
+                    open(web.getUrl() == null ? saved : web.getUrl());
+                }
             }
-        }));
+        });
+        errorPanel.addView(retryButton);
         errorPanel.addView(button(R.string.change_server, new View.OnClickListener() {
             @Override
             public void onClick(View view) {
@@ -216,17 +348,26 @@ public class MainActivity extends Activity {
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request.isForMainFrame()) {
-                    failed = true;
-                    errorText.setText(getString(R.string.unreachable, server()));
-                    errorPanel.setVisibility(View.VISIBLE);
+                if (!request.isForMainFrame()) {
+                    return;
+                }
+
+                failed = true;
+
+                // Адрес в локальной сети перестал отвечать: один раз поискать сервер заново.
+                if (ServerFinder.isLocal(server()) && !searchedAfterError) {
+                    searchedAfterError = true;
+                    connect(false);
+                } else if (!searching) {
+                    showError(getString(R.string.unreachable, server()));
                 }
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (!failed) {
+                if (!failed && !searching) {
                     errorPanel.setVisibility(View.GONE);
+                    searchedAfterError = false;
                 }
 
                 if (ownPage(url)) {
@@ -307,6 +448,12 @@ public class MainActivity extends Activity {
                 .setView(input)
                 .setCancelable(server() != null)
                 .setNegativeButton(server() == null ? null : getString(R.string.cancel), null)
+                .setNeutralButton(R.string.find_server, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        connect(true);
+                    }
+                })
                 .setPositiveButton(R.string.save, new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {

@@ -24,7 +24,25 @@ final readonly class SalesAdviceReport
         if ($selection['shops_only'] ?? false) {
             $labels[] = 'только магазины с номером';
         }
+        // Несколько «=» по одной колонке — одна подпись: «категории: Колы, Квас … и ещё 17».
+        $groups = [];
         foreach ($selection['filters'] as $filter) {
+            if ($filter['op'] === '=') {
+                $groups[$filter['column']][] = $this->label((string) $filter['value']);
+            }
+        }
+        $many = ['store_number' => 'магазины №', 'store' => 'магазины:', 'category' => 'категории:', 'sku' => 'артикулы:', 'product_name' => 'названия:', 'unit' => 'единицы:'];
+        $grouped = [];
+        foreach ($selection['filters'] as $filter) {
+            $names = $filter['op'] === '=' ? array_values(array_unique($groups[$filter['column']])) : [];
+            if (count($names) > 1) {
+                if (! isset($grouped[$filter['column']])) {
+                    $grouped[$filter['column']] = true;
+                    $labels[] = $many[$filter['column']].' '.implode(', ', array_slice($names, 0, 4)).(count($names) > 4 ? ' и ещё '.(count($names) - 4) : '');
+                }
+
+                continue;
+            }
             $op = match (strtolower($filter['op'])) {
                 'contains' => ' содержит ', '!=' => ' исключает ', default => ' ',
             };
@@ -135,7 +153,9 @@ final readonly class SalesAdviceReport
                 .' Проверьте, остался ли товар в ассортименте и были ли поставки. Истории наличия на полке здесь нет.';
         }
 
-        if ($stock === null) {
+        if (! empty($facts['stock_closed'])) {
+            $sales .= ' Остатки не проверялись: у вашей роли нет права «Остатки и склады».';
+        } elseif ($stock === null) {
             $sales .= ' Проверить остатки не удалось.';
         } elseif ($goal === 'stock' && ! $idle) {
             $sales .= ' Запаса без продаж за '.$facts['demand_days'].' дней и более в магазинах с известной единицей не найдено.';

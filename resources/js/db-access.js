@@ -6,6 +6,8 @@
  * выводится и не сохраняется в браузере.
  */
 
+import { readableText } from './readable';
+
 const DEFAULT_PORTS = { mysql: '3306', pgsql: '5432', sqlsrv: '1433' };
 
 const csrfToken = () => document.querySelector('meta[name="csrf-token"]')?.content ?? '';
@@ -176,13 +178,13 @@ export function registerDbAccess(Alpine) {
                     const fallback = response.status === 419
                         ? 'Сессия устарела. Обновите страницу и повторите проверку.'
                         : (response.status === 403 ? 'Недостаточно прав для проверки подключения.' : 'Не удалось выполнить проверку. Попробуйте ещё раз.');
-                    this.result = { ok: false, message: firstError ?? data.message ?? fallback, warnings: [], hasWritePrivileges: false, tables: null };
+                    this.result = { ok: false, message: readableText(firstError ?? data.message, fallback), warnings: [], hasWritePrivileges: false, tables: null };
                     return;
                 }
 
                 this.result = {
                     ok: Boolean(data.ok),
-                    message: String(data.message ?? (data.ok ? 'Подключение работает.' : 'Подключиться не удалось.')),
+                    message: readableText(data.message, data.ok ? 'Подключение работает.' : 'Подключиться не удалось.'),
                     warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
                     hasWritePrivileges: Boolean(data.hasWritePrivileges),
                     tables: data.tables ?? null,
@@ -410,16 +412,16 @@ export function registerDbAccess(Alpine) {
                 if (response.ok && data.ok) {
                     succeeded = true;
                     this.granted = {
-                        message: String(data.message ?? 'Права выданы.'),
+                        message: readableText(data.message, 'Права выданы.'),
                         executed: data.executed_sql ? String(data.executed_sql) : '',
                         probe: data.probe ? { ok: Boolean(data.probe.ok), message: String(data.probe.message ?? '') } : null,
                     };
                 } else {
                     const firstError = Object.values(data.errors ?? {}).flat()[0];
                     const serverText = response.status === 422 ? (firstError ?? data.message) : (data.message ?? firstError);
-                    this.error = String(serverText ?? (response.status === 419
+                    this.error = readableText(serverText, response.status === 419
                         ? 'Сессия устарела. Обновите страницу и повторите.'
-                        : 'Не удалось выдать права. Попробуйте ещё раз.'));
+                        : 'Не удалось выдать права. Попробуйте ещё раз.');
                     // Нет учётной записи или права не выдать: администратору остаётся готовый SQL.
                     this.showSql = true;
                     if (data.needs_create_user && data.create_user_sql) {

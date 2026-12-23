@@ -9,6 +9,7 @@ use App\Models\ChatMessage;
 use App\Models\Conversation;
 use App\Services\Chat\ConversationService;
 use App\Services\SqlChat\SalesAdviceWidgets;
+use App\Support\PlainTerms;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -82,8 +83,9 @@ final class ConversationController extends Controller
             'messages' => $messages->map(fn (ChatMessage $message): array => [
                 'id' => $message->getKey(),
                 'role' => $message->role,
-                'content' => $message->content,
-                'meta' => $adviceWidgets->forHistory($message->meta),
+                // Старые ответы могли сохраниться с именами колонок; вопрос человека не меняется.
+                'content' => $message->role === 'assistant' ? PlainTerms::clean($message->content) : $message->content,
+                'meta' => PlainTerms::meta($adviceWidgets->forHistory($message->meta)),
                 'created_at' => $message->created_at?->toIso8601String(),
             ])->all(),
         ]);

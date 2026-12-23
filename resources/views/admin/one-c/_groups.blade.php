@@ -43,6 +43,6 @@
                 </li>
             @endforeach
         </ul>
-        <p class="mt-4 text-xs text-graphite-500">Проверено {{ \Illuminate\Support\Carbon::parse($tableGroups['checked_at'])->format('d.m.Y H:i') }}.</p>
+        <p class="mt-4 text-xs text-graphite-500">Проверено {{ \Illuminate\Support\Carbon::parse($tableGroups['checked_at'])->companyTime()->format('d.m.Y H:i') }}.</p>
     @endif
 </x-page.section>

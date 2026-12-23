@@ -113,7 +113,7 @@
                                     <td class="hidden text-graphite-700 lg:table-cell">{{ $entry->department?->name }}</td>
                                     <td><span class="badge-brand">{{ $entry->entity }}</span></td>
                                     <td class="whitespace-nowrap text-right tabular-nums text-graphite-600">
-                                        <time datetime="{{ $entry->created_at->toDateTimeString() }}">{{ $entry->created_at->format('d.m.Y H:i') }}</time>
+                                        <time datetime="{{ $entry->created_at->toDateTimeString() }}">{{ $entry->created_at->companyTime()->format('d.m.Y H:i') }}</time>
                                     </td>
                                 </tr>
                             @endforeach

@@ -14,6 +14,7 @@ use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\Contracts\SqlResult;
 use App\Services\Verification\AnswerExtractor;
 use App\Services\Verification\NumericProvenanceChecker;
+use App\Support\PlainTerms;
 use Closure;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -843,8 +844,11 @@ PROMPT;
             $system .= "\n9. Таблицу приложение покажет само сразу после твоего текста: строки не перечисляй. Дай только прямой ответ на вопрос в одном-трёх предложениях: да или нет, кто первый, какой итог. Чего в показанных строках не видно, не утверждай; о самом маленьком и самом большом говори, только если таблица отсортирована по этому показателю.";
         }
 
-        if (self::isGrouped($result)) {
-            $system .= "\nСтроки таблицы разбиты на группы по первому столбцу: ответь по КАЖДОЙ группе отдельно (по одному предложению), ни одну не пропускай.";
+        $group = self::groupColumn($run, $result);
+
+        if ($group !== null) {
+            $title = isset($meanings[$group]) ? $meanings[$group]->title : $group;
+            $system .= "\nСтроки таблицы разбиты на группы по столбцу «{$title}»: ответь по КАЖДОЙ группе отдельно (по одному предложению), ни одну не пропускай.";
         }
 
         if (TopicCheck::wantsAdvice($question)) {
@@ -858,10 +862,9 @@ PROMPT;
             $columns[] = $meaning->name.' — '.$meaning->title.($unit !== null && $unit !== '' ? " ({$unit})" : '');
         }
 
-        $limit = $summary ? $this->tableRows($run, $result) : self::RETELLING_ROWS;
         $rows = [];
 
-        foreach (array_slice($result->rows, 0, $limit) as $row) {
+        foreach ($summary ? $this->textRows($run, $result) : array_slice($result->rows, 0, self::RETELLING_ROWS) as $row) {
             $cells = [];
 
             foreach ($meanings as $name => $meaning) {
@@ -994,7 +997,7 @@ PROMPT;
         $divider = '|'.implode('|', array_map(static fn (ColumnMeaning $meaning): string => $meaning->isNumeric() ? '---:' : '---', $meanings)).'|';
         $lines = [];
 
-        foreach (array_slice($result->rows, 0, $this->tableRows($run, $result)) as $row) {
+        foreach ($this->textRows($run, $result) as $row) {
             $cells = [];
 
             foreach ($meanings as $name => $meaning) {
@@ -1008,40 +1011,70 @@ PROMPT;
     }
 
     /**
-     * Сколько строк таблицы попадает в текст: небольшой результат — весь («по каждому магазину»), длинный — начало.
+     * Строки таблицы, попадающие в текст: небольшой результат — весь («по каждому магазину»), длинный — начало. Когда в
+     * таблице несколько списков (по первому столбцу, единице измерения или разделу рейтинга), начало берётся у каждого:
+     * первые строки всего результата оставили бы только первый.
+     *
+     * @return list<array<string, scalar|null>>
      */
-    private function tableRows(SqlRun $run, SqlResult $result): int
+    private function textRows(SqlRun $run, SqlResult $result): array
     {
         $total = max(count($result->rows), $run->totalRows ?? 0);
-        $whole = (int) config('chat.sql.table_rows', 25);
-        // Обрезка по первым строкам оставила бы только первую группу, а спрошено про каждую.
-        $whole = self::isGrouped($result) ? max($whole, self::GROUPED_ROWS) : $whole;
+        $limit = (int) config('chat.sql.table_rows', 25);
+        $group = self::groupColumn($run, $result);
+        // Два рейтинга по единицам (штуки и килограммы) длиннее обычной таблицы, поэтому от каждого берётся начало.
+        $whole = $group !== null && $group === ($result->columns[0] ?? null) && preg_match('/(?:^|_)unit(?:_|$)/i', $group) !== 1 ? max($limit, self::GROUPED_ROWS) : $limit;
 
-        return ! $result->truncated && $total <= $whole ? $total : self::RETELLING_ROWS;
+        if (! $result->truncated && $total <= $whole) {
+            return $result->rows;
+        }
+
+        if ($group === null) {
+            return array_slice($result->rows, 0, self::RETELLING_ROWS);
+        }
+
+        $each = max(1, min(self::RETELLING_ROWS, intdiv($limit, count(array_unique(array_column($result->rows, $group))))));
+        $taken = [];
+
+        return array_values(array_filter($result->rows, static function (array $row) use ($group, $each, &$taken): bool {
+            $key = (string) ($row[$group] ?? '');
+            $taken[$key] = ($taken[$key] ?? 0) + 1;
+
+            return $taken[$key] <= $each;
+        }));
     }
 
     /**
-     * Строки идут блоками по первому столбцу (2–8 блоков по три строки и больше): это несколько списков в одной таблице.
+     * Столбец, по которому строки идут отдельными блоками (2–8 блоков, в среднем по три строки и больше): первый, единица
+     * измерения или раздел рейтинга из `PARTITION BY`.
      */
-    private static function isGrouped(SqlResult $result): bool
+    private static function groupColumn(SqlRun $run, SqlResult $result): ?string
     {
-        $column = $result->columns[0] ?? null;
-        $values = $column === null ? [] : array_map(static fn (array $row): mixed => $row[$column] ?? null, $result->rows);
+        preg_match_all('/\bPARTITION\s+BY\s+(?:\w+\.)?(\w+)/i', (string) $run->plan->sql, $partitions);
+        $units = preg_grep('/(?:^|_)unit(?:_|$)/i', $result->columns) ?: [];
 
-        if ($values === [] || array_filter($values, static fn (mixed $value): bool => ! is_string($value) || $value === '' || is_numeric($value)) !== []) {
-            return false;
+        foreach (array_unique([...array_slice($result->columns, 0, 1), ...$units, ...$partitions[1]]) as $column) {
+            $values = in_array($column, $result->columns, true) ? array_column($result->rows, $column) : [];
+
+            if ($values === [] || array_filter($values, static fn (mixed $value): bool => ! is_string($value) || $value === '' || is_numeric($value)) !== []) {
+                continue;
+            }
+
+            $distinct = count(array_unique($values));
+            $blocks = 0;
+            $previous = null;
+
+            foreach ($values as $value) {
+                $blocks += $value === $previous ? 0 : 1;
+                $previous = $value;
+            }
+
+            if ($distinct >= 2 && $distinct <= 8 && $blocks === $distinct && count($values) >= 3 * $distinct) {
+                return $column;
+            }
         }
 
-        $distinct = count(array_unique($values));
-        $blocks = 0;
-        $previous = null;
-
-        foreach ($values as $value) {
-            $blocks += $value === $previous ? 0 : 1;
-            $previous = $value;
-        }
-
-        return $distinct >= 2 && $distinct <= 8 && $blocks === $distinct && count($values) >= 3 * $distinct;
+        return null;
     }
 
     private static function heading(ColumnMeaning $meaning): string
@@ -1053,7 +1086,7 @@ PROMPT;
 
     private function rowNote(SqlRun $run, SqlResult $result, string $language): ?string
     {
-        $shown = min(count($result->rows), $this->tableRows($run, $result));
+        $shown = count($this->textRows($run, $result));
         if ($result->truncated && $run->totalRows === null) {
             return __('Показаны первые строки. Точное число строк определить не удалось.', [], $language);
         }
@@ -1161,11 +1194,10 @@ PROMPT;
             $column === 'available_real' && $op === '>=' && $value === '0' => __('без отрицательных остатков', [], $language),
             $column === 'days_without_sales' && $op === '>=' => __('без продаж :value дней и дольше', $list, $language),
             $column === 'day_complete' && $value === '1' => __('только полные дни', [], $language),
-            $column === 'hour' => __('час продажи :value', ['value' => trim($filter['op'].' '.$value)], $language),
             $column === 'cost_known' && $value === '1' => __('только строки с известной себестоимостью', [], $language),
             $column === 'unit' && $op === '=' => __('единица: :value', $list, $language),
             $word !== null => __($word, [], $language).($excludes ? ' '.__('кроме', [], $language) : ':').' '.$value,
-            default => trim($column.' '.$filter['op'].' '.$value),
+            default => PlainTerms::condition($column, (string) $filter['op'], $value, $language),
         };
     }
 }

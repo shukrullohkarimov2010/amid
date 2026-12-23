@@ -14,8 +14,8 @@ ANDROID="$TOOLS/platform/android.jar"
 KEY="$TOOLS/amid-release.keystore"
 # Путь в виде file:... Git Bash сам в виндовый не переводит.
 PASS="$(cygpath -m "$TOOLS/amid-release.password")"
-VERSION_CODE="${VERSION_CODE:-3}"
-VERSION_NAME="${VERSION_NAME:-1.2}"
+VERSION_CODE="${VERSION_CODE:-5}"
+VERSION_NAME="${VERSION_NAME:-1.4}"
 
 [ -x "$JDK/javac.exe" ] && [ -f "$ANDROID" ] || { echo "Нет инструментов: bash get_tools.sh" >&2; exit 1; }
 

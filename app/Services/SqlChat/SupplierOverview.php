@@ -138,7 +138,7 @@ final readonly class SupplierOverview
         if (empty($window['last_date'])) {
             return null;
         }
-        $today = now()->toDateString();
+        $today = now()->companyTime()->toDateString();
         $last = SqlPeriod::lastCompleteDate($window, $today);
         $end = $question->periodOverride['end'] ?? min($last, SqlPeriod::lastCompleteDate($this->catalog->dataWindow('sales'), $today));
         $start = $question->periodOverride['start'] ?? SqlPeriod::shift($end, -29);

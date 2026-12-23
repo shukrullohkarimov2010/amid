@@ -83,7 +83,7 @@ final class DashboardPresenterTest extends TestCase
 
     public function test_the_kinds_label_lists_each_word_once_in_order(): void
     {
-        $this->assertSame('KPI · график · таблица', DashboardPresenter::kindsLabel($this->version([
+        $this->assertSame('показатели · график · таблица', DashboardPresenter::kindsLabel($this->version([
             self::widget('kpi'), self::widget('line'), self::widget('bar'), self::widget('doughnut'), self::widget('table'), self::widget('kpi'),
         ])));
         $this->assertSame('график', DashboardPresenter::kindsLabel($this->version([self::widget('bar'), self::widget('hbar')])));

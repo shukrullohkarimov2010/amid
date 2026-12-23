@@ -62,7 +62,7 @@
             $watch('tab', (value) => window.history.replaceState(null, '', '#' + value));
          ">
         @if (! MailDelivery::works() && ($rules->contains(fn ($rule) => $rule->sendsMail()) || $reports->contains(fn ($report) => $report->sendsMail())))
-            <x-page.alert type="warning">Почтовый сервер приложения не настроен: письма по этим правилам и отчётам пишутся в журнал и до ящика не доходят. Уведомления в приложении работают. Чтобы письма пришли на вашу почту, администратору нужно указать SMTP в настройках почты.</x-page.alert>
+            <x-page.alert type="warning">Почтовый сервер приложения не настроен: письма по этим правилам и отчётам пишутся в журнал и до ящика не доходят. Уведомления в приложении работают. Чтобы письма пришли на вашу почту, администратору нужно указать почтовый сервер в настройках приложения.</x-page.alert>
         @endif
 
         @unless ($canQuery)
@@ -112,9 +112,9 @@
                             <tr>
                                 <th scope="col">Правило</th>
                                 <th scope="col">Состояние</th>
-                                <th scope="col" class="hidden md:table-cell">Значение</th>
-                                <th scope="col" class="hidden md:table-cell">Порог</th>
-                                <th scope="col" class="hidden lg:table-cell">Проверка</th>
+                                <th scope="col" class="dx-col-value">Значение</th>
+                                <th scope="col" class="dx-col-threshold">Порог</th>
+                                <th scope="col" class="dx-col-schedule">Проверка</th>
                                 <th scope="col">Вкл.</th>
                                 <th scope="col"><span class="sr-only">Действия</span></th>
                             </tr>
@@ -128,7 +128,7 @@
                             @endphp
                             <tbody x-data="{ open: false }" data-dx-rule="{{ $rule->getKey() }}" data-state="{{ $key }}" x-show="ruleShows({{ $loop->index }})">
                                 <tr class="dx-rule-row {{ $rule->is_active ? '' : 'is-off' }}">
-                                    <td>
+                                    <td class="dx-col-name">
                                         <div class="dx-rule-cell">
                                             <button type="button" class="dx-expand" :class="{ 'is-open': open }" @click="open = ! open" :aria-expanded="open" aria-label="Подробности правила «{{ $rule->name }}»" data-dx-expand>
                                                 <x-page.icon name="chevron-right" class="h-4 w-4" />
@@ -139,17 +139,17 @@
                                             </div>
                                         </div>
                                     </td>
-                                    <td><span class="dx-state dx-state-{{ $key }}" @if ($key === 'unverified' && $rule->last_error) title="{{ $rule->last_error }}" @endif>@if ($key === 'triggered')<span class="dx-dot dx-dot-rd"></span>@elseif ($key === 'unverified')<x-page.icon name="alert" class="h-3.5 w-3.5" />@elseif ($key === 'ok')<x-page.icon name="check" class="h-3.5 w-3.5" />@endif {{ $stateWords[$key] }}</span></td>
-                                    <td class="hidden whitespace-nowrap tabular-nums md:table-cell"><span @class(['dx-value-bad' => $key === 'triggered'])>{{ AlertPresenter::lastValue($rule) }}</span></td>
-                                    <td class="hidden whitespace-nowrap tabular-nums md:table-cell">{{ AlertPresenter::thresholdLabel($rule) }}</td>
-                                    <td class="hidden whitespace-nowrap lg:table-cell">{{ AlertPresenter::scheduleShort($rule) }}</td>
-                                    <td>
+                                    <td class="dx-col-state"><span class="dx-state dx-state-{{ $key }}" @if ($key === 'unverified' && $rule->last_error) title="{{ $rule->last_error }}" @endif>@if ($key === 'triggered')<span class="dx-dot dx-dot-rd"></span>@elseif ($key === 'unverified')<x-page.icon name="alert" class="h-3.5 w-3.5" />@elseif ($key === 'ok')<x-page.icon name="check" class="h-3.5 w-3.5" />@endif {{ $stateWords[$key] }}</span></td>
+                                    <td class="dx-col-value whitespace-nowrap tabular-nums"><span @class(['dx-value-bad' => $key === 'triggered'])>{{ AlertPresenter::lastValue($rule) }}</span></td>
+                                    <td class="dx-col-threshold whitespace-nowrap tabular-nums">{{ AlertPresenter::thresholdLabel($rule) }}</td>
+                                    <td class="dx-col-schedule whitespace-nowrap">{{ AlertPresenter::scheduleShort($rule) }}</td>
+                                    <td class="dx-col-toggle">
                                         <form method="POST" action="{{ route('alerts.rules.toggle', $rule) }}">
                                             @csrf
                                             <button type="submit" role="switch" aria-checked="{{ $rule->is_active ? 'true' : 'false' }}" aria-label="{{ $rule->is_active ? 'Выключить' : 'Включить' }} правило «{{ $rule->name }}»" class="dx-switch {{ $rule->is_active ? 'is-on' : '' }}" data-dx-toggle><span></span></button>
                                         </form>
                                     </td>
-                                    <td class="text-right">
+                                    <td class="dx-col-menu text-right">
                                         <div class="dx-menu" x-data="{ menu: false }" @click.outside="menu = false" @keydown.escape.window="menu = false">
                                             <button type="button" class="dx-more" @click="menu = ! menu" :aria-expanded="menu" aria-haspopup="menu" aria-label="Действия с правилом «{{ $rule->name }}»" data-dx-menu>
                                                 <svg class="h-4 w-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
@@ -238,7 +238,7 @@
                         <button type="button" class="dx-btn" @click="filter = 'all'; q = ''">Сбросить</button>
                     </div>
                 </div>
-                <p class="dx-hint">Правило проверяет показатель по расписанию и сообщает, когда он выходит за порог. Считается по вашим правам, часовой пояс — {{ ScheduleSlots::timezone() }}.</p>
+                <p class="dx-hint">Правило проверяет показатель по расписанию и сообщает, когда он выходит за порог. Считается по вашим правам, время — {{ ScheduleSlots::timezoneTitle() }}.</p>
             @endif
         </section>
 
@@ -307,9 +307,9 @@
                         <thead>
                             <tr>
                                 <th scope="col">Отчёт</th>
-                                <th scope="col" class="hidden md:table-cell">Расписание</th>
+                                <th scope="col" class="dx-col-when">Расписание</th>
                                 <th scope="col">Последний запуск</th>
-                                <th scope="col" class="hidden lg:table-cell">Доставка</th>
+                                <th scope="col" class="dx-col-delivery">Доставка</th>
                                 <th scope="col">Вкл.</th>
                                 <th scope="col"><span class="sr-only">Действия</span></th>
                             </tr>
@@ -318,12 +318,12 @@
                             @foreach ($reports as $report)
                                 @php $last = $report->runs->first(); @endphp
                                 <tr class="dx-rule-row {{ $report->is_active ? '' : 'is-off' }}" data-dx-report="{{ $report->getKey() }}">
-                                    <td>
+                                    <td class="dx-col-name">
                                         <a href="{{ route('alerts.reports.show', $report) }}" class="dx-rule-name dx-link">{{ $report->name }}</a>
-                                        <p class="dx-rule-sub md:hidden">{{ AlertPresenter::reportScheduleShort($report) }}</p>
+                                        <p class="dx-rule-sub dx-col-when-sub">{{ AlertPresenter::reportScheduleShort($report) }}</p>
                                     </td>
-                                    <td class="hidden whitespace-nowrap md:table-cell">{{ AlertPresenter::reportScheduleShort($report) }}</td>
-                                    <td>
+                                    <td class="dx-col-when whitespace-nowrap">{{ AlertPresenter::reportScheduleShort($report) }}</td>
+                                    <td class="dx-col-state">
                                         @if ($last)
                                             <span class="dx-state dx-state-{{ ['ok' => 'ok', 'empty' => 'off', 'forbidden' => 'unverified', 'unverified' => 'triggered'][$last->status] ?? 'off' }}">{{ $last->statusLabel() }}</span>
                                             <p class="dx-rule-sub tabular-nums">{{ DateLabel::moment($last->ran_at) }}</p>
@@ -331,14 +331,14 @@
                                             <span class="text-graphite-500">Ещё не запускался</span>
                                         @endif
                                     </td>
-                                    <td class="hidden lg:table-cell">{{ AlertPresenter::channels((array) $report->channels) }}</td>
-                                    <td>
+                                    <td class="dx-col-delivery">{{ AlertPresenter::channels((array) $report->channels) }}</td>
+                                    <td class="dx-col-toggle">
                                         <form method="POST" action="{{ route('alerts.reports.toggle', $report) }}">
                                             @csrf
                                             <button type="submit" role="switch" aria-checked="{{ $report->is_active ? 'true' : 'false' }}" aria-label="{{ $report->is_active ? 'Выключить' : 'Включить' }} отчёт «{{ $report->name }}»" class="dx-switch {{ $report->is_active ? 'is-on' : '' }}" data-dx-toggle><span></span></button>
                                         </form>
                                     </td>
-                                    <td class="text-right">
+                                    <td class="dx-col-menu text-right">
                                         <div class="dx-menu" x-data="{ menu: false }" @click.outside="menu = false" @keydown.escape.window="menu = false">
                                             <button type="button" class="dx-more" @click="menu = ! menu" :aria-expanded="menu" aria-haspopup="menu" aria-label="Действия с отчётом «{{ $report->name }}»" data-dx-menu>
                                                 <svg class="h-4 w-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>

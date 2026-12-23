@@ -6,6 +6,7 @@ namespace Tests\Unit\Services\SqlChat;
 
 use App\Services\SqlChat\ColumnMeaning;
 use App\Services\SqlChat\Contracts\SqlResult;
+use App\Services\SqlChat\Contracts\ValidatedSql;
 use App\Services\SqlChat\SqlWidgetBuilder;
 use PHPUnit\Framework\TestCase;
 
@@ -270,6 +271,51 @@ final class SqlWidgetBuilderTest extends TestCase
         $this->assertSame(['Сыр', 'Молоко'], $panel[0]['labels']);
         $this->assertSame(['revenue'], array_column($panel[0]['datasets'], 'label'));
         $this->assertSame(0.062, $panel[2]['rows'][0]['sold']);
+    }
+
+    public function test_a_quantity_in_two_units_gets_a_chart_for_each_unit_first(): void
+    {
+        $meanings = [
+            'product_name' => new ColumnMeaning('product_name', 'Товар', ColumnMeaning::LABEL, null, null),
+            'unit' => new ColumnMeaning('unit', 'Единица', ColumnMeaning::LABEL, null, null),
+            'sold' => new ColumnMeaning('sold', 'Количество', ColumnMeaning::QUANTITY, null, null),
+            'revenue' => $this->meanings()['revenue'],
+        ];
+        $rows = [
+            ['product_name' => 'Банан', 'unit' => 'кг', 'sold' => 90.5, 'revenue' => 30],
+            ['product_name' => 'Лук', 'unit' => 'кг', 'sold' => 40.25, 'revenue' => 10],
+            ['product_name' => 'Кола', 'unit' => 'шт', 'sold' => 70, 'revenue' => 50],
+            ['product_name' => 'Хлеб', 'unit' => 'шт', 'sold' => 20, 'revenue' => 5],
+        ];
+        $result = new SqlResult(array_keys($meanings), [], $rows, 0.1, false);
+        $panel = (new SqlWidgetBuilder)->build($result, $meanings, null, null, question: 'что берут больше всего по количеству');
+        $other = (new SqlWidgetBuilder)->build($result, $meanings, null, null, question: 'что заказать в первую очередь');
+
+        $ranked = (new SqlWidgetBuilder)->build($result, $meanings, null, null, question: 'а в магазине 3?',
+            query: new ValidatedSql('SELECT unit, product_name, sum ( quantity ) AS sold FROM sales GROUP BY unit, product_name ORDER BY sum ( quantity ) DESC LIMIT 200', ['sales'], [], 200));
+        $this->assertSame('Количество, кг · товар', $ranked[0]['title']);
+        $this->assertStringNotContainsString('Количество', $other[0]['title']);
+        $this->assertContains('Количество, шт · товар', array_column($other, 'title'));
+        $this->assertSame('Количество, кг · товар', $panel[0]['title']);
+        $this->assertSame(['Банан', 'Лук'], $panel[0]['labels']);
+        $this->assertSame([90.5, 40.25], $panel[0]['datasets'][0]['data']);
+        $this->assertSame('Количество, шт · товар', $panel[1]['title']);
+        $this->assertSame([70.0, 20.0], $panel[1]['datasets'][0]['data']);
+        $this->assertSame('table', end($panel)['type']);
+    }
+
+    public function test_a_place_in_the_ranking_is_not_part_of_the_chart_label(): void
+    {
+        $meanings = [
+            'place' => new ColumnMeaning('place', 'Место', ColumnMeaning::LABEL, null, null),
+            'product_name' => new ColumnMeaning('product_name', 'Товар', ColumnMeaning::LABEL, null, null),
+            'revenue' => $this->meanings()['revenue'],
+        ];
+        $rows = [['place' => '1', 'product_name' => 'Банан', 'revenue' => 30], ['place' => '2', 'product_name' => 'Лук', 'revenue' => 10]];
+        $panel = (new SqlWidgetBuilder)->build(new SqlResult(array_keys($meanings), [], $rows, 0.1, false), $meanings, null, null);
+
+        $this->assertSame(['Банан', 'Лук'], $panel[0]['labels']);
+        $this->assertStringNotContainsString('место', $panel[0]['title']);
     }
 
     public function test_weight_is_graphed_instead_of_an_all_zero_pieces_column(): void

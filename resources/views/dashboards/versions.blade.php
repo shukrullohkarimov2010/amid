@@ -27,7 +27,7 @@
                         @foreach ($versions as $version)
                             <tr>
                                 <td class="whitespace-nowrap font-semibold tabular-nums">№ {{ $version->number }} @if ($loop->first)<span class="badge-success ml-1">текущая</span>@endif</td>
-                                <td class="whitespace-nowrap tabular-nums text-graphite-600">{{ $version->created_at?->format('d.m.Y H:i') }}</td>
+                                <td class="whitespace-nowrap tabular-nums text-graphite-600">{{ $version->created_at?->companyTime()->format('d.m.Y H:i') }}</td>
                                 <td class="hidden md:table-cell">{{ $version->author?->name ?? '—' }}</td>
                                 <td>{{ $version->note ?: '—' }}</td>
                                 <td class="tabular-nums">{{ count((array) $version->widgets) }}</td>

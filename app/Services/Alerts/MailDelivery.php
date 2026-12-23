@@ -12,7 +12,7 @@ namespace App\Services\Alerts;
  */
 final class MailDelivery
 {
-    public const NOT_CONFIGURED = 'Почта не настроена: письма пишутся в журнал приложения и никуда не отправляются. Нужен SMTP в настройках почты (MAIL_MAILER).';
+    public const NOT_CONFIGURED = 'Почта не настроена: письма пишутся в журнал приложения и никуда не отправляются. Администратору нужно указать почтовый сервер в настройках приложения.';
 
     /** Драйверы, после которых письма нет в ящике. */
     private const SILENT_TRANSPORTS = ['log', 'array', 'null'];

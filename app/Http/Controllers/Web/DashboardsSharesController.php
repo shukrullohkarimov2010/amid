@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Web;
 
+use App\Enums\WorkspaceRole;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\DashboardShareRequest;
 use App\Models\Dashboard;
@@ -44,7 +45,7 @@ final class DashboardsSharesController extends Controller
                 $who = $recipient->name;
             } else {
                 $this->sharing->shareWithRole($dashboard, (string) $request->validated('role_name'), $canEdit);
-                $who = 'роль «'.$request->validated('role_name').'»';
+                $who = 'роль «'.WorkspaceRole::titlesFor((string) $request->validated('role_name')).'»';
             }
         } catch (\InvalidArgumentException $e) {
             throw ValidationException::withMessages(['share' => $e->getMessage()]);
