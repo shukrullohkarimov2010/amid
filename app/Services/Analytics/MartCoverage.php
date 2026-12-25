@@ -49,6 +49,7 @@ final class MartCoverage
      * @return array{
      *     state: string,
      *     has_data: bool,
+     *     retail_reports: array{first_date:?string,last_date:?string,rows:int,days:int,first_check_stores:int,first_report_stores:int}|null,
      *     sales: array{first_date: string|null, last_date: string|null, rows: int|null, lag_days: int|null},
      *     stock: array{balance_date: string|null, rows: int|null},
      *     nomenclature_rows: int|null,
@@ -127,12 +128,14 @@ final class MartCoverage
             return $this->unavailable($checkedAt);
         }
 
-        $counts = $this->counts();
+        $firstDate = $this->day($sales['sales_first_date'] ?? null);
+        $counts = $this->counts($firstDate);
         $salesRows = isset($sales['sales_rows']) ? (int) $sales['sales_rows'] : null;
         $lastDate = $this->day($sales['sales_last_date'] ?? null);
         $lag = isset($sales['lag_days']) ? (int) $sales['lag_days'] : null;
 
         $hasData = ($salesRows ?? 0) > 0
+            || $counts['reports'] !== null
             || ($counts['stock'] ?? 0) > 0
             || ($counts['nomenclature'] ?? 0) > 0
             || ($counts['stores'] ?? 0) > 0;
@@ -147,8 +150,9 @@ final class MartCoverage
         return [
             'state' => $state,
             'has_data' => $hasData,
+            'retail_reports' => $counts['reports'],
             'sales' => [
-                'first_date' => $this->day($sales['sales_first_date'] ?? null),
+                'first_date' => $firstDate,
                 'last_date' => $lastDate,
                 'rows' => $salesRows,
                 'lag_days' => $lag,
@@ -170,21 +174,31 @@ final class MartCoverage
      * Сбой здесь не делает витрину недоступной: продажи уже прочитаны, а число
      * строк справочника — вторичное. Неизвестное остаётся null и показывается прочерком.
      *
-     * @return array{stock: int|null, nomenclature: int|null, stores: int|null}
+     * @return array{stock: int|null, nomenclature: int|null, stores: int|null, reports: array{first_date:?string,last_date:?string,rows:int,days:int,first_check_stores:int,first_report_stores:int}|null}
      */
-    private function counts(): array
+    private function counts(?string $firstDate): array
     {
         $database = (string) config('services.clickhouse.database', 'analytics');
 
+        $base = sprintf(
+            'SELECT (SELECT count() FROM %s) AS stock_rows, (SELECT count() FROM %s) AS nomenclature_rows, (SELECT count() FROM %s.stores) AS stores_rows',
+            $this->schema->qualifiedName(AnalyticsSchema::TABLE_STOCK),
+            $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
+            $database,
+        );
         try {
-            $rows = $this->clickHouse->readQuery(sprintf(
-                'SELECT (SELECT count() FROM %s) AS stock_rows, (SELECT count() FROM %s) AS nomenclature_rows, (SELECT count() FROM %s.stores) AS stores_rows',
-                $this->schema->qualifiedName(AnalyticsSchema::TABLE_STOCK),
-                $this->schema->qualifiedName(AnalyticsSchema::TABLE_NOMENCLATURE),
-                $database,
-            ));
+            $rows = $this->clickHouse->readQuery($firstDate === null ? $base : $base
+                .", (SELECT uniqExactIf(warehouse,warehouse != '') FROM {$database}.sales WHERE date = '{$firstDate}') AS first_check_stores"
+                .", (SELECT uniqExactIf(warehouse,warehouse != '') FROM {$database}.retail_sales_reports WHERE date = '{$firstDate}') AS first_report_stores"
+                .', minOrNull(date) AS report_first, maxOrNull(date) AS report_last, count() AS report_rows, uniqExact(date) AS report_days'
+                ." FROM {$database}.retail_sales_reports WHERE date < '{$firstDate}'");
         } catch (Throwable) {
-            return ['stock' => null, 'nomenclature' => null, 'stores' => null];
+            // Витрины без дополнительных документов сохраняют прежние счётчики.
+            try {
+                $rows = $this->clickHouse->readQuery($base);
+            } catch (Throwable) {
+                $rows = [];
+            }
         }
 
         $row = $rows[0] ?? [];
@@ -193,6 +207,14 @@ final class MartCoverage
             'stock' => isset($row['stock_rows']) ? (int) $row['stock_rows'] : null,
             'nomenclature' => isset($row['nomenclature_rows']) ? (int) $row['nomenclature_rows'] : null,
             'stores' => isset($row['stores_rows']) ? (int) $row['stores_rows'] : null,
+            'reports' => ($row['report_rows'] ?? 0) > 0 ? [
+                'first_date' => $this->day($row['report_first'] ?? null),
+                'last_date' => $this->day($row['report_last'] ?? null),
+                'rows' => (int) $row['report_rows'],
+                'days' => (int) $row['report_days'],
+                'first_check_stores' => (int) $row['first_check_stores'],
+                'first_report_stores' => (int) $row['first_report_stores'],
+            ] : null,
         ];
     }
 
@@ -217,6 +239,7 @@ final class MartCoverage
         return [
             'state' => 'unavailable',
             'has_data' => false,
+            'retail_reports' => null,
             'sales' => ['first_date' => null, 'last_date' => null, 'rows' => null, 'lag_days' => null],
             'stock' => ['balance_date' => null, 'rows' => null],
             'nomenclature_rows' => null,

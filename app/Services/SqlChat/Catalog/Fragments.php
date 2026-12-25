@@ -31,6 +31,17 @@ final class Fragments
         return preg_match('/^[A-Za-z0-9_]+$/', $database) === 1 ? $database : 'analytics';
     }
 
+    public static function moneyDecimal(string $field): string
+    {
+        return "toDecimal64(toInt64(round({$field} * 100)), 2) / 100";
+    }
+
+    public static function unitemizedChecks(): string
+    {
+        return '(SELECT h.sale_day AS date, h.sale_hour AS hour, h.doc AS document_id, h.revenue AS revenue, s.name AS warehouse FROM '
+            .self::table('sales_unitemized').' AS h ANY LEFT JOIN '.self::table('stores').' AS s ON lower(s.ref_key)=h.store_ref)';
+    }
+
     public static function table(string $name): string
     {
         return self::db().'.'.$name;

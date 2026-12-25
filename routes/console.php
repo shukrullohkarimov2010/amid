@@ -31,10 +31,8 @@ Schedule::command('mart:refresh')
     ->runInBackground()
     ->sendOutputTo(storage_path('logs/mart-refresh.log'));
 
-// Розничная база на MS SQL Server: полная загрузка (чеки за 30 дней, справочники, остатки)
-// каждую ночь. Идёт около часа, поэтому ночью и по своему замку: обновление остатков днём
-// (mart:refresh) её не перебивает. Для остальных баз эта задача ничего не делает.
-Schedule::command('mart:sync')
+// Сохраняем историю чеков, перечитываем последние дни и весь пропущенный период.
+Schedule::command('mart:sync --preserve-history')
     ->timezone((string) config('one-c.sqlserver.timezone', 'Asia/Dushanbe'))
     ->dailyAt((string) config('one-c.sqlserver.full_load_at', '02:00'))
     ->when(fn (): bool => (bool) config('one-c.auto_refresh', true) && MartRefresher::connectedToSqlServer())

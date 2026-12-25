@@ -27,7 +27,7 @@ class MartSyncRunner
      *                                   Нужен для ручного исправления хвоста; обычная выгрузка
      *                                   докачивается сама — по контрольной точке.
      */
-    public function run(?string $resumeFrom = null): void
+    public function run(?string $resumeFrom = null, bool $preserveHistory = false): void
     {
         $settings = OneCSetting::getActive();
 
@@ -36,6 +36,9 @@ class MartSyncRunner
         }
 
         $viaSql = $settings->hasMysqlConnection();
+        if ($preserveHistory && (! $viaSql || $settings->sqlDriver() !== 'sqlsrv')) {
+            return;
+        }
         $source = $viaSql
             ? sprintf('%s · %s', OneCSetting::SQL_DRIVERS[$settings->sqlDriver()] ?? 'SQL', $settings->mysql_database)
             : '1С · '.(string) parse_url((string) $settings->base_url, PHP_URL_HOST);
@@ -48,8 +51,7 @@ class MartSyncRunner
 
         try {
             $exitCode = match (true) {
-                // У розничной базы на MS SQL Server своя выгрузка: она всегда заменяет витрину целиком.
-                $viaSql && $settings->sqlDriver() === 'sqlsrv' => Artisan::call('etl:sqlserver-to-clickhouse'),
+                $viaSql && $settings->sqlDriver() === 'sqlsrv' => Artisan::call('etl:sqlserver-to-clickhouse', $preserveHistory ? ['--preserve-history' => true] : []),
                 $viaSql => Artisan::call('etl:mysql-to-clickhouse', $resumeFrom === null
                     ? ['--replace' => true]
                     : ['--only' => 'sales', '--date-from' => $resumeFrom]),

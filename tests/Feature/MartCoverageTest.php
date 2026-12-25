@@ -68,6 +68,7 @@ function coverageWarehouse(array $data = [], ?Throwable $failure = null, ?Throwa
                 str_contains($query, 'stock_rows') => $countsFailure !== null
                     ? throw $countsFailure
                     : [[
+                        ...($data['report_counts'] ?? []),
                         'stock_rows' => $data['stock_rows'],
                         'nomenclature_rows' => $data['nomenclature_rows'],
                         'stores_rows' => $data['stores_rows'],
@@ -100,6 +101,16 @@ afterEach(function () {
 });
 
 // ------------------------------------------------------------ состояния
+
+test('the panel separates early reports from receipts and warns about a partial transition day', function () {
+    coverageWarehouse(['first_date' => '2025-04-30', 'report_counts' => [
+        'report_first' => '2025-01-01', 'report_last' => '2025-04-29', 'report_days' => 119, 'report_rows' => 19027,
+        'first_check_stores' => 6, 'first_report_stores' => 10,
+    ]]);
+    $coverage = app(MartCoverage::class)->describe(true);
+    expect($coverage['sales']['first_date'])->toBe('2025-04-30')
+        ->and($coverage['retail_reports'])->toMatchArray(['first_date' => '2025-01-01', 'last_date' => '2025-04-29', 'rows' => 19027, 'days' => 119, 'first_check_stores' => 6, 'first_report_stores' => 10]);
+});
 
 test('a fresh mart reports the period and the lag', function () {
     coverageWarehouse();
@@ -358,6 +369,9 @@ test('the panel has the places the script fills in', function () {
     }
 
     $page->assertSee('Витрина пуста — данных нет, загрузите данные', false)
+        ->assertSee('id="mart-cov-reports"', false)
+        ->assertSee('Продажи по чекам')
+        ->assertSee('Продажи по отчётам розницы')
         ->assertSee('Витрина недоступна (ClickHouse не отвечает)', false)
         ->assertSee('Данные устарели: последняя продажа', false);
 });

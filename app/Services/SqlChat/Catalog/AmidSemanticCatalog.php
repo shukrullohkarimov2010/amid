@@ -35,6 +35,7 @@ final class AmidSemanticCatalog implements SemanticCatalog
             new Views\CostHistoryView, new Views\DiscountCardSalesView, new Views\CardPaymentsView,
             ...Views\MartDetailView::all(),
             ...Views\OperationsView::all(),
+            new Views\SalesHistoryView, new Views\SalesHistoryView(byProduct: true),
         ] as $view) {
             $this->views[$view->name()] = $view;
         }
@@ -73,6 +74,12 @@ final class AmidSemanticCatalog implements SemanticCatalog
             'ПРЕДСТАВЛЕНИЯ:',
         ];
         $available = $this->publishedViews();
+        if (isset($available['sales_history'])) {
+            $lines[] = 'Для выручки за период до первых чеков или пересекающий эту дату используй sales_history и укажи sales_source. Число чеков, средний чек, часы и маржа до даты начала sales недоступны. Если даты чеков покрывают лишь часть периода, не выдавай их за весь период.';
+            if (isset($available['product_sales_history'])) {
+                $lines[] = 'Для ранних продаж по товарам и категориям используй product_sales_history. Не складывай историю с sales или отчётами.';
+            }
+        }
         $columnsByView = [];
         $priority = [];
         preg_match_all('/[\p{L}_]{4,}/u', mb_strtolower($question), $words);
@@ -116,18 +123,25 @@ final class AmidSemanticCatalog implements SemanticCatalog
         return implode("\n", $lines);
     }
 
+    /** @return list<string> */
+    private function publishedTables(): array
+    {
+        try {
+            return Cache::remember('sqlchat.tables.'.Fragments::db(), 60, fn (): array => array_column($this->warehouse->readQuery('SHOW TABLES FROM '.Fragments::db()), 'name'));
+        } catch (Throwable $e) {
+            Log::warning('Не удалось проверить публикацию документов', ['error' => $e->getMessage()]);
+
+            return [];
+        }
+    }
+
     /** @return array<string, ViewSpec> */
     private function publishedViews(): array
     {
-        try {
-            $tables = Cache::remember('sqlchat.tables.'.Fragments::db(), 60, fn (): array => array_column($this->warehouse->readQuery('SHOW TABLES FROM '.Fragments::db()), 'name'));
-        } catch (Throwable $e) {
-            Log::warning('Не удалось проверить публикацию документов', ['error' => $e->getMessage()]);
-            $tables = [];
-        }
+        $tables = $this->publishedTables();
 
         return array_filter($this->views, static function (ViewSpec $view) use ($tables): bool {
-            if (! $view instanceof Views\MartDetailView && ! $view instanceof Views\OperationsView) {
+            if (! $view instanceof Views\MartDetailView && ! $view instanceof Views\OperationsView && ! $view instanceof Views\SalesHistoryView) {
                 return true;
             }
             $name = $view->sourceTable();
@@ -166,6 +180,10 @@ final class AmidSemanticCatalog implements SemanticCatalog
         $definitions = [];
         foreach (array_unique($views) as $name) {
             $view = $this->views[$name] ?? throw new UnsafeSqlException('Нет такого представления.');
+            // Документы без позиций не принадлежат ни одной категории.
+            if (in_array($name, ['checks', 'sales_history'], true) && $scope?->categories === null && in_array('sales_unitemized', $this->publishedTables(), true)) {
+                $view = $name === 'checks' ? new Views\ChecksView(true) : new Views\SalesHistoryView(includeUnitemized: true);
+            }
             $definitions[] = $view->definition($scope);
         }
 
@@ -210,6 +228,18 @@ final class AmidSemanticCatalog implements SemanticCatalog
     public function dataWindow(string $view): array
     {
         $spec = $this->views[$view] ?? null;
+        if ($spec instanceof Views\SalesHistoryView) {
+            $history = $this->dataWindow($spec->sourceTable());
+            if ($history['first_date'] === null) {
+                return $history;
+            }
+            $checks = $this->dataWindow('sales');
+            if ($checks['first_date'] !== null && $history['first_date'] < $checks['first_date']) {
+                $checks['first_date'] = $history['first_date'];
+            }
+
+            return $checks;
+        }
         $date = $spec?->sourceDateColumn();
         if ($date === null || (($spec instanceof Views\MartDetailView || $spec instanceof Views\OperationsView) && ! isset($this->publishedViews()[$view]))) {
             return ['last_date' => null, 'last_day_complete' => true, 'first_date' => null];

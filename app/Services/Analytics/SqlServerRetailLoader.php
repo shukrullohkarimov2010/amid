@@ -156,6 +156,7 @@ final class SqlServerRetailLoader
         DateTimeImmutable $today,
         ?callable $log = null,
         array $entities = [self::ENTITY_SALES, self::ENTITY_STOCK],
+        bool $preserveHistory = false,
     ): array {
         $this->log = $log ?? static function (string $message): void {};
 
@@ -201,9 +202,14 @@ final class SqlServerRetailLoader
             $tables = [];
 
             if ($withSales) {
-                $tables = [...self::SALES_TABLES, ...self::EMPTIED_TABLES];
+                $tables = $preserveHistory ? self::SALES_TABLES : [...self::SALES_TABLES, ...self::EMPTIED_TABLES];
                 $this->prepareShadows($tables);
                 [$salesStats, $salesWarnings] = $this->buildSales();
+                if ($preserveHistory) {
+                    $salesStats['preserved_rows'] = $this->preserveSales($settings, $from, $salesStats['rows']);
+                    $this->refreshUnitemized($settings, $from, $to);
+                    $tables[] = 'sales_unitemized';
+                }
                 $stats = [...$stats, ...$salesStats];
                 $warnings = [...$warnings, ...$salesWarnings];
             }
@@ -219,7 +225,7 @@ final class SqlServerRetailLoader
             $this->swap($tables);
 
             if ($withSales) {
-                $this->recordOrigin($settings, (int) $stats['rows']);
+                $this->recordOrigin($settings, (int) $stats['rows'] + ($stats['preserved_rows'] ?? 0), ! $preserveHistory);
             }
         } finally {
             $this->dropStage();
@@ -969,14 +975,108 @@ final class SqlServerRetailLoader
         $this->say('  витрина подменена');
     }
 
-    private function recordOrigin(OneCSetting $settings, int $salesRows): void
+    public function unitemizedQuery(DateTimeImmutable $from, DateTimeImmutable $to): string
+    {
+        $checks = config('one-c-exchange.sqlserver_retail.checks');
+        $headers = $this->safeTable($checks['header_table']);
+        $lines = $this->safeTable($checks['lines_table']);
+        $h = array_map($this->safeColumn(...), $checks['header_columns']);
+        $parent = $this->safeColumn($checks['lines_columns']['header']);
+        $op = "CONVERT(uniqueidentifier,h.{$h['operation']})";
+        $lit = $this->checkLiterals();
+        $offset = $this->offset();
+        $start = $from->modify("+{$offset} years")->format('Ymd');
+        $end = $to->modify('+1 day')->modify("+{$offset} years")->format('Ymd');
+
+        return "SELECT CONVERT(char(10),DATEADD(year,-{$offset},h.{$h['date']}),23) AS sale_day, DATEPART(hour,h.{$h['date']}) AS sale_hour, "
+            ."LOWER(CONVERT(varchar(36),CONVERT(uniqueidentifier,h.{$h['id']}))) AS doc, "
+            ."LOWER(CONVERT(varchar(36),CONVERT(uniqueidentifier,h.{$h['store']}))) AS store_ref, "
+            ."CASE WHEN {$op}={$lit['return']} THEN -h.{$h['amount']} ELSE h.{$h['amount']} END AS revenue "
+            ."FROM {$headers} h WHERE h.{$h['date']} >= '{$start}' AND h.{$h['date']} < '{$end}' "
+            ."AND h.{$h['posted']}=0x01 AND h.{$h['marked']}=0x00 AND {$op} IN ({$lit['sale']},{$lit['return']}) "
+            ."AND CONVERT(uniqueidentifier,h.{$h['status']}) IN ({$lit['valid']}) "
+            ."AND NOT EXISTS (SELECT 1 FROM {$lines} l WHERE h.{$h['id']}=l.{$parent})";
+    }
+
+    private function refreshUnitemized(OneCSetting $settings, DateTimeImmutable $from, DateTimeImmutable $to): void
+    {
+        $db = $this->database();
+        $table = "{$db}.sales_unitemized";
+        $day = $from->format('Y-m-d');
+        $this->clickHouse->command("CREATE TABLE IF NOT EXISTS {$table} (sale_day Date,sale_hour UInt8,doc String,store_ref String,revenue Float64) ENGINE=MergeTree ORDER BY (sale_day,doc)");
+        $this->prepareShadows(['sales_unitemized']);
+        $expected = $this->stageChunk($settings, 'sales_unitemized_new', ['sale_day', 'sale_hour', 'doc', 'store_ref', 'revenue'], $this->unitemizedQuery($from, $to), null);
+        $this->clickHouse->command("INSERT INTO {$table}_new SELECT * FROM {$table} WHERE sale_day < '{$day}'");
+        $row = $this->clickHouse->query("SELECT countIf(sale_day >= '{$day}') AS unitemized_rows, count()-uniqExact(doc) AS duplicates FROM {$table}_new")[0] ?? [];
+        $this->assertSame('чеки без товарных строк', $expected, (int) ($row['unitemized_rows'] ?? -1));
+        $this->assertSame('повторные чеки без товарных строк', 0, (int) ($row['duplicates'] ?? -1));
+    }
+
+    public function refreshDays(OneCSetting $settings, DateTimeImmutable $today, int $initialDays): int
+    {
+        $db = $this->database();
+        $state = $this->clickHouse->query("SELECT maxOrNull(date) AS latest_sale FROM {$db}.sales")[0] ?? [];
+        if (! array_key_exists('latest_sale', $state)) {
+            throw new RuntimeException('Не удалось установить дату последней продажи.');
+        }
+        if ($state['latest_sale'] === null) {
+            return $initialDays;
+        }
+        $this->verifySalesOrigin($settings);
+        $latest = new DateTimeImmutable($state['latest_sale'], $today->getTimezone());
+        if ($latest > $today) {
+            throw new RuntimeException('В витрине есть продажи из будущего. Обновление остановлено.');
+        }
+
+        return (int) $latest->diff($today)->days + max(1, (int) config('one-c.refresh_days', 2));
+    }
+
+    private function verifySalesOrigin(OneCSetting $settings): void
+    {
+        $db = $this->database();
+        $row = $this->clickHouse->query("SELECT source_base_url FROM {$db}.etl_runs ORDER BY finished_at DESC LIMIT 1")[0] ?? [];
+        if (($row['source_base_url'] ?? null) !== $this->sourceUrl($settings)) {
+            throw new RuntimeException('Не подтверждена исходная база продаж. Смешивать историю разных баз нельзя.');
+        }
+    }
+
+    private function preserveSales(OneCSetting $settings, DateTimeImmutable $from, int $freshRows): int
+    {
+        $db = $this->database();
+        $day = $from->format('Y-m-d');
+        if ($freshRows < 1) {
+            throw new RuntimeException('Свежая выгрузка чеков пуста. Предыдущие продажи сохранены.');
+        }
+        $current = $this->clickHouse->query("SELECT count() AS existing_rows, countIf(date < '{$day}') AS history_rows, "
+            ."uniqExactIf(date,date >= '{$day}' AND date NOT IN (SELECT DISTINCT date FROM {$db}.sales_new)) AS missing_days FROM {$db}.sales")[0] ?? [];
+        $this->assertSame('пропущенные дни продаж', 0, (int) ($current['missing_days'] ?? -1));
+        if ((int) $current['existing_rows'] > 0) {
+            $this->verifySalesOrigin($settings);
+        }
+        $history = (int) $current['history_rows'];
+        if ($history > 0) {
+            $this->clickHouse->command("INSERT INTO {$db}.sales_new SELECT * FROM {$db}.sales WHERE date < '{$day}' SETTINGS max_partitions_per_insert_block=0");
+        }
+        $combined = $this->clickHouse->query("SELECT count() AS combined_rows, countIf(date < '{$day}') AS history_rows FROM {$db}.sales_new")[0] ?? [];
+        $this->assertSame('исторические продажи', $history, (int) ($combined['history_rows'] ?? -1));
+        $this->assertSame('итого продажи', $history + $freshRows, (int) ($combined['combined_rows'] ?? -1));
+
+        return $history;
+    }
+
+    private function sourceUrl(OneCSetting $settings): string
+    {
+        return sprintf('%s://%s:%d/%s', $settings->sqlDriver(), $settings->mysql_host, $settings->sqlPort(), $settings->mysql_database);
+    }
+
+    private function recordOrigin(OneCSetting $settings, int $salesRows, bool $full): void
     {
         $this->clickHouse->insert('etl_runs', [[
             'finished_at' => now()->format('Y-m-d H:i:s'),
-            'source_base_url' => sprintf('%s://%s:%d/%s', $settings->sqlDriver(), $settings->mysql_host, $settings->sqlPort(), $settings->mysql_database),
+            'source_base_url' => $this->sourceUrl($settings),
             'source_odata_url' => '',
             'sales_rows' => $salesRows,
-            'full_reload' => 1,
+            'full_reload' => (int) $full,
         ]]);
     }
 
