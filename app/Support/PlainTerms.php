@@ -42,6 +42,8 @@ final class PlainTerms
     public static function condition(string $column, string $op, string $value, string $language = 'ru'): string
     {
         $op = mb_strtolower(trim($op));
+        // «NULL (только магазины, без складов)»: пояснение модели в скобках не мешает узнать условие.
+        $value = (string) preg_replace('/^\s*NULL\s*\(.*\)\s*$/isu', 'NULL', $value);
         $plain = mb_strtolower(trim($column.' '.$op.' '.$value));
 
         if (isset(self::CONDITIONS[$plain])) {

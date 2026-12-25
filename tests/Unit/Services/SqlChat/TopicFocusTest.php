@@ -11,6 +11,7 @@ use App\Services\SqlChat\SqlClauses;
 use App\Services\SqlChat\SqlWidgetBuilder;
 use App\Services\SqlChat\TopicCheck;
 use App\Services\SqlChat\TopicColumns;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -67,6 +68,34 @@ class TopicFocusTest extends TestCase
         $this->assertFalse(TopicCheck::answers('какие категории упали', 'Ниже приведено сравнение двух месяцев.', $result, $meanings));
         $this->assertFalse(TopicCheck::answers('сколько продали колы', 'Ниже приведены продажи колы.', $result, $meanings));
         $this->assertTrue(TopicCheck::answers('сколько продали колы', 'Таких продаж нет.', $result, $meanings));
+    }
+
+    #[DataProvider('talkWithTheCheck')]
+    public function test_the_reader_never_sees_the_model_arguing_with_the_number_check(string $written, string $shown): void
+    {
+        $this->assertSame($shown, TopicCheck::withoutPreamble($written));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function talkWithTheCheck(): array
+    {
+        return [
+            'в начале ответа' => [
+                "Перепроверил: все шесть перечисленных чисел есть в таблице, и это не мои подсчёты. Поэтому оставляю их без изменений.\n\nОт поставщиков пришло 8 395 767 шт.",
+                'От поставщиков пришло 8 395 767 шт.',
+            ],
+            'в середине ответа' => [
+                "От поставщиков пришло 8 395 767 шт.\n\nЯ сверил указанные вами числа с таблицей: все шесть стоят в колонках, поэтому оставляю их.\n\nСо складов — 2 765 908 шт.",
+                "От поставщиков пришло 8 395 767 шт.\n\nСо складов — 2 765 908 шт.",
+            ],
+            'обычный ответ не меняется' => [
+                'Проверить стоит Амид-13: там 1 055 товаров. Поэтому начните с этого магазина.',
+                'Проверить стоит Амид-13: там 1 055 товаров. Поэтому начните с этого магазина.',
+            ],
+            'кроме спора ничего нет — текст остаётся' => ['Перепроверил: число есть в таблице.', 'Перепроверил: число есть в таблице.'],
+        ];
     }
 
     public function test_advice_is_offered_only_for_problem_or_action_questions(): void

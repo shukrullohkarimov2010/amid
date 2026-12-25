@@ -46,8 +46,10 @@ PROMPT;
 
     /**
      * Замечание к выполненному запросу или null, если он отвечает на вопрос (или проверить не удалось).
+     *
+     * @param  list<string>  $sources  описания представлений, из которых считал запрос
      */
-    public function complaint(SqlPlanRequest $request, SqlPlan $plan, string $sql, SqlResult $result, ?int $totalRows): ?string
+    public function complaint(SqlPlanRequest $request, SqlPlan $plan, string $sql, SqlResult $result, ?int $totalRows, array $sources = []): ?string
     {
         if (! config('chat.sql.review', true)) {
             return null;
@@ -57,7 +59,7 @@ PROMPT;
             $response = $this->llm->chat(
                 [
                     ['role' => 'system', 'content' => self::RULES],
-                    ['role' => 'user', 'content' => $this->caseText($request, $plan, $sql, $result, $totalRows)],
+                    ['role' => 'user', 'content' => $this->caseText($request, $plan, $sql, $result, $totalRows, $sources)],
                 ],
                 [],
                 ['max_tokens' => (int) config('chat.sql.review_tokens', 800)],
@@ -83,7 +85,10 @@ PROMPT;
         return $problem === '' ? null : mb_substr($problem, 0, 600);
     }
 
-    private function caseText(SqlPlanRequest $request, SqlPlan $plan, string $sql, SqlResult $result, ?int $totalRows): string
+    /**
+     * @param  list<string>  $sources
+     */
+    private function caseText(SqlPlanRequest $request, SqlPlan $plan, string $sql, SqlResult $result, ?int $totalRows, array $sources): string
     {
         $earlier = array_values(array_filter(array_map(
             static fn (array $turn): string => (string) ($turn['question'] ?? ''),
@@ -97,6 +102,7 @@ PROMPT;
             $earlier === [] ? null : "ПРЕДЫДУЩИЕ ВОПРОСЫ:\n".implode("\n", $earlier),
             "ВОПРОС:\n".$request->question,
             $this->groups($request->question),
+            $sources === [] ? null : "ОПИСАНИЕ ДАННЫХ (задано приложением, не оспаривай; чего по нему в данных нет, не требуй):\n".implode("\n", $sources),
             'КАК ПОНЯТ: '.$plan->interpretation,
             $plan->assumptions === [] ? null : 'ДОПУЩЕНИЯ: '.implode('; ', $plan->assumptions),
             "ЗАПРОС:\n".$sql,

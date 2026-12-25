@@ -489,7 +489,7 @@ final class SqlRunLoopMechanismsTest extends TestCase
         $run = $this->answer('Сколько продали сыра в ноябре?', new ScriptedLlm([$this->reply($sql)]), new FakeSqlExecutor([$this->revenue(), $composition]), ['сыр']);
 
         $this->assertCount(1, $run->notes);
-        $this->assertStringContainsString('45 товаров из 2 категорий: «Сыры твёрдые» (40), «Чипсы сырные» (5)', $run->notes[0]);
+        $this->assertStringContainsString('товаров: 45, категорий: 2 — «Сыры твёрдые» (40), «Чипсы сырные» (5)', $run->notes[0]);
     }
 
     public function test_the_composition_probe_is_silent_for_exact_categories(): void

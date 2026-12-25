@@ -319,6 +319,7 @@ final class ClickHouseSqlValidator implements SqlValidator
         $level = 0;
         $group = [];
         $aggregateQuantity = false;
+        $aggregated = [];
         $selectsUnit = false;
         $insideGroup = false;
         $aggregates = [];
@@ -345,6 +346,9 @@ final class ClickHouseSqlValidator implements SqlValidator
             $field = str_contains($word, '.') ? explode('.', $word, 2)[1] : $word;
             if (in_array($field, ['quantity', 'quantity_real', 'available_real', 'reserved', 'daily_sales'], true) && in_array(true, $aggregates, true)) {
                 $aggregateQuantity = true;
+            }
+            if (in_array(true, $aggregates, true)) {
+                $aggregated[$field] = true;
             }
             if ($field === 'unit' && $from === null) {
                 $selectsUnit = true;
@@ -379,7 +383,8 @@ final class ClickHouseSqlValidator implements SqlValidator
         $groupFields = array_map(static fn (string $token): string => substr($token, (int) strrpos('.'.$token, '.')), $group);
         // У одного товара одна единица: группа по товару с его единицей в SELECT кг и штуки не смешивает.
         $perItem = $selectsUnit && array_intersect(['sku', 'product_name'], $groupFields) !== [];
-        if ($aggregateQuantity && ! $perItem && ! in_array('unit', $groupFields, true)) {
+        $unitsApart = $perItem || in_array('unit', $groupFields, true);
+        if ($aggregateQuantity && ! $unitsApart) {
             throw new UnsafeSqlException('Не смешивай кг и штуки. Используй GROUP BY unit или раздельные колонки _pcs и _kg.');
         }
         if ($from === null) {
@@ -501,6 +506,15 @@ final class ClickHouseSqlValidator implements SqlValidator
             }
             $byAlias[$source['alias']] = $source;
         }
+        // Остальные количества без единицы («заказано», «пришло») каталог помечает сам: их суммы тоже нельзя складывать вперемешку.
+        foreach ($unitsApart ? [] : array_filter(array_column($sources, 'view')) as $view) {
+            foreach (array_intersect($this->catalog->columnsOf($view), array_keys($aggregated)) as $field) {
+                if ($this->catalog->measureInfo($view, $field)['mixed_units'] ?? false) {
+                    throw new UnsafeSqlException("Не смешивай кг и штуки: в {$field} у одних товаров штуки, у других килограммы. Используй GROUP BY unit или раздельные колонки _pcs и _kg.");
+                }
+            }
+        }
+
         $available = array_values(array_unique(array_merge(...array_map(static fn (array $source): array => $source['cols'], $sources))));
         $single = count($sources) === 1 ? $sources[0] : null;
 

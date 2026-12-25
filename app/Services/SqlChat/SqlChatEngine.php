@@ -412,9 +412,13 @@ final class SqlChatEngine
 
         // Закрытые разделы: модель пишет обычный запрос, а отказ объясняет код — так вместо остатков не подставят продажи.
         if (! ViewAccess::allows($user, ViewAccess::WAREHOUSE_VIEWS)) {
-            $notes[] = 'нет права на остатки, списания и перемещения: если вопрос о них, всё равно пиши запрос к stock, stock_coverage, writeoffs или transfers — приложение само объяснит отказ, не подменяй их продажами';
+            $notes[] = 'нет права на остатки, движения, списания, перемещения и пересчёты: если вопрос о них, всё равно пиши запрос к stock, stock_coverage, writeoffs, transfers, recounts или stock_movements — приложение само объяснит отказ, не подменяй их продажами';
         } elseif (($stock = ViewAccess::scope($user, ViewAccess::WAREHOUSE_VIEWS, $scope))->categories !== $scope->categories) {
-            $notes[] = 'остатки, списания и перемещения видны только по категориям: '.$this->listed($stock->categories);
+            $notes[] = 'остатки, движения, списания, перемещения и пересчёты видны только по категориям: '.$this->listed($stock->categories);
+        }
+
+        if (! ViewAccess::allows($user, ViewAccess::ADMIN_VIEWS)) {
+            $notes[] = 'нет доступа к ledger: если спрашивают именно о бухгалтерии, проводках или оплате труда, всё равно пиши запрос к ledger — приложение объяснит отказ; обычные вопросы о выручке, марже и закупках — по sales и purchases';
         }
 
         if (! ViewAccess::allows($user, ['products'])) {
@@ -561,13 +565,16 @@ final class SqlChatEngine
     private function suggestions(SqlPlan $plan, SqlQuestion $question): array
     {
         $seen = array_map(static fn (string $text): string => mb_strtolower(trim($text)), [...$question->askedBefore, $question->text]);
-        // Вопрос об остатках не предлагается тому, у кого этот раздел закрыт: нажатие кончилось бы отказом.
-        $noStock = ! ViewAccess::allows($question->user, ViewAccess::WAREHOUSE_VIEWS);
+        // Вопрос о закрытом разделе не предлагается: нажатие кончилось бы отказом.
+        $closed = implode('|', array_filter([
+            ViewAccess::allows($question->user, ViewAccess::WAREHOUSE_VIEWS) ? null : 'остат|запас|списан|перемещ|не хватает|залеж|склад|движени|пересч[её]т|инвентаризац|недостач|излиш|оприход',
+            ViewAccess::allows($question->user, ViewAccess::ADMIN_VIEWS) ? null : 'бухгалтер|проводк',
+        ]));
 
         return array_values(array_filter(
             $plan->followups,
             static fn (string $text): bool => mb_strlen($text) <= 200 && ! in_array(mb_strtolower(trim($text)), $seen, true)
-                && ! ($noStock && preg_match('/остат|запас|списан|перемещ|не хватает|залеж|склад/iu', $text) === 1),
+                && ! ($closed !== '' && preg_match('/'.$closed.'/iu', $text) === 1),
         ));
     }
 }

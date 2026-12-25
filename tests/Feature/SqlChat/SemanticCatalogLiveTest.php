@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Services\Authorization\AccessScope;
 use App\Services\Data\ClickHouseHealthCheck;
 use App\Services\Data\ClickHouseService;
+use App\Services\SqlChat\Catalog\Views\StockMovementsView;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\Contracts\SqlExecutor;
 use App\Services\SqlChat\Contracts\SqlResult;
@@ -51,7 +52,8 @@ it('compiles every view and returns its columns', function (string $view): void 
 })->with([
     'sales', 'checks', 'stock', 'stock_coverage', 'products', 'stores', 'purchases', 'supplier_receipts', 'supplier_settlements',
     'supplier_payments', 'supplier_returns', 'suppliers', 'supplier_contracts', 'customer_returns', 'writeoffs', 'transfers',
-    'price_history', 'cost_history', 'discount_card_sales', 'card_payments',
+    'price_history', 'cost_history', 'discount_card_sales', 'card_payments', 'supplier_orders', 'supplier_items', 'store_supplies', 'recounts',
+    'inventory_counts', 'stock_surpluses', 'pending_differences', 'stock_movements', 'cash_shifts', 'customer_settlements', 'ledger',
 ]);
 
 it('never calls the money roubles', function (): void {
@@ -177,6 +179,16 @@ it('matches purchases, receipts, returns and payments with the raw tables', func
         'discount_card_sales' => ['SELECT round(sum(amount), 2) AS total FROM discount_card_sales WHERE '.SQLCHAT_NOVEMBER, 'SELECT round(sum(amount), 2) FROM analytics.discount_card_sales WHERE '.SQLCHAT_NOVEMBER],
         'transfers' => ['SELECT round(sum(amount), 2) AS total FROM transfers WHERE '.SQLCHAT_NOVEMBER, 'SELECT round(sum(amount), 2) FROM analytics.transfers WHERE '.SQLCHAT_NOVEMBER],
         'writeoffs' => ['SELECT round(sum(amount), 2) AS total FROM writeoffs WHERE '.SQLCHAT_NOVEMBER, 'SELECT round(sum(amount), 2) FROM analytics.writeoffs WHERE '.SQLCHAT_NOVEMBER],
+        'stock_surpluses' => ['SELECT round(sum(amount), 2) AS total FROM stock_surpluses WHERE '.SQLCHAT_NOVEMBER, 'SELECT round(sum(amount), 2) FROM analytics.stock_surpluses WHERE '.SQLCHAT_NOVEMBER],
+        'store_supplies' => ['SELECT round(sum(amount), 2) AS total FROM store_supplies WHERE is_from_supplier = 1 AND '.SQLCHAT_NOVEMBER, 'SELECT round(sum(amount), 2) FROM analytics.delivery_cost WHERE '.SQLCHAT_NOVEMBER],
+        'recounts' => ['SELECT round(sum(shortage_amount) - sum(surplus_amount), 2) AS total FROM recounts WHERE '.SQLCHAT_NOVEMBER, 'SELECT round(sum(amount_book) - sum(amount_fact), 2) FROM analytics.recounts WHERE '.SQLCHAT_NOVEMBER],
+        'inventory_counts' => ['SELECT round(sum(amount_diff), 2) AS total FROM inventory_counts WHERE '.SQLCHAT_NOVEMBER, 'SELECT round(sum(amount_fact) - sum(amount_book), 2) FROM analytics.inventory_counts WHERE '.SQLCHAT_NOVEMBER],
+        'customer_settlements' => ['SELECT round(sum(charged) + sum(paid), 2) AS total FROM customer_settlements WHERE '.SQLCHAT_NOVEMBER, 'SELECT round(sum(amount), 2) FROM analytics.customer_settlements WHERE '.SQLCHAT_NOVEMBER],
+        'supplier_orders' => ['SELECT round(sum(ordered_pcs) + sum(ordered_kg), 2) AS total FROM supplier_orders WHERE '.SQLCHAT_NOVEMBER, "SELECT round(sumIf(quantity, movement = 'Приход'), 2) FROM analytics.supplier_orders WHERE ".SQLCHAT_NOVEMBER],
+        'supplier_items' => ['SELECT round(sum(last_price), 2) AS total FROM supplier_items', 'SELECT round(sum(price), 2) FROM analytics.supplier_items'],
+        'stock_movements' => ['SELECT round(sum(issued_pcs) + sum(issued_kg), 1) AS total FROM stock_movements WHERE '.SQLCHAT_NOVEMBER, 'SELECT round(sum(issued), 1) FROM analytics.stock_movements WHERE '.SQLCHAT_NOVEMBER],
+        'pending_differences' => ['SELECT round(sum(quantity_pcs) + sum(quantity_kg), 1) AS total FROM pending_differences', "SELECT round(sum(if(movement = 'Приход', to_acts, -to_acts)), 1) FROM analytics.pending_surplus_shortage"],
+        'ledger' => ['SELECT round(sum(amount), 2) AS total FROM ledger WHERE '.SQLCHAT_NOVEMBER, 'SELECT round(sum(amount), 2) FROM analytics.ledger WHERE '.SQLCHAT_NOVEMBER],
     ];
 
     foreach ($pairs as $name => [$viewSql, $rawSql]) {
@@ -196,6 +208,37 @@ it('keeps the transfers direction and the write-off reasons', function (): void 
 
     expect(array_sum(array_column($pairs->rows, 'total')))->toEqualWithDelta($raw, 0.01)
         ->and(array_column($reasons->rows, 'total', 'operation'))->toEqualWithDelta(array_column($rawReasons, 'total', 'operation'), 0.01);
+});
+
+it('counts a cash shift once although the source keeps a twin with number zero', function (): void {
+    $row = sqlChatRow('SELECT count() AS shifts, countIf(shift_number = 0) AS twins, countIf(shift_hours IS NULL) AS unknown_hours FROM cash_shifts');
+
+    expect((float) $row['shifts'])->toBe(sqlChatRaw('SELECT countIf(shift_number > 0) FROM analytics.cash_shifts'))
+        ->and((int) $row['twins'])->toBe(0)->and((int) $row['unknown_hours'])->toBe(0);
+});
+
+it('names the movement kinds as the known tables confirm them', function (): void {
+    // Закупки сверяются по магазинам: склады принимают товар другими документами.
+    $kinds = sqlChatResult('SELECT document_kind, round(sumIf(received_pcs + received_kg, store_number IS NOT NULL), 1) AS came, round(sum(issued_pcs) + sum(issued_kg), 1) AS went FROM stock_movements WHERE '.SQLCHAT_NOVEMBER.' GROUP BY document_kind')->rows;
+    $went = array_column($kinds, 'went', 'document_kind');
+    $came = array_column($kinds, 'came', 'document_kind');
+
+    expect((float) $went['продажа'])->toEqualWithDelta(sqlChatRaw('SELECT sum(quantity) FROM analytics.sales WHERE '.SQLCHAT_NOVEMBER), 0.03 * (float) $went['продажа'])
+        ->and((float) $came['поступление от поставщика'])->toEqualWithDelta(sqlChatRaw("SELECT sum(quantity) FROM analytics.purchases WHERE startsWith(warehouse, 'Магазин') AND ".SQLCHAT_NOVEMBER), 0.03 * (float) $came['поступление от поставщика'])
+        ->and((float) $went['списание'])->toEqualWithDelta(sqlChatRaw('SELECT sum(quantity) FROM analytics.writeoffs WHERE '.SQLCHAT_NOVEMBER), 0.03 * (float) $went['списание'])
+        ->and((float) $came['внутри магазина'])->toBeGreaterThan(0.0)->toBeLessThanOrEqual((float) $went['внутри магазина'] + 0.5)
+        ->and(array_diff(array_column($kinds, 'document_kind'), StockMovementsView::kinds()))->toBe([]);
+});
+
+it('takes the ledger expenses once and joins an account written in two ways', function (): void {
+    $row = sqlChatRow('SELECT round(sum(expense_net), 2) AS spent, round(sum(revenue_net), 2) AS sold FROM ledger');
+    $names = sqlChatResult('SELECT debit_account, uniqExact(debit_name) AS names_total FROM ledger GROUP BY debit_account HAVING names_total > 1');
+    // Независимый счёт: весь дебет расходных счетов минус то, что ушло с них не на закрытие месяца (счёт 90).
+    $spent = sqlChatRaw("SELECT round(sumIf(amount, match(debit_account, '^(44|26)')) - sumIf(amount, match(credit_account, '^(44|26)') AND NOT match(debit_account, '^90')), 2) FROM analytics.ledger");
+
+    expect((float) $row['spent'])->toEqualWithDelta($spent, 0.01)->and($spent)->toBeGreaterThan(0.0)
+        ->and((float) $row['sold'])->toEqualWithDelta(sqlChatRaw("SELECT round(sumIf(amount, startsWith(credit_account, '90.01')) - sumIf(amount, startsWith(debit_account, '90.01')), 2) FROM analytics.ledger"), 0.01)
+        ->and($names->rows)->toBe([]);
 });
 
 it('drops price placeholders and flags the price lists shops sell by', function (): void {

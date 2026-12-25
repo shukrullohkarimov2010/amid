@@ -204,7 +204,7 @@ final class FilterProbes
         $list = implode(', ', array_map(static fn (array $row): string => '«'.$row['probe_category'].'» ('.(int) $row['probe_products'].')', $shown));
         $rest = $categories - count($shown);
 
-        return __('Отбор по названию захватил :products товаров из :categories категорий: :list:rest.', [
+        return __('По названию отобрано товаров: :products, категорий: :categories — :list:rest.', [
             'products' => $products,
             'categories' => $categories,
             'list' => $list,

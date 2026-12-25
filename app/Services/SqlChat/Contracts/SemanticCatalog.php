@@ -69,9 +69,9 @@ interface SemanticCatalog
     /**
      * Последний загруженный день данных по представлению (YYYY-MM-DD) и признак, что этот день неполный.
      *
-     * `first_date` (необязательный): первый загруженный день; раньше него данных нет.
+     * `first_date` (необязательный): первый загруженный день; раньше него данных нет. `loaded` = false: таблицы в витрине ещё нет.
      *
-     * @return array{last_date: string|null, last_day_complete: bool, first_date?: string|null}
+     * @return array{last_date: string|null, last_day_complete: bool, first_date?: string|null, loaded?: bool}
      */
     public function dataWindow(string $view): array;
 

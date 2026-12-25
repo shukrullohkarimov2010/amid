@@ -40,6 +40,9 @@ final class CommonDefectsTest extends TestCase
         $this->assertNull(AbsentTopics::find('сколько чеков было вчера'));
         $this->assertNull(AbsentTopics::find('какие товары лежат без покупки'));
         $this->assertNull(AbsentTopics::find('выручка на одного сотрудника'));
+        // Кассовые смены и общая сумма оплаты труда в данных есть, а отдельных людей нет.
+        $this->assertNull(AbsentTopics::find('сколько кассовых смен было в ноябре'));
+        $this->assertNull(AbsentTopics::find('сколько начислили зарплаты сотрудникам в октябре'));
         $this->assertNull(AbsentTopics::find('сколько покупателей было в ноябре'));
     }
 

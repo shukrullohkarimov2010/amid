@@ -14,8 +14,9 @@ use Illuminate\Support\Facades\Auth;
  * Что открыто роли в SQL-чате. Каждое представление относится к разделу на странице «Роли и права», а раздел задаёт
  * и само право, и категории, выбранные для него.
  *
- * Остатки, списания и перемещения — «Остатки и склады»; справочник товаров сам по себе — «Номенклатура»; остальное —
- * «Аналитика продаж». Справочники товаров и магазинов рядом с другими данными отдельного права не требуют.
+ * Остатки, движения, списания, перемещения и пересчёты — «Остатки и склады»; справочник товаров сам по себе —
+ * «Номенклатура»; остальное — «Аналитика продаж». Справочники товаров и магазинов рядом с другими данными отдельного
+ * права не требуют. Бухгалтерские проводки ни к одному разделу не относятся: их видит только администратор.
  */
 final class ViewAccess
 {
@@ -25,7 +26,15 @@ final class ViewAccess
 
     public const WAREHOUSE = 'module.warehouse';
 
-    public const WAREHOUSE_VIEWS = ['stock', 'stock_coverage', 'writeoffs', 'transfers'];
+    public const WAREHOUSE_VIEWS = [
+        'stock', 'stock_coverage', 'writeoffs', 'transfers', 'stock_movements', 'recounts', 'inventory_counts', 'stock_surpluses', 'pending_differences',
+    ];
+
+    /** Закупки и перемещения одной таблицей: нужны оба права. */
+    private const MIXED_VIEWS = ['store_supplies'];
+
+    /** Оплата труда и расчёты с владельцами: права для них на странице ролей нет, поэтому открыты только администратору. */
+    public const ADMIN_VIEWS = ['ledger'];
 
     private const DICTIONARY_VIEWS = ['products', 'stores'];
 
@@ -65,10 +74,11 @@ final class ViewAccess
             return in_array('products', $views, true) ? [self::NOMENCLATURE] : [];
         }
 
-        return array_values(array_unique(array_map(
-            static fn (string $view): string => in_array($view, self::WAREHOUSE_VIEWS, true) ? self::WAREHOUSE : self::ANALYTICS,
-            $facts,
-        )));
+        return array_values(array_unique(array_merge(...array_values(array_map(static fn (string $view): array => match (true) {
+            in_array($view, self::MIXED_VIEWS, true) => [self::ANALYTICS, self::WAREHOUSE],
+            in_array($view, self::WAREHOUSE_VIEWS, true) => [self::WAREHOUSE],
+            default => [self::ANALYTICS],
+        }, $facts)))));
     }
 
     /**
@@ -78,6 +88,10 @@ final class ViewAccess
     {
         if ($user === null || $user->hasRole('admin')) {
             return true;
+        }
+
+        if (array_intersect($views, self::ADMIN_VIEWS) !== []) {
+            return false;
         }
 
         foreach (self::permissionsFor($views) as $permission) {
@@ -105,6 +119,10 @@ final class ViewAccess
 
         if (! self::hasAnyData($user)) {
             throw SqlAccessDeniedException::noAnalytics();
+        }
+
+        if (array_intersect($views, self::ADMIN_VIEWS) !== []) {
+            throw SqlAccessDeniedException::adminOnly();
         }
 
         if (! $forAnswer && array_diff($views, self::DICTIONARY_VIEWS) === []) {

@@ -43,7 +43,8 @@ it('puts the role limits inside every definition and fails closed', function ():
     $catalog = app(SemanticCatalog::class);
     $scope = new AccessScope(['Молоко'], ['Магазин Амид- 5 (19 мкр.)']);
 
-    foreach (['sales', 'checks', 'stock', 'stock_coverage', 'purchases', 'supplier_receipts', 'supplier_returns', 'customer_returns', 'writeoffs', 'cost_history'] as $view) {
+    foreach (['sales', 'checks', 'stock', 'stock_coverage', 'purchases', 'supplier_receipts', 'supplier_returns', 'customer_returns', 'writeoffs', 'cost_history',
+        'supplier_orders', 'supplier_items', 'store_supplies', 'recounts', 'inventory_counts', 'stock_surpluses', 'pending_differences', 'stock_movements'] as $view) {
         $sql = $catalog->withClause([$view], $scope);
 
         expect($sql)->toContain("t.category IN ('Молоко')", "t.warehouse IN ('Магазин Амид- 5 (19 мкр.)')");
@@ -57,15 +58,18 @@ it('puts the role limits inside every definition and fails closed', function ():
         ->and($catalog->withClause(['sales'], null))->toContain('WHERE 1)');
 
     // Без категорий и без магазинов в данных они закрыты при соответствующем ограничении.
-    foreach (['supplier_settlements', 'supplier_payments', 'suppliers', 'supplier_contracts', 'card_payments'] as $view) {
+    foreach (['supplier_settlements', 'supplier_payments', 'suppliers', 'supplier_contracts', 'card_payments', 'cash_shifts', 'customer_settlements', 'ledger'] as $view) {
         expect(fn () => $catalog->withClause([$view], new AccessScope(categories: ['Молоко'])))->toThrow(SqlAccessDeniedException::class);
     }
 
-    foreach (['supplier_payments', 'suppliers', 'supplier_contracts', 'discount_card_sales'] as $view) {
+    foreach (['supplier_payments', 'suppliers', 'supplier_contracts', 'discount_card_sales', 'ledger'] as $view) {
         expect(fn () => $catalog->withClause([$view], new AccessScope(stores: ['Магазин'])))->toThrow(SqlAccessDeniedException::class);
     }
 
-    expect($catalog->withClause(['supplier_settlements'], new AccessScope(stores: ['Магазин'])))->toContain("t.warehouse IN ('Магазин')");
+    expect($catalog->withClause(['supplier_settlements'], new AccessScope(stores: ['Магазин'])))->toContain("t.warehouse IN ('Магазин')")
+        ->and($catalog->withClause(['cash_shifts'], new AccessScope(stores: ['Магазин'])))->toContain("t.warehouse IN ('Магазин')")
+        // Чужой магазин-отправитель закрыт, как и в перемещениях; у поставки от поставщика отправителя нет.
+        ->and($catalog->withClause(['store_supplies'], new AccessScope(stores: ['Магазин'])))->toContain("(t.source_warehouse = '' OR t.source_warehouse IN ('Магазин'))");
 });
 
 it('escapes the allowed values so a name cannot break out of the definition', function (): void {
@@ -111,7 +115,7 @@ it('adds short caveats without numbers for the columns that need them', function
 it('fits the prompt into the model budget and states the rules', function (): void {
     $text = app(SemanticCatalog::class)->promptText();
 
-    expect(mb_strlen($text))->toBeLessThan(29000)
+    expect(mb_strlen($text))->toBeLessThan(41000)
         ->and($text)->toContain('сомони', "date >= '2026-11-01' AND date < '2026-12-01'", 'cost_known = 0', 'quantity_pcs', 'GROUP BY unit', 'store_number = 5', 'is_virtual_layer', 'debt_delta')
         ->and($text)->not->toContain('₽');
 });

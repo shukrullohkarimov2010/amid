@@ -102,7 +102,7 @@ it('computes the full category count before limiting the list of category names'
     $query = app(SqlValidator::class)->validate($sql);
     $categories = runWarehouseChat("SELECT uniqExact(category) AS n FROM products WHERE {$where}")->rows[0]['n'];
     $notes = app(FilterProbes::class)->notes($plan, $query, runWarehouseChat($sql), null, 'ru');
-    expect(implode(' ', $notes))->toContain("из {$categories} категорий");
+    expect(implode(' ', $notes))->toContain("категорий: {$categories} — ");
 });
 
 it('keeps the cost caveat scoped to the period and store', function (): void {
@@ -124,6 +124,8 @@ it('reads all declared columns of each chat view', function (string $view): void
     'sales', 'checks', 'stock', 'stock_coverage', 'purchases', 'supplier_receipts', 'supplier_settlements',
     'supplier_payments', 'supplier_returns', 'suppliers', 'supplier_contracts', 'customer_returns',
     'writeoffs', 'transfers', 'price_history', 'cost_history', 'products', 'stores', 'discount_card_sales', 'card_payments',
+    'supplier_orders', 'supplier_items', 'store_supplies', 'recounts',
+    'inventory_counts', 'stock_surpluses', 'pending_differences', 'stock_movements', 'cash_shifts', 'customer_settlements', 'ledger',
 ]);
 
 it('reconciles amounts with the original source without multiplying rows', function (string $view, string $field, string $raw): void {

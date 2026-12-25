@@ -770,7 +770,10 @@ final class SqlRunLoop
 
                         if (! $final && $accepted === null && $this->answerReview !== null) {
                             yield ['id' => 'fetch', 'title' => 'Сверяю результат с вопросом', 'status' => 'running'];
-                            $complaint = $this->answerReview->complaint($request, $plan, $validated->sql, $result, $run->totalRows);
+                            $complaint = $this->answerReview->complaint($request, $plan, $validated->sql, $result, $run->totalRows, array_map(
+                                fn (string $view): string => $view.' — '.$this->catalog->viewDescription($view),
+                                $validated->views,
+                            ));
                             yield ['id' => 'fetch', 'title' => 'Результат сверен', 'status' => 'done'];
                         }
 

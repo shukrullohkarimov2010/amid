@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\SqlChat\Catalog;
 
+use App\Exceptions\DataSourceUnavailableException;
 use App\Services\Authorization\AccessScope;
 use App\Services\Data\ClickHouseService;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
@@ -18,7 +19,7 @@ final class AmidSemanticCatalog implements SemanticCatalog
     /** @var array<string, ViewSpec> */
     private array $views = [];
 
-    /** @var array<string,array{last_date:string|null,last_day_complete:bool,first_date:string|null}> */
+    /** @var array<string,array{last_date:string|null,last_day_complete:bool,first_date:string|null,loaded?:bool}> */
     private array $windows = [];
 
     /** @var list<string>|null */
@@ -33,6 +34,9 @@ final class AmidSemanticCatalog implements SemanticCatalog
             new Views\SuppliersView, new Views\SupplierContractsView, new Views\CustomerReturnsView,
             new Views\WriteoffsView, new Views\TransfersView, new Views\PriceHistoryView,
             new Views\CostHistoryView, new Views\DiscountCardSalesView, new Views\CardPaymentsView,
+            new Views\SupplierOrdersView, new Views\SupplierItemsView, new Views\StoreSuppliesView, new Views\RecountsView,
+            new Views\InventoryCountsView, new Views\StockSurplusesView, new Views\PendingDifferencesView, new Views\StockMovementsView,
+            new Views\CashShiftsView, new Views\CustomerSettlementsView, new Views\LedgerView,
         ] as $view) {
             $this->views[$view->name()] = $view;
         }
@@ -54,10 +58,10 @@ final class AmidSemanticCatalog implements SemanticCatalog
             '3. Неполный день: day_complete = 0 — последний день данных загружен частично, его итоги занижены; не сравнивай его с полными днями.',
             '4. Магазин: «магазин 5» пишется store_number = 5; склады (РЦС1, Центральный склад) — не магазины (store_number IS NULL).',
             '5. Остатки: настоящий остаток — колонки *_real; is_virtual_layer = 1 — условный слой 1С под собственное производство, это не товар.',
-            '6. Продажи — это состоявшиеся чеки; возвраты покупателей — только customer_returns. Закупки (purchases) и поступления по накладным (supplier_receipts) — разные источники, не смешивай.',
+            '6. Продажи — это состоявшиеся чеки; возвраты покупателей — только customer_returns. Закупки (purchases) и поступления по накладным (supplier_receipts) — разные источники, не смешивай. Общий вопрос о выручке, марже, закупках — sales и purchases, а не ledger, customer_settlements или store_supplies.',
             '7. Долг перед поставщиком: остатка на дату в данных нет, есть только начислено и погашено за период (supplier_settlements: accrued, repaid, debt_delta). Поставщика ищи по supplier_family или positionCaseInsensitiveUTF8(supplier, \'часть имени\') > 0.',
             '8. Нет строк — не значит «нет данных»: проверяй окно данных и отбор; не придумывай значения.',
-            '10. Час продажи — колонка hour (0–23, местное время чека) в sales и checks; минут нет. «Утром» — 6–11, «днём» — 12–17, «вечером» — 18–23, «ночью» — 0–5: взятые часы называй в assumptions. «По часам», «пиковые часы» — GROUP BY hour ORDER BY hour; обычный день по часам — сумма за час, делённая на uniqExact(date). Канала продаж, типа оплаты и смены в продажах нет; платежи по картам и продажи по дисконтным картам — представления card_payments и discount_card_sales.',
+            '10. Час продажи — колонка hour (0–23, местное время чека) в sales и checks; минут нет. «Утром» — 6–11, «днём» — 12–17, «вечером» — 18–23, «ночью» — 0–5: взятые часы называй в assumptions. «По часам», «пиковые часы» — GROUP BY hour ORDER BY hour; обычный день по часам — сумма за час, делённая на uniqExact(date). Канала продаж, типа оплаты и смены в продажах нет; платежи по картам и продажи по дисконтным картам — представления card_payments и discount_card_sales, сами кассовые смены — cash_shifts.',
             '11. «Что покупают вместе с X»: sales с sales не соединяй — отбери чеки с X подзапросом document_id IN (SELECT document_id FROM sales WHERE …), считай остальные товары uniqExact(document_id), сам X и категорию «Пакет Майка» исключи и назови это. Период не назван — последний полный месяц, назови его.',
             '12. Сравнение двух периодов («почему изменилась», «что выросло и упало»): подзапросы не соединяй — sumIf по датам каждого периода в одном SELECT, ORDER BY abs(after - before) DESC; общий итог — sum(…) OVER ().',
             '13. Итог по списку сам не складывай и не пиши a + b + c: приложение добавит его.',
@@ -169,7 +173,17 @@ final class AmidSemanticCatalog implements SemanticCatalog
 
         if (! isset($this->windows[$table])) {
             $complete = $spec->sourceTable() === 'sales' ? 'last_date <= '.Fragments::completeThroughSales() : '1';
-            $row = $this->warehouse->readQuery("SELECT maxOrNull(toDate({$date})) AS last_date, minOrNull(toDate({$date})) AS first_date, {$complete} AS complete FROM {$table}")[0] ?? [];
+
+            try {
+                $row = $this->warehouse->readQuery("SELECT maxOrNull(toDate({$date})) AS last_date, minOrNull(toDate({$date})) AS first_date, {$complete} AS complete FROM {$table}")[0] ?? [];
+            } catch (DataSourceUnavailableException $e) {
+                // Витрина работает, но этой таблицы в ней нет: закрыто одно представление, а не весь чат.
+                if ($e->reason() !== DataSourceUnavailableException::REASON_SCHEMA_MISSING) {
+                    throw $e;
+                }
+
+                return $this->windows[$table] = ['last_date' => null, 'last_day_complete' => true, 'first_date' => null, 'loaded' => false];
+            }
 
             $this->windows[$table] = ['last_date' => $row['last_date'] ?? null, 'last_day_complete' => (bool) ($row['complete'] ?? true), 'first_date' => $row['first_date'] ?? null];
         }

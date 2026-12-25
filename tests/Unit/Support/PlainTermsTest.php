@@ -33,6 +33,7 @@ it('says filters in words, never by column name', function (string $column, stri
     ['is_active', '=', '1', 'только действующие товары'],
     ['has_sales', '=', '0', 'есть продажи: нет'],
     ['store_number', '!=', 'NULL', 'только магазины, без складов'],
+    ['store_number', '!=', 'NULL (только магазины, без складов)', 'только магазины, без складов'],
     ['daily_sales', '>', '5', 'продажи в день больше 5'],
     ['days_without_sales', '>=', '30', 'дней без продаж не меньше 30'],
     ['store_kind', '!=', 'склад', 'тип точки кроме: склад'],

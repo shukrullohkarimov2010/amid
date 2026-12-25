@@ -16,6 +16,9 @@ final class TopicCheck
 {
     private const PREAMBLE = '(?:Считаю|Посчита(?:л|ла|но)|Сравниваю|Сравнил|Показываю|Разбираю|Взял|Беру|Для расчёта|Результат запроса)(?![\p{L}])';
 
+    /** Предложение, в котором модель отвечает проверке чисел, а не человеку. */
+    private const SELF_TALK = '/^\s*(?:Я\s+)?(?:ещё\s+раз\s+)?(?:Перепровер|Сверил|Проверил[аи]?(?![\p{L}]))|(?:указанн\p{L}*|названн\p{L}*|перечисленн\p{L}*)\s+вами|не\s+(?:мои|собственные|получен\p{L}*)\s+подсч[её]т|вы\s+(?:указали|отметили|перечислили)/iu';
+
     /** Вопрос о проблеме или о действиях: к ответу уместен короткий совет. */
     public static function wantsAdvice(string $question): bool
     {
@@ -227,9 +230,13 @@ final class TopicCheck
         return trim((string) preg_replace(['/Что можно сделать:\s*$/u', '/\n{3,}/'], ['', "\n\n"], trim(implode("\n", $lines))));
     }
 
+    /**
+     * Текст без вступления и без разговора модели с проверкой («Перепроверил: все числа есть в таблице, оставляю их»):
+     * человек этой проверки не видит, и такие предложения ему ничего не говорят.
+     */
     public static function withoutPreamble(string $text): string
     {
-        $rest = $text;
+        $rest = self::withoutSelfTalk($text);
 
         // Вступление снимается, только если после него остаётся другой текст.
         while (preg_match('/^\s*'.self::PREAMBLE.'[^\n]*?(?:[.!?](?=\s+[\p{Lu}«*])|\n)\s*(?=\S)/u', $rest, $match) === 1) {
@@ -237,6 +244,34 @@ final class TopicCheck
         }
 
         return $rest;
+    }
+
+    private static function withoutSelfTalk(string $text): string
+    {
+        $lines = [];
+
+        foreach (explode("\n", $text) as $line) {
+            $sentences = preg_split('/(?<=[.!?])\s+(?=[\p{Lu}«*])/u', $line) ?: [$line];
+            $kept = [];
+            $dropped = false;
+
+            foreach ($sentences as $sentence) {
+                // «Поэтому оставляю их без изменений» продолжает снятое предложение и без него непонятно.
+                $dropped = preg_match(self::SELF_TALK, $sentence) === 1 || ($dropped && preg_match('/^\s*(?:Поэтому|Значит|Так что)(?![\p{L}]).*(?:оставля|не\s+меня|изменени)/u', $sentence) === 1);
+
+                if (! $dropped) {
+                    $kept[] = $sentence;
+                }
+            }
+
+            if ($kept !== [] || trim($line) === '') {
+                $lines[] = implode(' ', $kept);
+            }
+        }
+
+        $clean = trim((string) preg_replace('/\n{3,}/', "\n\n", implode("\n", $lines)));
+
+        return $clean === '' ? $text : $clean;
     }
 
     /**

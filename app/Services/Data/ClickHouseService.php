@@ -11,6 +11,7 @@ use App\Services\Analytics\SourceHealth;
 use App\Services\Authorization\AccessScope;
 use App\Support\TabSeparated;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -219,7 +220,7 @@ class ClickHouseService
                 return [];
             }
 
-            $response = Http::withBasicAuth($this->username, $this->password)
+            $response = $this->http($this->username, $this->password)
                 ->connectTimeout(self::CONNECT_TIMEOUT_SECONDS)
                 ->timeout(self::COMMAND_TIMEOUT_SECONDS)
                 ->withBody($query, 'text/plain')
@@ -425,10 +426,21 @@ class ClickHouseService
         return json_decode($this->readBody($url, $this->readonlyUsername(), $safeQuery), true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
     }
 
+    /**
+     * Соединение с витриной. Имя localhost curl в PHP сначала пробует по IPv6 и ждёт 200 мс, прежде чем перейти на IPv4:
+     * на ответе из десятков запросов это лишние секунды. Для localhost IPv4 выбирается сразу.
+     */
+    private function http(string $user, string $password): PendingRequest
+    {
+        $request = Http::withBasicAuth($user, $password);
+
+        return strtolower($this->host) === 'localhost' ? $request->withOptions(['force_ip_resolve' => 'v4']) : $request;
+    }
+
     private function readBody(string $url, string $user, string $safeQuery): string
     {
         try {
-            $response = Http::withBasicAuth($user, $this->readonlyPassword())
+            $response = $this->http($user, $this->readonlyPassword())
                 ->connectTimeout(self::CONNECT_TIMEOUT_SECONDS)
                 ->timeout((int) config('services.clickhouse.max_execution_time', 15) + 5)
                 ->withBody($safeQuery, 'text/plain')
@@ -750,7 +762,7 @@ class ClickHouseService
         $url = "http://{$this->host}:{$this->port}?".http_build_query(['query' => $query, 'database' => $this->database]);
 
         try {
-            $response = Http::withBasicAuth($this->username, $this->password)
+            $response = $this->http($this->username, $this->password)
                 ->withHeaders(['Content-Encoding' => 'gzip'])
                 ->timeout(300)
                 ->withBody((string) gzencode($body, 1), 'text/plain')

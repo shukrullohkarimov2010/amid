@@ -18,6 +18,11 @@ final class ColumnMeanings
 
     private const DATE_TYPE = '/^(?:Nullable\()?Date/i';
 
+    /** Единица в конце подписи («Недостача, шт», «Продано (кг)») и в конце имени колонки («shortage_pcs»). */
+    private const UNIT_IN_TITLE = '/[,(]\s*(шт|кг|дона|pcs|kg)\.?\s*\)?\s*$/iu';
+
+    private const UNIT_IN_NAME = '/(?:^|_)(pcs|kg)$/i';
+
     private const KINDS = [
         ColumnMeaning::MONEY, ColumnMeaning::QUANTITY, ColumnMeaning::PERCENT, ColumnMeaning::COUNT,
         ColumnMeaning::NUMBER, ColumnMeaning::DATE, ColumnMeaning::LABEL,
@@ -46,15 +51,19 @@ final class ColumnMeanings
 
             $info = $this->catalogInfo($name, $plain['source'] ?? null, $sql);
             $kind = $this->kindOf($plain['kind'] ?? null, $numeric, $date, $info, $result, (int) $index);
+            $counted = in_array($kind, [ColumnMeaning::QUANTITY, ColumnMeaning::NUMBER], true) && ($info['unit'] ?? null) === null
+                ? $this->countedUnit($name, $plain['title'] ?? null, $info, $sql)
+                : null;
+            $kind = $counted === null ? $kind : ColumnMeaning::QUANTITY;
             // Час суток — разрез, а не величина: его не складывают и не усредняют.
             $hour = preg_match(ColumnMeaning::HOUR_NAME, $name) === 1;
             $kind = $hour && $numeric ? ColumnMeaning::LABEL : $kind;
 
             $currency = $kind === ColumnMeaning::MONEY ? ($info['currency'] ?? (string) config('chat.sql.currency', 'сомони')) : null;
-            $unit = $kind === ColumnMeaning::QUANTITY ? ($info['unit'] ?? null) : null;
+            $unit = $kind === ColumnMeaning::QUANTITY ? ($info['unit'] ?? $counted) : null;
 
             // Количество без единицы показывается итогом, только если результат разложен по единицам (есть колонка unit).
-            $mixed = $numeric && ($info['mixed_units'] ?? false) === true && array_filter($result->columns, static fn (string $column): bool => preg_match('/(?:^|_)unit(?:_|$)/i', $column) === 1) === [];
+            $mixed = $numeric && $unit === null && ($info['mixed_units'] ?? false) === true && array_filter($result->columns, static fn (string $column): bool => preg_match('/(?:^|_)unit(?:_|$)/i', $column) === 1) === [];
 
             $meanings[$name] = new ColumnMeaning(
                 name: $name,
@@ -67,6 +76,56 @@ final class ColumnMeanings
         }
 
         return $meanings;
+    }
+
+    /**
+     * Единица количества, у которого в каталоге её нет: сумма «штуки и килограммы вперемешку», взятая по одной единице, или
+     * колонка, собранная в подзапросе. Единицу называет подпись или имя колонки, но верить ей можно, только если запрос
+     * действительно считал в этой единице. Без единицы верное «100 871 шт» выглядело бы числом, которого в таблице нет.
+     *
+     * @param  array{currency: string|null, unit: string|null, mixed_units?: bool}|null  $info
+     */
+    private function countedUnit(string $name, ?string $title, ?array $info, ValidatedSql $sql): ?string
+    {
+        $named = array_map(static fn (string $word): string => match (mb_strtolower($word)) {
+            'кг', 'kg' => 'кг',
+            default => 'шт',
+        }, array_filter([
+            preg_match(self::UNIT_IN_TITLE, (string) $title, $found) === 1 ? $found[1] : null,
+            preg_match(self::UNIT_IN_NAME, $name, $found) === 1 ? $found[1] : null,
+        ]));
+        $named = array_values(array_unique($named));
+        $used = $this->unitsOf($sql);
+
+        if (count($named) === 1) {
+            return in_array($named[0], $used['all'], true) ? $named[0] : null;
+        }
+
+        return $named === [] && ($info['mixed_units'] ?? false) === true && count($used['filtered']) === 1 ? $used['filtered'][0] : null;
+    }
+
+    /**
+     * В каких единицах считал запрос: по условию на единицу товара (`filtered`) и вместе с колонками, у которых она одна (`all`).
+     *
+     * @return array{filtered: list<string>, all: list<string>}
+     */
+    private function unitsOf(ValidatedSql $sql): array
+    {
+        preg_match_all("/\\bunit\\s*=\\s*'(шт|кг)'/u", $sql->sql, $found);
+        $filtered = array_values(array_unique($found[1]));
+        $all = $filtered;
+
+        foreach ($sql->views as $view) {
+            foreach ($this->catalog->columnsOf($view) as $column) {
+                $unit = $this->catalog->measureInfo($view, $column)['unit'] ?? null;
+
+                if (in_array($unit, ['шт', 'кг'], true) && ! in_array($unit, $all, true) && preg_match('/(?<![\w])'.preg_quote($column, '/').'(?![\w])/', $sql->sql) === 1) {
+                    $all[] = $unit;
+                }
+            }
+        }
+
+        return ['filtered' => $filtered, 'all' => $all];
     }
 
     /**

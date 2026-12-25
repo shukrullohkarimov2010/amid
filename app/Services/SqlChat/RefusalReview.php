@@ -51,6 +51,10 @@ final class RefusalReview
         'card_payments' => ['Покажи оплаты картами по магазинам за :month'],
         'transfers' => ['Покажи перемещения между магазинами за :month'],
         'price_history' => ['Покажи последние цены продажи товаров категории'],
+        'recounts' => ['Покажи недостачи и излишки по магазинам за :month'],
+        'supplier_orders' => ['Покажи, сколько заказали поставщикам и сколько поступило за :month'],
+        'cash_shifts' => ['Сколько кассовых смен было в магазинах за :month'],
+        'ledger' => ['Покажи расходы по бухгалтерским счетам за :month'],
     ];
 
     public function __construct(private readonly SemanticCatalog $catalog) {}
@@ -165,7 +169,7 @@ final class RefusalReview
         $questions = [];
 
         foreach ([...$this->topicViews($question), 'sales', 'purchases', 'stock'] as $view) {
-            if (! ViewAccess::allows(ViewAccess::actor(), [$view])) {
+            if (! ViewAccess::allows(ViewAccess::actor(), [$view]) || ($this->catalog->dataWindow($view)['loaded'] ?? true) === false) {
                 continue;
             }
 
@@ -191,6 +195,10 @@ final class RefusalReview
             'Покажи возвраты покупателей за :month' => __('Покажи возвраты покупателей за :month', [], $language),
             'Покажи оплаты картами по магазинам за :month' => __('Покажи оплаты картами по магазинам за :month', [], $language),
             'Покажи перемещения между магазинами за :month' => __('Покажи перемещения между магазинами за :month', [], $language),
+            'Покажи недостачи и излишки по магазинам за :month' => __('Покажи недостачи и излишки по магазинам за :month', [], $language),
+            'Покажи, сколько заказали поставщикам и сколько поступило за :month' => __('Покажи, сколько заказали поставщикам и сколько поступило за :month', [], $language),
+            'Сколько кассовых смен было в магазинах за :month' => __('Сколько кассовых смен было в магазинах за :month', [], $language),
+            'Покажи расходы по бухгалтерским счетам за :month' => __('Покажи расходы по бухгалтерским счетам за :month', [], $language),
             default => __('Покажи последние цены продажи товаров категории', [], $language),
         };
     }

@@ -132,6 +132,30 @@ it('names the switched off section in the refusal', function (): void {
     ViewAccess::assert($marketer, ['sales', 'products'], true);
 });
 
+it('keeps the accounting entries for the administrator only', function (): void {
+    $sql = 'SELECT sum(expense_net) AS total FROM ledger';
+
+    expect(reads(person('admin'), $sql))->toBe('да');
+
+    foreach (['category-manager', 'client', 'marketer', 'financial-analyst'] as $role) {
+        Role::findByName($role)->givePermissionTo(['module.analytics', 'module.warehouse', 'view_all_categories']);
+        $user = person($role);
+
+        expect(reads($user, $sql))->toContain('только администратору')
+            ->and(ViewAccess::allows($user, ['ledger']))->toBeFalse()
+            ->and(ViewAccess::allows($user, ['sales', 'ledger']))->toBeFalse();
+    }
+});
+
+it('asks for both sections where purchases and transfers are in one table', function (): void {
+    $supplies = 'SELECT sum(quantity_pcs) AS total FROM store_supplies';
+
+    expect(reads(person('marketer'), $supplies))->toContain('нет права «Остатки и склады»')
+        ->and(reads(person('category-manager', 'Книга'), $supplies))->toBe('да')
+        ->and(reads(person('marketer'), 'SELECT sum(shortage_amount) AS total FROM recounts'))->toContain('нет права «Остатки и склады»')
+        ->and(reads(person('marketer'), 'SELECT sum(ordered_pcs) AS total FROM supplier_orders'))->toBe('да');
+});
+
 it('limits each section by the categories chosen for it', function (): void {
     $user = person('category-manager', 'Книга', 'Молочка');
     RoleCategoryAccess::sync('category-manager', 'module.warehouse', ['Молочка']);

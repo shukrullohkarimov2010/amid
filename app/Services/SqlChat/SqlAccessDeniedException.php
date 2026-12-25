@@ -22,6 +22,11 @@ final class SqlAccessDeniedException extends RuntimeException
         return new self(sprintf('У вашей роли нет права «%s», поэтому эти данные показать нельзя. Если они нужны, попросите администратора включить это право.', $label));
     }
 
+    public static function adminOnly(): self
+    {
+        return new self('Бухгалтерские проводки открыты только администратору, поэтому эти данные показать нельзя.');
+    }
+
     public static function noCategories(): self
     {
         return new self('Вам не открыта ни одна категория товаров, поэтому данные показать нельзя. Это не значит, что данных нет: попросите администратора открыть вам категории.');

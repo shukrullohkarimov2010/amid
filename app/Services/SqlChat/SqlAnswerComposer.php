@@ -591,7 +591,7 @@ final class SqlAnswerComposer
         Log::info('SQL-чат: текст модели отправлен на переписывание', ['problem' => $problem]);
         $again = $this->checkedProse([...$messages,
             ['role' => 'assistant', 'content' => $text],
-            ['role' => 'user', 'content' => $problem.' Перепиши ответ по тем же правилам.'],
+            ['role' => 'user', 'content' => $problem.' Перепиши ответ по тем же правилам. Человек этого замечания не видит: не упоминай его.'],
         ], $question, $numbersFrom, $totals, $run, $result, $meanings, $known, $language, $toolCall, $summary);
         $again = $again === null ? null : $tidy($again);
 
@@ -698,7 +698,7 @@ final class SqlAnswerComposer
 
             return $this->checkedProse([...$messages,
                 ['role' => 'assistant', 'content' => $text],
-                ['role' => 'user', 'content' => 'Эти числа не подтверждаются таблицей: '.implode('; ', $bad).'. Перепиши ответ по тем же правилам, только с числами из таблицы, без собственных подсчётов.'],
+                ['role' => 'user', 'content' => 'Эти числа не подтверждаются таблицей: '.implode('; ', $bad).'. Перепиши ответ по тем же правилам, только с числами из таблицы, без собственных подсчётов. Человек этой проверки не видит: не упоминай её и не спорь с ней.'],
             ], $question, $numbersFrom, $totals, $run, $result, $meanings, $known, $language, $toolCall, $summary, mayRetry: false);
         }
 
@@ -866,8 +866,8 @@ PROMPT;
         $columns = [];
 
         foreach ($meanings as $meaning) {
-            $unit = $meaning->unitLabel();
-            $columns[] = $meaning->name.' — '.$meaning->title.($unit !== null && $unit !== '' ? " ({$unit})" : '');
+            $unit = (string) $meaning->unitLabel();
+            $columns[] = $meaning->name.' — '.$meaning->title.($unit !== '' && ! str_contains(mb_strtolower($meaning->title), mb_strtolower($unit)) ? " ({$unit})" : '');
         }
 
         $rows = [];
