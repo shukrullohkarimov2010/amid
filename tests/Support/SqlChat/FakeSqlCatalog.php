@@ -25,7 +25,7 @@ final class FakeSqlCatalog implements SemanticCatalog
         return $this->categories;
     }
 
-    public function promptText(): string
+    public function promptText(string $question = ''): string
     {
         return "sales — продажи по строкам чеков: date, store, product, revenue (сомони), quantity (шт или кг), margin (только где cost_known)\nstock — остатки на момент выгрузки: store, product, quantity";
     }

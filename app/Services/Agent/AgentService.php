@@ -6719,7 +6719,8 @@ class AgentService
         }
 
         try {
-            return app(MartOrigin::class)->note($detailed);
+            // Счётчики загрузки и прогноз времени не относятся к числам отчёта.
+            return app(MartOrigin::class)->note($detailed, includeProgress: false);
         } catch (\Throwable $e) {
             // Проверка происхождения не должна ронять ответ: она добавляет
             // оговорку, а не решает, отвечать ли вообще.

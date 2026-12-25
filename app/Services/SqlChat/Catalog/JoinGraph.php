@@ -24,6 +24,7 @@ final class JoinGraph
         'sku' => 'товар (артикул)',
         'store_number' => 'магазин (номер)',
         'document_id' => 'документ или чек',
+        'order_id' => 'заказ поставщику в рознице, исключай пустую ссылку и сверяй вместе с sku',
         'date' => 'день',
         'month' => 'месяц (toStartOfMonth(date) AS month)',
         'week' => 'неделя (toMonday(date) AS week)',

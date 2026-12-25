@@ -161,7 +161,7 @@ final class SqlChatEngine
         $request = new SqlPlanRequest(
             question: $question->text,
             today: now()->companyTime()->format('Y-m-d'),
-            catalogText: $this->catalog->promptText().$this->categoryList($scope),
+            catalogText: $this->catalog->promptText($question->text).$this->categoryList($scope),
             windows: $this->windows(),
             history: $question->history,
             turns: $question->turns,

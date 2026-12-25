@@ -64,6 +64,7 @@ final class SqlServerSupplyLoader
         'vat_sales_book',
         'accounting_returns',
         'ledger',
+        ...MartDetails::ENTITIES,
     ];
 
     /** Допуск сверки сумм: ошибка округления при сложении дробных чисел. */
@@ -156,14 +157,17 @@ final class SqlServerSupplyLoader
         $from = $to->modify(sprintf('-%d days', $days - 1));
         $definitions = $this->definitions();
 
-        $this->dropStage();
-        $this->createDictionaryStage();
+        $needsDictionaries = array_diff($entities, MartDetails::ENTITIES) !== [];
+        if ($needsDictionaries) {
+            $this->dropStage();
+            $this->createDictionaryStage();
+        }
 
         $rows = [];
         $warnings = [];
 
         try {
-            foreach (self::DICTIONARIES as $table => $columns) {
+            foreach ($needsDictionaries ? self::DICTIONARIES : [] as $table => $columns) {
                 $this->stageChunk($settings, $table, $columns, $this->dictionaryQuery($table), null);
             }
 
@@ -196,7 +200,9 @@ final class SqlServerSupplyLoader
                 $warnings = [...$warnings, ...$entityWarnings];
             }
         } finally {
-            $this->dropStage();
+            if ($needsDictionaries) {
+                $this->dropStage();
+            }
 
             foreach ($entities as $entity) {
                 $this->clickHouse->command(sprintf('DROP TABLE IF EXISTS %s.%s_new', $this->database(), $entity));
@@ -918,6 +924,7 @@ final class SqlServerSupplyLoader
                 'checks' => [['строки', 'count()', 'count()'], ['проводок', 'sum(entries)', 'sum(entries)'], ['сумма', 'sum(amount)', 'sum(amount)'], ['количество по дебету', 'sum(qty_dt)', 'sum(quantity_debit)'], ['количество по кредиту', 'sum(qty_ct)', 'sum(quantity_credit)']],
                 'keys' => [],
             ],
+            ...MartDetails::definitions($db, $r, $a, $this->goods(), $this->storeNames(), $period),
         ];
     }
 
@@ -1136,7 +1143,7 @@ final class SqlServerSupplyLoader
      */
     private function goods(): string
     {
-        return sprintf('(SELECT ref_key, any(sku) AS sku, any(name) AS name, any(category) AS category FROM %s.nomenclature GROUP BY ref_key)', $this->database());
+        return sprintf('(SELECT ref_key, any(sku) AS sku, any(name) AS name, any(category) AS category, any(unit) AS unit FROM %s.nomenclature GROUP BY ref_key)', $this->database());
     }
 
     /**

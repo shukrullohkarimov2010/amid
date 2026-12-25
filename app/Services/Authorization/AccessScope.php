@@ -8,6 +8,7 @@ use App\Exceptions\CategoryScopeViolationException;
 use App\Models\User;
 use App\Models\UserStoreScope;
 use App\Services\Analytics\AnalyticsSchema;
+use App\Services\Analytics\SqlServerSupplyLoader;
 use App\Services\Analytics\StoreHierarchy;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Schema;
@@ -240,7 +241,7 @@ final class AccessScope
         }
 
         $schema = app(AnalyticsSchema::class);
-        $tables = implode('|', array_map('preg_quote', $schema->tables()));
+        $tables = implode('|', array_map('preg_quote', array_unique([...$schema->tables(), ...SqlServerSupplyLoader::ENTITIES])));
 
         if (preg_match_all('/\b(?:from|join)\s+[`"]?(?:\w+[`"]?\.[`"]?)?('.$tables.')\b/i', $query, $found) === 0) {
             return;

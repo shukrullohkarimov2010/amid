@@ -198,7 +198,7 @@ final class MartOrigin
      *
      * @return array{state: string, minutes: ?int, title: string, detail: string}|null
      */
-    public function warning(bool $detailed): ?array
+    public function warning(bool $detailed, bool $includeProgress = true): ?array
     {
         $load = $this->loadState();
 
@@ -208,17 +208,18 @@ final class MartOrigin
 
         $connected = $load['connected'] ?? 'подключённая база';
         $loaded = $load['loaded'];
+        $stage = $includeProgress && $detailed && $load['stage'] !== null ? "Этап: {$load['stage']}. " : '';
+        $eta = $includeProgress ? $this->etaText($load['minutes'], $detailed).' ' : '';
 
         [$title, $detail] = match ($load['state']) {
             'loading' => $detailed
                 ? [
                     "Витрина заполняется данными базы «{$connected}».",
-                    trim(($load['stage'] !== null ? "Этап: {$load['stage']}. " : '').$this->etaText($load['minutes'], true)
-                        .' Пока числа могут быть неполными'.($loaded !== null && $loaded !== $connected ? " или относиться к прежней базе «{$loaded}»" : '').'.'),
+                    $stage.$eta.'Пока числа могут быть неполными'.($loaded !== null && $loaded !== $connected ? " или относиться к прежней базе «{$loaded}»" : '').'.',
                 ]
                 : [
                     'Данные сейчас обновляются.',
-                    $this->etaText($load['minutes'], false).' Числа могут быть неполными.',
+                    $eta.'Числа могут быть неполными.',
                 ],
             'stalled' => $detailed
                 ? [
@@ -248,9 +249,9 @@ final class MartOrigin
     /**
      * Готовая строка для начала ответа — либо null, если предупреждать не о чем.
      */
-    public function note(bool $detailed = true): ?string
+    public function note(bool $detailed = true, bool $includeProgress = true): ?string
     {
-        $warning = $this->warning($detailed);
+        $warning = $this->warning($detailed, $includeProgress);
 
         return $warning === null ? null : "⚠ **{$warning['title']}** {$warning['detail']}";
     }

@@ -25,7 +25,13 @@ final class ViewAccess
 
     public const WAREHOUSE = 'module.warehouse';
 
-    public const WAREHOUSE_VIEWS = ['stock', 'stock_coverage', 'writeoffs', 'transfers'];
+    public const WAREHOUSE_VIEWS = [
+        'stock', 'stock_coverage', 'writeoffs', 'transfers', 'stock_movements', 'recounts', 'stock_surpluses',
+        'inventory_counts', 'pending_surplus_shortage', 'transfer_orders', 'warehouse_orders', 'assembly',
+        'accounting_writeoffs', 'retail_inbound_surplus', 'accounting_transfers', 'material_issues', 'expected_goods', 'organization_movements',
+    ];
+
+    private const PRODUCT_VIEWS = ['barcodes', 'packaging', 'product_segments'];
 
     private const DICTIONARY_VIEWS = ['products', 'stores'];
 
@@ -66,7 +72,11 @@ final class ViewAccess
         }
 
         return array_values(array_unique(array_map(
-            static fn (string $view): string => in_array($view, self::WAREHOUSE_VIEWS, true) ? self::WAREHOUSE : self::ANALYTICS,
+            static fn (string $view): string => match (true) {
+                in_array($view, self::WAREHOUSE_VIEWS, true) => self::WAREHOUSE,
+                in_array($view, self::PRODUCT_VIEWS, true) => self::NOMENCLATURE,
+                default => self::ANALYTICS,
+            },
             $facts,
         )));
     }

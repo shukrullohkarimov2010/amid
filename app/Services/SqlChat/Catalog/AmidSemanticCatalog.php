@@ -33,12 +33,14 @@ final class AmidSemanticCatalog implements SemanticCatalog
             new Views\SuppliersView, new Views\SupplierContractsView, new Views\CustomerReturnsView,
             new Views\WriteoffsView, new Views\TransfersView, new Views\PriceHistoryView,
             new Views\CostHistoryView, new Views\DiscountCardSalesView, new Views\CardPaymentsView,
+            ...Views\MartDetailView::all(),
+            ...Views\OperationsView::all(),
         ] as $view) {
             $this->views[$view->name()] = $view;
         }
     }
 
-    public function promptText(): string
+    public function promptText(string $question = ''): string
     {
         $lines = [
             'ФОРМА ЗАПРОСА (ClickHouse): один SELECT к представлениям ниже. Без имён баз и «analytics.», '
@@ -70,25 +72,73 @@ final class AmidSemanticCatalog implements SemanticCatalog
             "SELECT supplier, round(sum(accrued), 2) AS accrued, round(sum(repaid), 2) AS repaid, round(sum(debt_delta), 2) AS debt_change FROM supplier_settlements WHERE supplier_family = 'Таджеро' AND date >= '2026-09-01' AND date < '2026-12-01' GROUP BY supplier ORDER BY debt_change DESC",
             'ПРЕДСТАВЛЕНИЯ:',
         ];
-        $seen = [];
-        foreach ($this->views as $name => $view) {
-            $lines[] = $name.' — '.$view->title().'. '.$view->description();
-            $fields = [];
-            foreach ($view->columns() as $column) {
-                $detail = $column->promptLine();
-                $fields[] = isset($seen[$detail]) ? $column->name : $detail;
-                $seen[$detail] = true;
-            }
-            $lines[] = implode(', ', $fields);
-        }
-
+        $available = $this->publishedViews();
         $columnsByView = [];
-        foreach ($this->views as $name => $view) {
+        $priority = [];
+        preg_match_all('/[\p{L}_]{4,}/u', mb_strtolower($question), $words);
+        $terms = array_unique(array_map(static fn (string $word): string => mb_substr($word, 0, 5), $words[0]));
+        $lines[] = 'Не суммируй один факт из разных регистров, шапок и строк. Сверяй отдельно по общему периоду. Коды бухгалтерии не равны SKU. В таблицах без unit не складывай количество разных товаров.';
+        foreach ($available as $name => $view) {
             $columnsByView[$name] = $view->columnNames();
+            $title = mb_strtolower($name.' '.$view->title());
+            $priority[$name] = count(array_filter($terms, static fn (string $term): bool => str_contains($title, $term)));
+            $lines[$name] = $name.' — '.$view->title().".\n".implode(', ', $columnsByView[$name]);
         }
         $lines[] = JoinGraph::describe($columnsByView);
 
+        // Сначала сохраняем полный перечень полей. Остаток бюджета отдаём правилам и расшифровкам по теме вопроса.
+        arsort($priority);
+        $remaining = 28900 - mb_strlen(implode("\n", $lines));
+        foreach (array_keys($priority) as $name) {
+            $description = ' '.$available[$name]->description();
+            if (mb_strlen($description) <= $remaining) {
+                $lines[$name] = str_replace("\n", $description."\n", $lines[$name]);
+                $remaining -= mb_strlen($description);
+            }
+        }
+        $seen = [];
+        foreach (array_keys($priority) as $name) {
+            $fields = [];
+            foreach ($available[$name]->columns() as $column) {
+                $label = ' — '.$column->description;
+                $key = $column->name.$label;
+                $field = $column->name;
+                if (! isset($seen[$key]) && mb_strlen($label) <= $remaining) {
+                    $field .= $label;
+                    $remaining -= mb_strlen($label);
+                    $seen[$key] = true;
+                }
+                $fields[] = $field;
+            }
+            $lines[$name] = explode("\n", $lines[$name], 2)[0]."\n".implode(', ', $fields);
+        }
+
         return implode("\n", $lines);
+    }
+
+    /** @return array<string, ViewSpec> */
+    private function publishedViews(): array
+    {
+        try {
+            $tables = Cache::remember('sqlchat.tables.'.Fragments::db(), 60, fn (): array => array_column($this->warehouse->readQuery('SHOW TABLES FROM '.Fragments::db()), 'name'));
+        } catch (Throwable $e) {
+            Log::warning('Не удалось проверить публикацию документов', ['error' => $e->getMessage()]);
+            $tables = [];
+        }
+
+        return array_filter($this->views, static function (ViewSpec $view) use ($tables): bool {
+            if (! $view instanceof Views\MartDetailView && ! $view instanceof Views\OperationsView) {
+                return true;
+            }
+            $name = $view->sourceTable();
+            foreach ($tables as $table) {
+                if ($table === $name.'_new' || str_ends_with($table, '_'.$name.'_new')) {
+                    return false;
+                }
+            }
+
+            return in_array($name, $tables, true);
+        });
     }
 
     public function viewNames(): array
@@ -161,7 +211,7 @@ final class AmidSemanticCatalog implements SemanticCatalog
     {
         $spec = $this->views[$view] ?? null;
         $date = $spec?->sourceDateColumn();
-        if ($date === null) {
+        if ($date === null || (($spec instanceof Views\MartDetailView || $spec instanceof Views\OperationsView) && ! isset($this->publishedViews()[$view]))) {
             return ['last_date' => null, 'last_day_complete' => true, 'first_date' => null];
         }
 

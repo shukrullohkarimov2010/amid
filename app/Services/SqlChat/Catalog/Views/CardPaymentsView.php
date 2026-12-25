@@ -29,7 +29,7 @@ final class CardPaymentsView extends ViewSpec
     public function description(): string
     {
         return 'Оплаты банковскими картами по дням и магазинам: продажи и возвраты по картам раздельно, без вычитания. '
-            .'Остальные способы оплаты (наличные) в данных не выделены. Данные за ограниченный период.';
+            .'Этот регистр не содержит разбивки по чекам и наличным. Данные за ограниченный период.';
     }
 
     public function columns(): array
@@ -55,7 +55,7 @@ final class CardPaymentsView extends ViewSpec
 
     public function caveats(array $usedColumns): array
     {
-        return ['Оплаты картами — часть продаж; наличные в данных не выделены. Продажи и возвраты по картам даны раздельно.'];
+        return ['Оплаты картами — часть продаж. В этом регистре продажи и возвраты по картам даны раздельно.'];
     }
 
     protected function select(string $where): string
