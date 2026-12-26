@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace Tests\Unit\Services\Analytics;
 
+use App\DTO\ToolCall;
+use App\Services\Agent\AgentService;
 use App\Services\Analytics\MartOrigin;
 use App\Services\Analytics\MartSync;
 use App\Services\Data\ClickHouseService;
+use App\Services\Verification\NumericProvenanceChecker;
 use Illuminate\Support\Facades\Cache;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
@@ -229,6 +232,26 @@ final class MartOriginTest extends TestCase
         $this->assertStringNotContainsString('продажи:', $simple);
         $this->assertStringNotContainsString('server', $simple);
 
+        $sync->finish(100);
+    }
+
+    public function test_chat_keeps_the_warning_without_mixing_load_counts_with_sql_results(): void
+    {
+        $origin = $this->originWith('http://old-server/1c/hs', 'http://new-server/1c/hs');
+        app()->instance(MartOrigin::class, $origin);
+        $sync = app(MartSync::class);
+        $sync->begin('test');
+        $sync->progress('чеки 2026-08-31 — 2026-09-06: 1 447 599 строк');
+        $this->assertStringContainsString('1 447 599', $origin->warning(true)['detail']);
+
+        $calls = [new ToolCall('sql', 'sql_query', [], ['data' => ['rows' => [['amount' => 12345]]]])];
+        $method = new \ReflectionMethod(AgentService::class, 'martOriginNote');
+        $note = $method->invoke(app(AgentService::class), $calls, true);
+        $this->assertStringContainsString('числа могут быть неполными', $note);
+        $this->assertStringContainsString('old-server', $note);
+        $checker = app(NumericProvenanceChecker::class);
+        $this->assertSame([], $checker->findUnsourced($note."\n\nПоступило 12 345 сомони.", $calls));
+        $this->assertSame(['1 447 599'], $checker->findUnsourced($note."\n\nПоступило 1 447 599 сомони.", $calls));
         $sync->finish(100);
     }
 

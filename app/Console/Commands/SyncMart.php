@@ -18,6 +18,8 @@ use Illuminate\Console\Command;
 final class SyncMart extends Command
 {
     protected $signature = 'mart:sync
+        {--preserve-history : Ночное обновление SQL Server: перечитать последние дни, историю той же базы сохранить}
+        {--full : Заменить продажи SQL Server целиком окном загрузки, не сохраняя историю}
         {--resume-from= : Дозагрузить продажи с этого дня (Y-m-d), ничего не заменяя}';
 
     protected $description = 'Загрузить подключённую базу в витрину со сверкой и атомарной подменой';
@@ -26,7 +28,7 @@ final class SyncMart extends Command
     {
         $from = $this->option('resume-from');
 
-        $runner->run(is_string($from) && $from !== '' ? $from : null);
+        $runner->run(is_string($from) && $from !== '' ? $from : null, (bool) $this->option('preserve-history'), (bool) $this->option('full'));
 
         $status = $sync->status();
         $state = $status['state'] ?? 'неизвестно';

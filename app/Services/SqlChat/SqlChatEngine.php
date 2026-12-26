@@ -418,7 +418,7 @@ final class SqlChatEngine
         }
 
         if (! ViewAccess::allows($user, ViewAccess::ADMIN_VIEWS)) {
-            $notes[] = 'нет доступа к ledger: если спрашивают именно о бухгалтерии, проводках или оплате труда, всё равно пиши запрос к ledger — приложение объяснит отказ; обычные вопросы о выручке, марже и закупках — по sales и purchases';
+            $notes[] = 'нет доступа к ledger: если спрашивают именно о бухгалтерии, проводках, оплате труда, НДС, деньгах в кассе или на расчётном счёте, всё равно пиши запрос к ledger — приложение объяснит отказ; обычные вопросы о выручке, марже и закупках — по sales и purchases';
         }
 
         if (! ViewAccess::allows($user, ['products'])) {
@@ -568,7 +568,7 @@ final class SqlChatEngine
         // Вопрос о закрытом разделе не предлагается: нажатие кончилось бы отказом.
         $closed = implode('|', array_filter([
             ViewAccess::allows($question->user, ViewAccess::WAREHOUSE_VIEWS) ? null : 'остат|запас|списан|перемещ|не хватает|залеж|склад|движени|пересч[её]т|инвентаризац|недостач|излиш|оприход',
-            ViewAccess::allows($question->user, ViewAccess::ADMIN_VIEWS) ? null : 'бухгалтер|проводк',
+            ViewAccess::allows($question->user, ViewAccess::ADMIN_VIEWS) ? null : 'бухгалтер|проводк|зарплат|оплат\p{L}* труда|ндс|расч[её]тн\p{L}* сч|кассов\p{L}* ордер|движени\p{L}* денег',
         ]));
 
         return array_values(array_filter(

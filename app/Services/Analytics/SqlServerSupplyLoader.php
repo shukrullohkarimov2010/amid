@@ -64,6 +64,7 @@ final class SqlServerSupplyLoader
         'vat_sales_book',
         'accounting_returns',
         'ledger',
+        ...MartDetails::ENTITIES,
     ];
 
     /** Допуск сверки сумм: ошибка округления при сложении дробных чисел. */
@@ -95,6 +96,8 @@ final class SqlServerSupplyLoader
         'xsrc_accounts' => ['ref', 'code', 'name'],
     ];
 
+    use KeepsMartHistory;
+
     /** @var callable(string): void */
     private $log;
 
@@ -124,6 +127,7 @@ final class SqlServerSupplyLoader
      * @param  int  $days  сколько дней брать, считая $today
      * @param  list<string>  $entities  какие наборы грузить
      * @param  callable(string): void|null  $log
+     * @param  bool  $preserveHistory  строки раньше окна сохранить: заменяются только перечитанные дни
      * @return array{from: string, to: string, rows: array<string, int>, warnings: list<string>, seconds: float}
      *
      * @throws RuntimeException если прочитанное и собранное не сходится: прежняя таблица остаётся
@@ -134,8 +138,13 @@ final class SqlServerSupplyLoader
         DateTimeImmutable $today,
         array $entities = self::ENTITIES,
         ?callable $log = null,
+        bool $preserveHistory = false,
     ): array {
         $this->log = $log ?? static function (string $message): void {};
+
+        if ($preserveHistory) {
+            $this->assertSameSource($settings);
+        }
 
         // Верхняя граница — страховка от случайной огромной выгрузки; для разовой загрузки всей истории документов
         // её поднимают настройкой, а не правкой кода.
@@ -156,14 +165,17 @@ final class SqlServerSupplyLoader
         $from = $to->modify(sprintf('-%d days', $days - 1));
         $definitions = $this->definitions();
 
-        $this->dropStage();
-        $this->createDictionaryStage();
+        $needsDictionaries = array_diff($entities, MartDetails::ENTITIES) !== [];
+        if ($needsDictionaries) {
+            $this->dropStage();
+            $this->createDictionaryStage();
+        }
 
         $rows = [];
         $warnings = [];
 
         try {
-            foreach (self::DICTIONARIES as $table => $columns) {
+            foreach ($needsDictionaries ? self::DICTIONARIES : [] as $table => $columns) {
                 $this->stageChunk($settings, $table, $columns, $this->dictionaryQuery($table), null);
             }
 
@@ -182,7 +194,13 @@ final class SqlServerSupplyLoader
                 }
 
                 try {
-                    [$entityRows, $entityWarnings] = $this->loadEntity($settings, $entity, $definition, $from, $to);
+                    $start = $preserveHistory ? $this->windowStart($entity, $definition, $from, $to) : $from;
+                    [$entityRows, $entityWarnings] = $this->loadEntity($settings, $entity, $definition, $start, $to);
+
+                    if ($preserveHistory && $definition['chunk'] === 'month') {
+                        $kept = $this->keepHistory($entity, $start, $entityRows);
+                        $this->say(sprintf('  сохранено прежних строк: %s', number_format($kept, 0, ',', ' ')));
+                    }
                 } finally {
                     if ($ownStage) {
                         $this->clickHouse->command(sprintf('DROP TABLE IF EXISTS %s.xsrc_%s', $this->database(), $entity));
@@ -196,7 +214,9 @@ final class SqlServerSupplyLoader
                 $warnings = [...$warnings, ...$entityWarnings];
             }
         } finally {
-            $this->dropStage();
+            if ($needsDictionaries) {
+                $this->dropStage();
+            }
 
             foreach ($entities as $entity) {
                 $this->clickHouse->command(sprintf('DROP TABLE IF EXISTS %s.%s_new', $this->database(), $entity));
@@ -210,6 +230,27 @@ final class SqlServerSupplyLoader
             'warnings' => $warnings,
             'seconds' => round(microtime(true) - $started, 1),
         ];
+    }
+
+    /**
+     * Начало окна при сохранении истории. Списки «последнее по каждой паре» (номенклатура поставщиков) читаются одним
+     * запросом и заменяются целиком: их окно начинается там же, где у прежней таблицы, иначе старые записи пропали бы.
+     *
+     * @param  array<string, mixed>  $definition
+     */
+    private function windowStart(string $entity, array $definition, DateTimeImmutable $from, DateTimeImmutable $to): DateTimeImmutable
+    {
+        if ($definition['chunk'] === 'month') {
+            return $this->historyStart($entity, $from, $to);
+        }
+
+        if ($entity !== 'supplier_items') {
+            return $from;
+        }
+
+        $first = $this->clickHouse->query("SELECT minOrNull(last_receipt_date) AS first_date FROM {$this->database()}.{$entity}")[0]['first_date'] ?? null;
+
+        return is_string($first) && $first !== '' ? min($from, new DateTimeImmutable($first, $from->getTimezone())) : $from;
     }
 
     /**
@@ -918,6 +959,7 @@ final class SqlServerSupplyLoader
                 'checks' => [['строки', 'count()', 'count()'], ['проводок', 'sum(entries)', 'sum(entries)'], ['сумма', 'sum(amount)', 'sum(amount)'], ['количество по дебету', 'sum(qty_dt)', 'sum(quantity_debit)'], ['количество по кредиту', 'sum(qty_ct)', 'sum(quantity_credit)']],
                 'keys' => [],
             ],
+            ...MartDetails::definitions($db, $r, $a, $this->goods(), $this->storeNames(), $period),
         ];
     }
 
@@ -1136,7 +1178,7 @@ final class SqlServerSupplyLoader
      */
     private function goods(): string
     {
-        return sprintf('(SELECT ref_key, any(sku) AS sku, any(name) AS name, any(category) AS category FROM %s.nomenclature GROUP BY ref_key)', $this->database());
+        return sprintf('(SELECT ref_key, any(sku) AS sku, any(name) AS name, any(category) AS category, any(unit) AS unit FROM %s.nomenclature GROUP BY ref_key)', $this->database());
     }
 
     /**

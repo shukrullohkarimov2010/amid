@@ -8,6 +8,7 @@ use App\Exceptions\CategoryScopeViolationException;
 use App\Models\User;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\SqlEscaper;
+use App\Services\Analytics\SqlServerSupplyLoader;
 use Illuminate\Support\Facades\Auth;
 
 /**
@@ -226,7 +227,7 @@ final class CategoryScope
             return;
         }
 
-        $tables = implode('|', array_map('preg_quote', app(AnalyticsSchema::class)->tables()));
+        $tables = implode('|', array_map('preg_quote', array_unique([...app(AnalyticsSchema::class)->tables(), ...SqlServerSupplyLoader::ENTITIES])));
         $references = preg_match_all('/\b(?:from|join)\s+[`"]?(?:\w+[`"]?\.[`"]?)?(?:'.$tables.')\b/i', $query);
         $markers = substr_count($query, self::marker());
 

@@ -25,6 +25,9 @@ final class AmidSemanticCatalog implements SemanticCatalog
     /** @var list<string>|null */
     private ?array $categories = null;
 
+    /** @var array{views: array<string, array{first_date: string|null, last_date: string|null}>, unitemized: bool}|null */
+    private ?array $documents = null;
+
     public function __construct(private readonly ClickHouseService $warehouse)
     {
         foreach ([
@@ -37,6 +40,8 @@ final class AmidSemanticCatalog implements SemanticCatalog
             new Views\SupplierOrdersView, new Views\SupplierItemsView, new Views\StoreSuppliesView, new Views\RecountsView,
             new Views\InventoryCountsView, new Views\StockSurplusesView, new Views\PendingDifferencesView, new Views\StockMovementsView,
             new Views\CashShiftsView, new Views\CustomerSettlementsView, new Views\LedgerView,
+            new Views\SalesHistoryView, new Views\SalesHistoryView(byProduct: true),
+            ...Views\MartDetailView::all(), ...Views\OperationsView::all(),
         ] as $view) {
             $this->views[$view->name()] = $view;
         }
@@ -75,7 +80,13 @@ final class AmidSemanticCatalog implements SemanticCatalog
             'ПРЕДСТАВЛЕНИЯ:',
         ];
         $seen = [];
-        foreach ($this->views as $name => $view) {
+        $available = $this->available();
+        $extra = false;
+        foreach ($available as $name => $view) {
+            if (! $extra && $this->isDocument($view)) {
+                $extra = true;
+                array_push($lines, ...$this->documentRules($available));
+            }
             $lines[] = $name.' — '.$view->title().'. '.$view->description();
             $fields = [];
             foreach ($view->columns() as $column) {
@@ -87,7 +98,7 @@ final class AmidSemanticCatalog implements SemanticCatalog
         }
 
         $columnsByView = [];
-        foreach ($this->views as $name => $view) {
+        foreach ($available as $name => $view) {
             $columnsByView[$name] = $view->columnNames();
         }
         $lines[] = JoinGraph::describe($columnsByView);
@@ -95,9 +106,129 @@ final class AmidSemanticCatalog implements SemanticCatalog
         return implode("\n", $lines);
     }
 
+    /**
+     * Дополнительные представления (документы и регистры 1С): их таблицы загружаются отдельно и есть не в каждой витрине.
+     */
+    private function isDocument(ViewSpec $view): bool
+    {
+        return $view instanceof Views\MartDetailView || $view instanceof Views\OperationsView || $view instanceof Views\SalesHistoryView;
+    }
+
+    /**
+     * Представления, о которых знает модель: основные — всегда, дополнительные — только загруженные и не пустые.
+     *
+     * @return array<string, ViewSpec>
+     */
+    private function available(): array
+    {
+        $documents = $this->documents()['views'];
+
+        return array_filter($this->views, fn (ViewSpec $view): bool => ! $this->isDocument($view) || isset($documents[$view->name()]));
+    }
+
+    /**
+     * Что из дополнительных таблиц загружено и за какие дни — одним запросом на все. Таблица без строк не считается
+     * загруженной: такую оставляет первая выгрузка, если она прервалась, и ответ «ноль» по ней был бы неправдой.
+     *
+     * @return array{views: array<string, array{first_date: string|null, last_date: string|null}>, unitemized: bool}
+     */
+    private function documents(): array
+    {
+        if ($this->documents !== null) {
+            return $this->documents;
+        }
+
+        try {
+            return $this->documents = Cache::remember('sqlchat.documents.'.Fragments::db(), 60, fn (): array => $this->readDocuments());
+        } catch (Throwable $e) {
+            Log::warning('Не удалось проверить, какие документы загружены', ['error' => $e->getMessage()]);
+
+            return $this->documents = ['views' => [], 'unitemized' => false];
+        }
+    }
+
+    /**
+     * @return array{views: array<string, array{first_date: string|null, last_date: string|null}>, unitemized: bool}
+     */
+    private function readDocuments(): array
+    {
+        $tables = array_column($this->warehouse->readQuery('SHOW TABLES FROM '.Fragments::db()), 'name');
+        $dates = ['sales_unitemized' => 'sale_day'];
+
+        foreach (array_filter($this->views, $this->isDocument(...)) as $view) {
+            $dates[$view->sourceTable()] = $view->sourceDateColumn();
+        }
+
+        $dates = array_intersect_key($dates, array_flip($tables));
+
+        if ($dates === []) {
+            return ['views' => [], 'unitemized' => false];
+        }
+
+        $rows = array_column($this->warehouse->readQuery(implode(' UNION ALL ', array_map(
+            static fn (string $table, ?string $date): string => "SELECT '{$table}' AS source, count() AS total, "
+                .($date === null ? 'NULL AS first_date, NULL AS last_date' : "toString(minOrNull({$date})) AS first_date, toString(maxOrNull({$date})) AS last_date")
+                .' FROM '.Fragments::table($table),
+            array_keys($dates),
+            $dates,
+        ))), null, 'source');
+        $rows = array_filter($rows, static fn (array $row): bool => (int) $row['total'] > 0);
+        $views = [];
+
+        foreach (array_filter($this->views, $this->isDocument(...)) as $name => $view) {
+            $row = $rows[$view->sourceTable()] ?? null;
+
+            if ($row === null) {
+                continue;
+            }
+
+            $window = ['first_date' => $row['first_date'], 'last_date' => $row['last_date']];
+
+            if ($view instanceof Views\SalesHistoryView) {
+                $checks = $this->dataWindow('sales');
+
+                // Отчёты нужны только там, где чеков ещё нет; иначе это второе имя тех же продаж.
+                if ($checks['first_date'] === null || $window['first_date'] >= $checks['first_date']) {
+                    continue;
+                }
+
+                $window['last_date'] = $checks['last_date'];
+            }
+
+            $views[$name] = $window;
+        }
+
+        return ['views' => $views, 'unitemized' => isset($rows['sales_unitemized'])];
+    }
+
+    /**
+     * @param  array<string, ViewSpec>  $available
+     * @return list<string>
+     */
+    private function documentRules(array $available): array
+    {
+        $rules = [
+            'ДОПОЛНИТЕЛЬНЫЕ ПРЕДСТАВЛЕНИЯ — документы и регистры 1С. Бери их, только когда спрашивают именно об этих документах; общий вопрос о выручке, марже, закупках, остатках, списаниях, '
+                .'перемещениях и возвратах — по основным представлениям выше. Одни и те же деньги и товар стоят в нескольких источниках (розница и бухгалтерия, шапка документа и его строки, документ и регистр): '
+                .'сравнивать их можно, складывать НЕЛЬЗЯ. Код бухгалтерии accounting_code — не артикул sku, по нему не соединяй.',
+        ];
+
+        if (isset($available['sales_history'])) {
+            $rules[] = "ПРОДАЖИ ДО ПЕРВЫХ ЧЕКОВ: чеки (sales, checks) есть с {$this->dataWindow('sales')['first_date']}. Выручка за период раньше этой даты или через неё — sales_history"
+                .(isset($available['product_sales_history']) ? ', по товарам и категориям — product_sales_history' : '')
+                .'. Числа чеков, среднего чека, часов и маржи до этой даты нет: скажи об этом, а не выдавай данные за часть периода за весь период. С sales не складывать.';
+        }
+
+        if ($this->documents()['unitemized']) {
+            $rules[] = 'ЧЕКИ БЕЗ ТОВАРОВ: в checks есть чеки, у которых в 1С не записаны товары (lines = 0). Их сумма входит в checks, но не в sales, поэтому итог checks может быть немного больше.';
+        }
+
+        return $rules;
+    }
+
     public function viewNames(): array
     {
-        return array_keys($this->views);
+        return array_keys($this->available());
     }
 
     public function viewTitle(string $view): string
@@ -120,6 +251,12 @@ final class AmidSemanticCatalog implements SemanticCatalog
         $definitions = [];
         foreach (array_unique($views) as $name) {
             $view = $this->views[$name] ?? throw new UnsafeSqlException('Нет такого представления.');
+
+            // Чек без товаров не относится ни к одной категории: при ограничении по категориям его не видно.
+            if (in_array($name, ['checks', 'sales_history'], true) && $scope?->categories === null && $this->documents()['unitemized']) {
+                $view = $name === 'checks' ? new Views\ChecksView(includeUnitemized: true) : new Views\SalesHistoryView(includeUnitemized: true);
+            }
+
             $definitions[] = $view->definition($scope);
         }
 
@@ -164,6 +301,15 @@ final class AmidSemanticCatalog implements SemanticCatalog
     public function dataWindow(string $view): array
     {
         $spec = $this->views[$view] ?? null;
+
+        if ($spec !== null && $this->isDocument($spec)) {
+            $window = $this->documents()['views'][$view] ?? null;
+
+            return $window === null
+                ? ['last_date' => null, 'last_day_complete' => true, 'first_date' => null, 'loaded' => false]
+                : [...$window, 'last_day_complete' => ! $spec instanceof Views\SalesHistoryView || $this->dataWindow('sales')['last_day_complete']];
+        }
+
         $date = $spec?->sourceDateColumn();
         if ($date === null) {
             return ['last_date' => null, 'last_day_complete' => true, 'first_date' => null];

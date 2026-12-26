@@ -31,16 +31,28 @@ Schedule::command('mart:refresh')
     ->runInBackground()
     ->sendOutputTo(storage_path('logs/mart-refresh.log'));
 
-// Розничная база на MS SQL Server: полная загрузка (чеки за 30 дней, справочники, остатки)
-// каждую ночь. Идёт около часа, поэтому ночью и по своему замку: обновление остатков днём
-// (mart:refresh) её не перебивает. Для остальных баз эта задача ничего не делает.
-Schedule::command('mart:sync')
+// Сохраняем историю чеков, перечитываем последние дни и весь пропущенный период.
+Schedule::command('mart:sync --preserve-history')
     ->timezone((string) config('one-c.sqlserver.timezone', 'Asia/Dushanbe'))
     ->dailyAt((string) config('one-c.sqlserver.full_load_at', '02:00'))
     ->when(fn (): bool => (bool) config('one-c.auto_refresh', true) && MartRefresher::connectedToSqlServer())
     ->withoutOverlapping(240)
     ->runInBackground()
     ->sendOutputTo(storage_path('logs/mart-sync.log'));
+
+// Закупки, списания, перемещения и остальные документы 1С. Выключено, пока не задано время MART_SQLSERVER_DOCUMENTS_AT.
+$documentsAt = trim((string) config('one-c.sqlserver.documents_at', ''));
+
+if (preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $documentsAt) === 1) {
+    foreach (['etl:sqlserver-extras', 'etl:sqlserver-supply'] as $documents) {
+        Schedule::command($documents.' --preserve-history')
+            ->timezone((string) config('one-c.sqlserver.timezone', 'Asia/Dushanbe'))
+            ->dailyAt($documentsAt)
+            ->when(fn (): bool => (bool) config('one-c.auto_refresh', true) && MartRefresher::connectedToSqlServer())
+            ->withoutOverlapping(480)
+            ->sendOutputTo(storage_path('logs/'.str_replace(':', '-', $documents).'.log'));
+    }
+}
 
 // Еженедельная полная перезагрузка данных в воскресенье в 04:00
 Schedule::command('etl:1c-to-clickhouse --full')

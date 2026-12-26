@@ -3,12 +3,14 @@
 declare(strict_types=1);
 
 use App\Contracts\StreamsExchangeRows;
+use App\Exceptions\UnsafeQueryException;
 use App\Models\OneCSetting;
 use App\Services\Analytics\MartSync;
 use App\Services\Analytics\SqlServerRetailLoader;
 use App\Services\Data\ClickHouseService;
 use App\Services\Data\OneCMysqlProbe;
 use App\Services\Data\ReadOnlyQueryGuard;
+use App\Services\Data\WindowsSqlServerReader;
 use Illuminate\Support\Carbon;
 
 /**
@@ -54,6 +56,11 @@ function retailSource(): object
 
             (new ReadOnlyQueryGuard)->assertReadOnly($sql);
 
+            if (str_contains($sql, 'NOT EXISTS')) {
+                yield [['sale_day' => '2026-12-01', 'sale_hour' => '11', 'doc' => 't', 'store_ref' => 'S1', 'revenue' => '0.40']];
+
+                return;
+            }
             if (str_contains($sql, 'AS cost_day')) {
                 yield [['cost_day' => '2026-12-01', 'store_ref' => 'S1', 'nom_ref' => RETAIL_SOLD_REF, 'price' => '100.00']];
 
@@ -117,6 +124,12 @@ function retailClickHouse(?int $builtRows = null, ?float $builtRevenue = null, i
         /** @var list<string> */
         public array $commands = [];
 
+        public int $missingDays = 0;
+
+        public int $copiedRows = 123;
+
+        public ?string $sourceUrl = null;
+
         /** @var array<string, list<array<string, mixed>>> */
         public array $inserted = [];
 
@@ -171,6 +184,23 @@ function retailClickHouse(?int $builtRows = null, ?float $builtRevenue = null, i
         public function query(string $query, array $params = []): array
         {
             $this->queries[] = $query;
+            if (str_contains($query, 'AS unitemized_rows')) {
+                return [['unitemized_rows' => 1, 'duplicates' => 0]];
+            }
+            if (str_contains($query, 'latest_sale')) {
+                return [['latest_sale' => '2026-12-02']];
+            }
+            if (str_contains($query, 'SELECT source_base_url')) {
+                $settings = retailSettings();
+
+                return [['source_base_url' => $this->sourceUrl ?? sprintf('sqlsrv://%s:%d/%s', $settings->mysql_host, $settings->sqlPort(), $settings->mysql_database)]];
+            }
+            if (str_contains($query, 'AS missing_days')) {
+                return [['existing_rows' => 125, 'history_rows' => 123, 'missing_days' => $this->missingDays]];
+            }
+            if (str_contains($query, 'AS combined_rows')) {
+                return [['combined_rows' => $this->copiedRows + 1, 'history_rows' => $this->copiedRows]];
+            }
             $sales = $this->inserted['src_sales'] ?? [];
             $stock = $this->inserted['src_stock'] ?? [];
             $revenue = array_sum(array_map(fn (array $r): float => (float) $r['revenue'], $sales));
@@ -237,6 +267,10 @@ function retailQueriesLike(object $source, string $needle): array
 {
     return array_values(array_filter($source->queries, fn (string $q): bool => str_contains($q, $needle)));
 }
+
+it('blocks writes before starting the Windows reader', function (): void {
+    expect(fn () => app(WindowsSqlServerReader::class)->select(retailSettings(), 'DELETE FROM sales'))->toThrow(UnsafeQueryException::class);
+});
 
 it('builds only read queries that the guard accepts', function (): void {
     $loader = retailLoader(retailSource(), retailClickHouse());
@@ -329,6 +363,25 @@ it('reads check lines in chunks of the configured number of days', function (): 
         ->and($chunks[0])->toContain("h._Date_Time >= '4026-12-01T00:00:00'")->toContain("h._Date_Time < '4026-12-03T00:00:00'")
         ->and($chunks[1])->toContain("h._Date_Time >= '4026-12-03T00:00:00'")->toContain("h._Date_Time < '4026-12-04T00:00:00'");
 });
+
+it('catches up missed days and carries only earlier sales into the verified night snapshot', function (): void {
+    config(['one-c.refresh_days' => 2]);
+    $ch = retailClickHouse();
+    $loader = retailLoader(retailSource(), $ch);
+    expect($loader->refreshDays(retailSettings(), new DateTimeImmutable('2026-12-06'), 90))->toBe(6);
+    $report = $loader->load(retailSettings(), 3, new DateTimeImmutable('2026-12-03'), null, ['sales'], true);
+    expect($report['stats']['preserved_rows'])->toBe(123)
+        ->and($ch->origin['etl_runs'][0])->toMatchArray(['sales_rows' => 124, 'full_reload' => 0])
+        ->and(implode("\n", $ch->commands))->toContain("sales WHERE date < '2026-12-01'", 'EXCHANGE TABLES')->not->toContain('orders_new');
+});
+
+it('does not publish a nightly snapshot with missing days, lost history or a different source', function (string $fault): void {
+    $ch = retailClickHouse();
+    $ch->$fault = $fault === 'sourceUrl' ? 'another' : 1;
+    expect(fn () => retailLoader(retailSource(), $ch)->load(retailSettings(), 3, new DateTimeImmutable('2026-12-03'), null, ['sales'], true))->toThrow(RuntimeException::class)
+        ->and(implode("\n", $ch->commands))->not->toContain('EXCHANGE TABLES')
+        ->and($ch->origin)->toBeEmpty();
+})->with(['missingDays', 'copiedRows', 'sourceUrl']);
 
 it('loads sales and stock, and swaps the mart only after the check', function (): void {
     $source = retailSource();

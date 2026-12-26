@@ -94,6 +94,8 @@ final class SqlServerRetailExtrasLoader
         ],
     ];
 
+    use KeepsMartHistory;
+
     /** @var callable(string): void */
     private $log;
 
@@ -140,8 +142,13 @@ final class SqlServerRetailExtrasLoader
         DateTimeImmutable $today,
         array $entities = self::ENTITIES,
         ?callable $log = null,
+        bool $preserveHistory = false,
     ): array {
         $this->log = $log ?? static function (string $message): void {};
+
+        if ($preserveHistory) {
+            $this->assertSameSource($settings);
+        }
 
         if ($days < 1 || $days > 400) {
             throw new InvalidArgumentException('Окно должно быть от 1 до 400 дней.');
@@ -171,12 +178,21 @@ final class SqlServerRetailExtrasLoader
                 $this->clickHouse->command(sprintf('CREATE TABLE IF NOT EXISTS %s.%s (%s) %s', $this->database(), $entity, self::TABLES[$entity]['columns'], self::TABLES[$entity]['storage']));
                 $this->prepareShadow($entity);
 
+                $start = $preserveHistory ? $this->historyStart($entity, $from, $to) : $from;
+
                 [$entityRows, $entityStats, $entityWarnings] = match ($entity) {
-                    self::ENTITY_WRITEOFFS => $this->loadWriteoffs($settings, $from, $to),
-                    self::ENTITY_COST_HISTORY => $this->loadCostHistory($settings, $from, $to),
-                    self::ENTITY_PRICE_HISTORY => $this->loadPriceHistory($settings, $from, $to),
-                    self::ENTITY_STOCK_MOVEMENTS => $this->loadStockMovements($settings, $from, $to),
+                    self::ENTITY_WRITEOFFS => $this->loadWriteoffs($settings, $start, $to),
+                    self::ENTITY_COST_HISTORY => $this->loadCostHistory($settings, $start, $to),
+                    self::ENTITY_PRICE_HISTORY => $this->loadPriceHistory($settings, $start, $to),
+                    self::ENTITY_STOCK_MOVEMENTS => $this->loadStockMovements($settings, $start, $to),
                 };
+
+                if ($preserveHistory) {
+                    // Себестоимость читается с первого числа месяца начала окна: с того же дня она и заменяется.
+                    $replacedFrom = $entity === self::ENTITY_COST_HISTORY ? $start->modify('first day of this month') : $start;
+                    $kept = $this->keepHistory($entity, $replacedFrom, $entityRows);
+                    $this->say(sprintf('  сохранено прежних строк: %s', number_format($kept, 0, ',', ' ')));
+                }
 
                 $this->swap($entity);
                 $this->say(sprintf('  %s подменена: %s строк', $entity, number_format($entityRows, 0, ',', ' ')));

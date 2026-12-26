@@ -16,7 +16,7 @@ use Illuminate\Support\Facades\Auth;
  *
  * Остатки, движения, списания, перемещения и пересчёты — «Остатки и склады»; справочник товаров сам по себе —
  * «Номенклатура»; остальное — «Аналитика продаж». Справочники товаров и магазинов рядом с другими данными отдельного
- * права не требуют. Бухгалтерские проводки ни к одному разделу не относятся: их видит только администратор.
+ * права не требуют. Проводки, касса, банк и налоги ни к одному разделу не относятся: их видит только администратор.
  */
 final class ViewAccess
 {
@@ -28,13 +28,24 @@ final class ViewAccess
 
     public const WAREHOUSE_VIEWS = [
         'stock', 'stock_coverage', 'writeoffs', 'transfers', 'stock_movements', 'recounts', 'inventory_counts', 'stock_surpluses', 'pending_differences',
+        'transfer_orders', 'warehouse_orders', 'assembly', 'accounting_writeoffs', 'accounting_transfers', 'material_issues',
+        'retail_inbound_surplus', 'expected_goods', 'organization_stock', 'organization_movements',
     ];
 
     /** Закупки и перемещения одной таблицей: нужны оба права. */
     private const MIXED_VIEWS = ['store_supplies'];
 
-    /** Оплата труда и расчёты с владельцами: права для них на странице ролей нет, поэтому открыты только администратору. */
-    public const ADMIN_VIEWS = ['ledger'];
+    /** Свойства товара без продаж и остатков. */
+    private const PRODUCT_VIEWS = ['barcodes', 'packaging', 'product_segments'];
+
+    /**
+     * Деньги компании: оплата труда, расчёты с владельцами, касса, банк и налоги. Права для них на странице ролей нет,
+     * поэтому открыты только администратору.
+     */
+    public const ADMIN_VIEWS = [
+        'ledger', 'cash_in_documents', 'cash_in_lines', 'cash_out_documents', 'cash_out_lines', 'retail_cash_in', 'retail_cash_out',
+        'bank_receipts', 'bank_receipt_lines', 'cash_in_transit', 'cash_movements', 'cash_register_money', 'input_vat', 'vat_sales_book',
+    ];
 
     private const DICTIONARY_VIEWS = ['products', 'stores'];
 
@@ -77,6 +88,7 @@ final class ViewAccess
         return array_values(array_unique(array_merge(...array_values(array_map(static fn (string $view): array => match (true) {
             in_array($view, self::MIXED_VIEWS, true) => [self::ANALYTICS, self::WAREHOUSE],
             in_array($view, self::WAREHOUSE_VIEWS, true) => [self::WAREHOUSE],
+            in_array($view, self::PRODUCT_VIEWS, true) => [self::NOMENCLATURE],
             default => [self::ANALYTICS],
         }, $facts)))));
     }

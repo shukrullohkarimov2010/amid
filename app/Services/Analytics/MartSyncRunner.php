@@ -26,8 +26,10 @@ class MartSyncRunner
      * @param  string|null  $resumeFrom  Y-m-d: дозагрузить продажи с этого дня, ничего не заменяя.
      *                                   Нужен для ручного исправления хвоста; обычная выгрузка
      *                                   докачивается сама — по контрольной точке.
+     * @param  bool  $nightly  ночное обновление розничной базы: историю только сохранять. Чужая база — ошибка, а не замена.
+     * @param  bool  $replace  заменить продажи целиком, даже если они из этой же базы
      */
-    public function run(?string $resumeFrom = null): void
+    public function run(?string $resumeFrom = null, bool $nightly = false, bool $replace = false): void
     {
         $settings = OneCSetting::getActive();
 
@@ -36,6 +38,9 @@ class MartSyncRunner
         }
 
         $viaSql = $settings->hasMysqlConnection();
+        if ($nightly && (! $viaSql || $settings->sqlDriver() !== 'sqlsrv')) {
+            return;
+        }
         $source = $viaSql
             ? sprintf('%s · %s', OneCSetting::SQL_DRIVERS[$settings->sqlDriver()] ?? 'SQL', $settings->mysql_database)
             : '1С · '.(string) parse_url((string) $settings->base_url, PHP_URL_HOST);
@@ -48,8 +53,7 @@ class MartSyncRunner
 
         try {
             $exitCode = match (true) {
-                // У розничной базы на MS SQL Server своя выгрузка: она всегда заменяет витрину целиком.
-                $viaSql && $settings->sqlDriver() === 'sqlsrv' => Artisan::call('etl:sqlserver-to-clickhouse'),
+                $viaSql && $settings->sqlDriver() === 'sqlsrv' => Artisan::call('etl:sqlserver-to-clickhouse', $this->keepsHistory($settings, $nightly, $replace) ? ['--preserve-history' => true] : []),
                 $viaSql => Artisan::call('etl:mysql-to-clickhouse', $resumeFrom === null
                     ? ['--replace' => true]
                     : ['--only' => 'sales', '--date-from' => $resumeFrom]),
@@ -77,6 +81,15 @@ class MartSyncRunner
 
             $this->sync->fail($exception->getMessage());
         }
+    }
+
+    /**
+     * Продажи этой же базы не заменяются окном загрузки: кнопка «Загрузить данные» иначе стирала бы всё старше трёх месяцев.
+     * Новая база заменяет витрину целиком.
+     */
+    private function keepsHistory(OneCSetting $settings, bool $nightly, bool $replace): bool
+    {
+        return $nightly || (! $replace && app(SqlServerRetailLoader::class)->holdsSalesOf($settings));
     }
 
     /**

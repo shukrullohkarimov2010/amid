@@ -22,6 +22,11 @@ return [
     'sqlserver' => [
         'timezone' => env('MART_SQLSERVER_TZ', 'Asia/Dushanbe'),
         'full_load_at' => env('MART_SQLSERVER_FULL_AT', '02:00'),
+        // Сколько последних дней перечитывать, сохраняя историю: чеки и документы приходят в 1С и задним числом.
+        'reread_days' => (int) env('MART_SQLSERVER_REREAD_DAYS', 31),
+        // Когда ночью обновлять закупки, списания, перемещения и остальные документы (например, 04:30).
+        // Пусто — не обновлять: это лишнее чтение рабочей 1С, его включает владелец базы.
+        'documents_at' => env('MART_SQLSERVER_DOCUMENTS_AT', ''),
         'stock_every_minutes' => (int) env('MART_SQLSERVER_STOCK_MINUTES', 60),
         'stock_from' => env('MART_SQLSERVER_STOCK_FROM', '06:00'),
         'stock_to' => env('MART_SQLSERVER_STOCK_TO', '23:00'),

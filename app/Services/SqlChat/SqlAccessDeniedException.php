@@ -24,7 +24,7 @@ final class SqlAccessDeniedException extends RuntimeException
 
     public static function adminOnly(): self
     {
-        return new self('Бухгалтерские проводки открыты только администратору, поэтому эти данные показать нельзя.');
+        return new self('Данные бухгалтерии, кассы, банка и налогов открыты только администратору, поэтому показать их нельзя.');
     }
 
     public static function noCategories(): self

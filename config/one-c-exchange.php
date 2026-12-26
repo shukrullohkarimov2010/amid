@@ -151,6 +151,7 @@ return [
      * по четырёхчастному имени отбор по дню на сторону 1С передаёт.
      */
     'sqlserver_retail' => [
+        'powershell' => env('MART_SQLSERVER_PWSH'),
         'schema' => env('EXCHANGE_SQLSRV_SCHEMA', 'raw_roz'),
 
         // Доверять сертификату сервера (самоподписанный сертификат внутренней сети).
@@ -185,6 +186,7 @@ return [
                 'operation' => '_Fld10248RRef',
                 'store' => '_Fld10260RRef',
                 'status' => '_Fld10274RRef',
+                'amount' => '_Fld10275',
             ],
             'lines_columns' => [
                 'header' => '_Document445_IDRRef',

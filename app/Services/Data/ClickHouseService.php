@@ -465,6 +465,13 @@ class ClickHouseService
         }
 
         if (! $response->successful()) {
+            /** Профиль с закреплённым readonly=2 запрещает менять даже сам режим. Оба режима исключают запись. */
+            if (str_contains($url, '&readonly=1&')
+                && str_contains($response->body(), "Cannot modify 'readonly' setting in readonly mode")
+                && (str_contains($response->body(), 'Code: 164.') || $response->header('X-ClickHouse-Exception-Code') === '164')) {
+                return $this->readBody(str_replace('&readonly=1&', '&readonly=2&', $url), $user, $safeQuery);
+            }
+
             Log::error('ClickHouse read query rejected', [
                 'status' => $response->status(),
                 'body' => mb_substr($response->body(), 0, 500),

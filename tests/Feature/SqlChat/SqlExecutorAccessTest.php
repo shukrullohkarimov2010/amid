@@ -103,3 +103,24 @@ it('gives the model a repairable hint without paths or passwords', function (str
     'timeout' => ['Code: 159. DB::Exception: Timeout exceeded (TIMEOUT_EXCEEDED)', '159', 'лимит ресурсов'],
     'memory' => ['Code: 241. DB::Exception: Memory limit (MEMORY_LIMIT_EXCEEDED)', '241', 'лимит ресурсов'],
 ]);
+
+it('retries only an explicitly fixed readonly profile with the same SQL and resource limits', function (): void {
+    Http::fakeSequence()
+        ->push("Code: 164. DB::Exception: Cannot modify 'readonly' setting in readonly mode", 500)
+        ->push(['meta' => [['name' => 'total', 'type' => 'UInt64']], 'data' => [['total' => 8]]]);
+    $sql = app(SqlValidator::class)->validate('SELECT count() AS total FROM cash_in_documents');
+    expect(app(SqlExecutor::class)->run($sql, null)->rows[0]['total'])->toBe(8);
+    Http::assertSentCount(2);
+    $first = Http::recorded()[0][0];
+    $second = Http::recorded()[1][0];
+    expect($first->url())->toContain('readonly=1', 'max_rows_to_read=')
+        ->and($second->url())->toBe(str_replace('readonly=1', 'readonly=2', $first->url()))
+        ->and($second->body())->toBe($first->body());
+});
+
+it('keeps unrelated read permission failures closed', function (): void {
+    Http::fakeSequence()->push('Code: 164. Read denied', 500);
+    $sql = app(SqlValidator::class)->validate('SELECT count() AS total FROM cash_in_documents');
+    expect(fn () => app(SqlExecutor::class)->run($sql, null))->toThrow(SqlExecutionException::class);
+    Http::assertSentCount(1);
+});

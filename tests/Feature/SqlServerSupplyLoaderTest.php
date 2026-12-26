@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Contracts\StreamsExchangeRows;
 use App\Models\OneCSetting;
+use App\Services\Analytics\MartDetails;
 use App\Services\Analytics\SqlServerSupplyLoader;
 use App\Services\Data\ClickHouseService;
 use App\Services\Data\ReadOnlyQueryGuard;
@@ -129,12 +130,17 @@ it('reads from the sources with read-only queries the guard accepts, every one f
             $this->assertStringContainsString("'4026-12-06'", $sql, $entity);
         }
 
-        $this->assertStringNotContainsString('_AccumRgT', $sql, $entity);
+        if ($entity === 'organization_stock') {
+            $this->assertStringContainsString('_AccumRgT18168', $sql);
+            $this->assertStringContainsString("d._Period='5999-11-01T00:00:00'", $sql);
+        } else {
+            $this->assertStringNotContainsString('_AccumRgT', $sql, $entity);
+        }
 
         // Таблицы 1С называются с ведущим подчёркиванием (_Document981): без него источник отвечает «таблицы нет».
         $this->assertDoesNotMatchRegularExpression('/\.dbo\.(?!_)/', $sql, $entity);
 
-        if (str_contains($sql, ' JOIN ')) {
+        if (str_contains($sql, ' JOIN ') && (str_contains($sql, '_VT') || ! in_array($entity, MartDetails::ENTITIES, true))) {
             $this->assertStringContainsString('d._IDRRef = t._', $sql, $entity);
         }
 

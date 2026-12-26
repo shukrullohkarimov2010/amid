@@ -16,6 +16,8 @@ final class ChecksView extends ViewSpec
 {
     use CommonColumns;
 
+    public function __construct(private readonly bool $includeUnitemized = false) {}
+
     public function name(): string
     {
         return 'checks';
@@ -60,6 +62,9 @@ final class ChecksView extends ViewSpec
             .'FROM (SELECT t.date AS t_date, any(t.hour) AS hour, '.Fragments::storeName('t.warehouse').' AS store, '
             .Fragments::storeNumber('t.warehouse').' AS store_number, t.document_id AS document_id, count() AS lines, '
             ."uniqExact(t.sku) AS distinct_items, sum(t.revenue) AS revenue FROM {$sales} AS t WHERE {$where} "
-            .'GROUP BY t.date, t.warehouse, t.document_id)';
+            .'GROUP BY t.date, t.warehouse, t.document_id)'
+            .($this->includeUnitemized ? ' UNION ALL SELECT t.date AS date, toUInt8(t.date <= '.Fragments::completeThroughSales().') AS day_complete, t.hour AS hour, '
+                .Fragments::storeName('t.warehouse').' AS store, '.Fragments::storeNumber('t.warehouse').' AS store_number, t.document_id AS document_id, '
+                .'toUInt64(0) AS lines, toUInt64(0) AS distinct_items, t.revenue AS revenue FROM '.Fragments::unitemizedChecks()." AS t WHERE {$where}" : '');
     }
 }

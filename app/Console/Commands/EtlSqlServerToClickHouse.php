@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Console\Commands;
 
+use App\Console\Commands\Concerns\LoadsFromSqlServer;
 use App\Models\OneCSetting;
 use App\Services\Analytics\SqlServerRetailLoader;
 use DateTimeImmutable;
@@ -19,7 +20,10 @@ use Throwable;
  */
 final class EtlSqlServerToClickHouse extends Command
 {
+    use LoadsFromSqlServer;
+
     protected $signature = 'etl:sqlserver-to-clickhouse
+        {--preserve-history : Сохранить предыдущие продажи той же базы и обновить последние дни}
         {--days= : Сколько последних дней продаж выгрузить, считая сегодняшний (по умолчанию окно в месяцах из настройки)}
         {--only= : Что выгрузить: sales, stock (через запятую). Остатки читаются быстро и не требуют перечитывать чеки}
         {--dry-run : Только показать, что будет прочитано, ничего не читая и не записывая}';
@@ -42,13 +46,24 @@ final class EtlSqlServerToClickHouse extends Command
             return self::FAILURE;
         }
 
-        if (! in_array('sqlsrv', \PDO::getAvailableDrivers(), true)) {
-            $this->error('В PHP не загружено расширение pdo_sqlsrv: подключиться к MS SQL Server нечем.');
+        $loader = $this->withSqlServerSource($loader);
 
+        if ($loader === null) {
             return self::FAILURE;
         }
 
+        $preserve = (bool) $this->option('preserve-history');
+        $today = $preserve ? $this->storeToday() : new DateTimeImmutable('today');
         $days = $this->days();
+        if ($preserve && ! $this->option('dry-run')) {
+            try {
+                $days = $loader->refreshDays($settings, $today, $days);
+            } catch (Throwable $exception) {
+                $this->error($exception->getMessage());
+
+                return self::FAILURE;
+            }
+        }
 
         $this->info(sprintf(
             'Источник: sqlsrv://%s:%d/%s, продажи за %d дн.',
@@ -72,9 +87,10 @@ final class EtlSqlServerToClickHouse extends Command
             $report = $loader->load(
                 $settings,
                 $days,
-                new DateTimeImmutable('today'),
+                $today,
                 fn (string $line) => $this->line($line),
                 $this->entities(),
+                $preserve,
             );
         } catch (Throwable $exception) {
             $this->error('Выгрузка остановлена: '.$exception->getMessage());

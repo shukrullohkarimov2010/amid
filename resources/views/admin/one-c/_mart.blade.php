@@ -53,7 +53,11 @@
             <table class="w-full text-left text-sm">
                 <tbody class="divide-y divide-line">
                     <tr>
-                        <th scope="row" class="w-1/3 bg-graphite-50 px-4 py-2.5 font-medium text-graphite-700">Продажи</th>
+                        <th scope="row" class="w-1/3 bg-graphite-50 px-4 py-2.5 font-medium text-graphite-700">Продажи по отчётам розницы</th>
+                        <td id="mart-cov-reports" class="px-4 py-2.5 text-graphite-900">—</td>
+                    </tr>
+                    <tr>
+                        <th scope="row" class="w-1/3 bg-graphite-50 px-4 py-2.5 font-medium text-graphite-700">Продажи по чекам</th>
                         <td id="mart-cov-sales" class="px-4 py-2.5 text-graphite-900">—</td>
                     </tr>
                     <tr>
@@ -163,7 +167,7 @@
         // Что и каким тоном сказать про витрину. Текст без технических деталей.
         function headline(c) {
             const sales = c.sales || {};
-            const first = fmtDate(sales.first_date), last = fmtDate(sales.last_date);
+            const first = fmtDate(c.retail_reports?.first_date || sales.first_date), last = fmtDate(sales.last_date);
             const lag = typeof sales.lag_days === 'number' ? sales.lag_days : null;
 
             switch (c.state) {
@@ -175,7 +179,7 @@
                 case 'stale':
                     return {
                         tone: 'warn',
-                        text: `Данные устарели: последняя продажа ${last ?? dash}` + (lag === null ? '' : ` (отстаёт на ${lag} дн.)`),
+                        text: (c.retail_reports ? `Данные устарели: продажи с ${first ?? dash} по ${last ?? dash}` : `Данные устарели: последняя продажа ${last ?? dash}`) + (lag === null ? '' : ` (отстаёт на ${lag} дн.)`),
                     };
                 case 'empty':
                     return { tone: 'calm', text: 'Витрина пуста — данных нет, загрузите данные' };
@@ -201,10 +205,18 @@
             toneClasses[said.tone].forEach((cls) => box.classList.add(cls));
             $('mart-cov-headline').textContent = said.text;
 
+            const reports = c.retail_reports;
+            $('mart-cov-reports').closest('tr').hidden = !reports;
+            $('mart-cov-reports').textContent = reports
+                ? `${fmtDate(reports.first_date)} — ${fmtDate(reports.last_date)}, отчётов: ${count(reports.rows)}. Количество чеков и средний чек недоступны.`
+                : dash;
             const sales = c.sales || {};
             const first = fmtDate(sales.first_date), last = fmtDate(sales.last_date);
+            const partial = reports && reports.first_check_stores < reports.first_report_stores
+                ? `. За ${first} чеки есть по ${reports.first_check_stores} магазинам, отчёты — по ${reports.first_report_stores}. Выручка за этот день неполная.`
+                : '';
             $('mart-cov-sales').textContent = first && last
-                ? `${first} — ${last}, строк: ${count(sales.rows)}`
+                ? `${first} — ${last}, строк: ${count(sales.rows)}` + partial
                 : (sales.rows ? `строк: ${count(sales.rows)}` : dash);
             $('mart-cov-stock').textContent = fmtDate((c.stock || {}).balance_date) ?? dash;
             $('mart-cov-products').textContent = count(c.nomenclature_rows);

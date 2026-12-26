@@ -4,10 +4,9 @@ declare(strict_types=1);
 
 namespace App\Console\Commands;
 
+use App\Console\Commands\Concerns\LoadsFromSqlServer;
 use App\Models\OneCSetting;
-use App\Services\Analytics\SqlServerRetailLoader;
 use App\Services\Analytics\SqlServerSupplyLoader;
-use DateTimeImmutable;
 use Illuminate\Console\Command;
 use Throwable;
 
@@ -20,9 +19,13 @@ use Throwable;
  */
 final class EtlSqlServerSupplyToClickHouse extends Command
 {
+    use LoadsFromSqlServer;
+
     protected $signature = 'etl:sqlserver-supply
+        {--preserve-history : Перечитать последние дни, а более ранние данные той же базы сохранить}
+        {--days= : Сколько последних дней перечитать (по умолчанию окно в месяцах, с сохранением истории — дни из настройки)}
         {--months= : Окно в месяцах: с той же даты столько месяцев назад по сегодня (по умолчанию — окно продаж из настройки)}
-        {--only= : Что выгрузить, через запятую (без параметра — всё): suppliers, purchases, supplier_settlements, supplier_orders, delivery_cost, supplier_items, receipts, supplier_returns, customer_returns, transfers, recounts, stock_surpluses, inventory_counts, customer_settlements, discount_card_sales, card_payments, pending_surplus_shortage}
+        {--only= : Что выгрузить, через запятую (без параметра — всё; полный список называет ошибка при неверном имени)}
         {--dry-run : Только показать, что будет прочитано, ничего не читая и не записывая}';
 
     protected $description = 'ETL: поставщики, закупки, поступления и возвраты, перемещения, пересчёты из баз 1С (MS SQL Server)';
@@ -43,14 +46,15 @@ final class EtlSqlServerSupplyToClickHouse extends Command
             return self::FAILURE;
         }
 
-        if (! in_array('sqlsrv', \PDO::getAvailableDrivers(), true)) {
-            $this->error('В PHP не загружено расширение pdo_sqlsrv: подключиться к MS SQL Server нечем.');
+        $loader = $this->withSqlServerSource($loader);
 
+        if ($loader === null) {
             return self::FAILURE;
         }
 
         $entities = $this->entities();
-        $days = $this->days();
+        $preserve = (bool) $this->option('preserve-history');
+        $days = $this->windowDays($preserve);
 
         $this->info(sprintf(
             'Источник: sqlsrv://%s:%d/%s, окно %d дн., выбрано: %s.',
@@ -75,9 +79,10 @@ final class EtlSqlServerSupplyToClickHouse extends Command
             $report = $loader->load(
                 $settings,
                 $days,
-                new DateTimeImmutable('today'),
+                $this->storeToday(),
                 $entities,
                 fn (string $line) => $this->line($line),
+                $preserve,
             );
         } catch (Throwable $exception) {
             $this->error('Выгрузка остановлена: '.$exception->getMessage());
@@ -113,15 +118,5 @@ final class EtlSqlServerSupplyToClickHouse extends Command
         }
 
         return array_values(array_filter(array_map(trim(...), explode(',', $only))));
-    }
-
-    private function days(): int
-    {
-        $option = $this->option('months');
-        $months = is_string($option) && $option !== ''
-            ? (int) $option
-            : max(1, (int) config('one-c-exchange.sqlserver_retail.window_months', 3));
-
-        return SqlServerRetailLoader::daysForMonths(new DateTimeImmutable('today'), $months);
     }
 }
