@@ -30,6 +30,8 @@ use RuntimeException;
  */
 final class SqlServerRetailExtrasLoader
 {
+    use KeepsMartHistory;
+
     public const ENTITY_WRITEOFFS = 'writeoffs';
 
     public const ENTITY_COST_HISTORY = 'cost_history';
@@ -93,8 +95,6 @@ final class SqlServerRetailExtrasLoader
             'storage' => 'ENGINE = MergeTree PARTITION BY toYYYYMM(date) ORDER BY (date, warehouse, sku)',
         ],
     ];
-
-    use KeepsMartHistory;
 
     /** @var callable(string): void */
     private $log;

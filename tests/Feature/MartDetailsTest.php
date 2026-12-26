@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Exceptions\CategoryScopeViolationException;
+use App\Models\User;
 use App\Services\Analytics\MartDetails;
 use App\Services\Analytics\SqlServerSupplyLoader;
 use App\Services\Authorization\AccessScope;
@@ -15,28 +16,54 @@ use App\Services\SqlChat\Catalog\Fragments;
 use App\Services\SqlChat\Catalog\Views\MartDetailView;
 use App\Services\SqlChat\Catalog\Views\OperationsView;
 use App\Services\SqlChat\Catalog\Views\SalesHistoryView;
+use App\Services\SqlChat\Catalog\ViewSpec;
 use App\Services\SqlChat\Contracts\SemanticCatalog;
 use App\Services\SqlChat\Contracts\SqlExecutor;
 use App\Services\SqlChat\Contracts\SqlValidator;
 use App\Services\SqlChat\SqlAccessDeniedException;
 use App\Services\SqlChat\ViewAccess;
+use Database\Seeders\RoleAndPermissionSeeder;
 use Illuminate\Support\Facades\Cache;
 
-it('counts documents without items only in unrestricted categories and never as products', function (): void {
-    Cache::forget('sqlchat.tables.'.Fragments::db());
+/**
+ * Витрина, в которой загружены только эти таблицы: ответ на список таблиц и на один запрос об их строках и датах.
+ *
+ * @param  array<string, array{0: int, 1: string|null, 2: string|null}>  $tables  строк, первый день, последний день
+ */
+function documentsWarehouse(array $tables): ClickHouseService
+{
     $warehouse = Mockery::mock(ClickHouseService::class);
-    $warehouse->shouldReceive('readQuery')->once()->andReturn([['name' => 'sales_unitemized']]);
-    $catalog = new AmidSemanticCatalog($warehouse);
+    $warehouse->shouldReceive('readQuery')->with(Mockery::on(fn (string $sql): bool => str_starts_with($sql, 'SHOW TABLES')))->once()
+        ->andReturn(array_map(fn (string $name): array => ['name' => $name], array_keys($tables)));
+    $warehouse->shouldReceive('readQuery')->with(Mockery::on(fn (string $sql): bool => str_contains($sql, 'AS source')))->atMost()->once()
+        ->andReturn(array_map(fn (string $name, array $row): array => ['source' => $name, 'total' => $row[0], 'first_date' => $row[1], 'last_date' => $row[2]], array_keys($tables), $tables));
+    $warehouse->shouldReceive('readQuery')->andReturn([['first_date' => '2026-09-01', 'last_date' => '2026-12-22', 'last_day_complete' => 1]]);
+
+    return $warehouse;
+}
+
+/** Все дополнительные таблицы загружены: проверяется сам каталог, а не то, что лежит в витрине этого компьютера. */
+function publishAllDocuments(): void
+{
+    $window = ['first_date' => '2025-01-01', 'last_date' => '2026-12-22'];
+    $names = array_map(fn (ViewSpec $view): string => $view->name(), [new SalesHistoryView, new SalesHistoryView(byProduct: true), ...MartDetailView::all(), ...OperationsView::all()]);
+
+    Cache::put('sqlchat.documents.'.Fragments::db(), ['views' => array_fill_keys($names, $window), 'unitemized' => true], 60);
+    app()->forgetScopedInstances();
+}
+
+it('counts documents without items only in unrestricted categories and never as products', function (): void {
+    $catalog = new AmidSemanticCatalog(documentsWarehouse(['sales_unitemized' => [12, '2026-11-01', '2026-12-20']]));
     $checks = $catalog->withClause(['checks'], new AccessScope(stores: ['Магазин 1']));
     expect($checks)->toContain('sales_unitemized', 'toUInt64(0) AS lines')
         ->and(substr_count($checks, "t.warehouse IN ('Магазин 1')"))->toBe(2)
         ->and($catalog->withClause(['sales_history'], null))->toContain('sales_unitemized')
         ->and($catalog->withClause(['checks'], new AccessScope(['Хлеб'])))->not->toContain('sales_unitemized')
         ->and($catalog->withClause(['product_sales_history'], null))->not->toContain('sales_unitemized');
-    Cache::forget('sqlchat.tables.'.Fragments::db());
 });
 
 it('keeps history separated from check KPIs and applies access restrictions to both sources', function (): void {
+    publishAllDocuments();
     $catalog = app(SemanticCatalog::class);
     $scope = new AccessScope(['Хлеб'], ['Магазин 2']);
     $sql = $catalog->withClause(['product_sales_history'], $scope);
@@ -62,6 +89,7 @@ it('takes only reports before the first network check and never double counts th
 });
 
 it('matches the published detail schema to scoped chat views', function (): void {
+    publishAllDocuments();
     $definitions = app(SqlServerSupplyLoader::class)->definitions();
     $views = MartDetailView::all();
     expect(array_map(fn (MartDetailView $v): string => $v->name(), $views))->toBe(MartDetails::ENTITIES);
@@ -114,67 +142,117 @@ it('denies unscoped reads and filters orders before aggregation', function (): v
         ->and(fn () => StoreScope::run(['Магазин 2'], fn () => AccessScope::assertScoped('SELECT amount FROM analytics.cash_out_documents')))->toThrow(CategoryScopeViolationException::class);
 });
 
-it('exposes published documents only after the shadow table has gone', function (): void {
-    Cache::forget('sqlchat.tables.'.config('services.clickhouse.database'));
+it('shows the model only the documents that are loaded and hold rows', function (): void {
+    $catalog = new AmidSemanticCatalog(documentsWarehouse([
+        'cash_in_documents' => [40, '2026-09-01', '2026-12-20'],
+        // Пустую таблицу оставляет прерванная первая загрузка: «0 документов» по ней было бы неправдой.
+        'check_payments' => [0, null, null],
+        'job_price_documents_new' => [5, null, null],
+    ]));
+
+    expect($catalog->promptText())->toContain('cash_in_documents —', 'складывать НЕЛЬЗЯ')->not->toContain('check_payments —', 'price_documents —', 'sales_history —')
+        ->and($catalog->viewNames())->toContain('cash_in_documents', 'sales', 'ledger')->not->toContain('check_payments')
+        ->and($catalog->hasView('check_payments'))->toBeFalse()
+        ->and($catalog->dataWindow('cash_in_documents'))->toMatchArray(['first_date' => '2026-09-01', 'last_date' => '2026-12-20'])
+        ->and($catalog->dataWindow('check_payments'))->toMatchArray(['loaded' => false, 'last_date' => null]);
+});
+
+it('answers about the main views without asking the mart which documents are loaded', function (): void {
     $warehouse = Mockery::mock(ClickHouseService::class);
-    $warehouse->shouldReceive('readQuery')->once()->andReturn([['name' => 'cash_in_documents'], ['name' => 'check_payments'], ['name' => 'job_check_payments_new']]);
+    $warehouse->shouldNotReceive('readQuery');
     $catalog = new AmidSemanticCatalog($warehouse);
-    expect($catalog->promptText())->toContain('cash_in_documents —')->not->toContain('check_payments —', 'price_documents —');
-    Cache::forget('sqlchat.tables.'.config('services.clickhouse.database'));
+
+    expect($catalog->hasView('sales'))->toBeTrue()->and($catalog->hasView('etl_runs'))->toBeFalse();
 });
 
-it('keeps the full document catalog inside the model budget', function (): void {
-    Cache::forget('sqlchat.tables.'.config('services.clickhouse.database'));
+it('keeps answering about sales when the list of loaded documents cannot be read', function (): void {
     $warehouse = Mockery::mock(ClickHouseService::class);
-    $names = [...MartDetails::ENTITIES, ...array_map(fn (OperationsView $view): string => $view->name(), OperationsView::all())];
-    $warehouse->shouldReceive('readQuery')->once()->andReturn(array_map(fn (string $name): array => ['name' => $name], $names));
-    $text = (new AmidSemanticCatalog($warehouse))->promptText('Бухгалтерские проводки по счетам');
-    Cache::forget('sqlchat.tables.'.config('services.clickhouse.database'));
-    expect($text)->toContain(...$names)->toContain('sum(entries)', 'accounting_code')->not->toContain('ledger_entries');
-    expect(mb_strlen($text))->toBeLessThan(29000);
+    $warehouse->shouldReceive('readQuery')->andThrow(new RuntimeException('нет связи'));
+    $catalog = new AmidSemanticCatalog($warehouse);
+
+    expect($catalog->viewNames())->toContain('sales', 'stock')->not->toContain('cash_in_documents')
+        ->and(Cache::has('sqlchat.documents.'.Fragments::db()))->toBeFalse('Сбой не запоминается: через минуту таблицы снова видны.');
 });
 
-it('matches operational fields to the loader and restricts multi-store and financial data', function (): void {
-    $definitions = app(SqlServerSupplyLoader::class)->definitions();
-    foreach (OperationsView::all() as $view) {
-        $name = $view->name();
-        if ($name !== 'stock_movements') {
-            $fields = explode(', ', $definitions[$name]['columns']);
-            foreach ($fields as $field) {
-                [$key,$type] = explode(' ', $field);
-                expect($view->definition(null))->toContain('t.'.$key);
-                if ($key !== 'warehouse') {
-                    expect($view->column($key)?->type)->toBe($type);
-                }
+it('offers sales reports only when they start before the first check', function (string $firstReport, bool $offered): void {
+    $catalog = new AmidSemanticCatalog(documentsWarehouse(['retail_sales_reports' => [900, $firstReport, '2026-12-20']]));
+
+    expect(in_array('sales_history', $catalog->viewNames(), true))->toBe($offered);
+
+    if ($offered) {
+        expect($catalog->promptText())->toContain('чеки (sales, checks) есть с 2026-09-01')
+            ->and($catalog->dataWindow('sales_history'))->toMatchArray(['first_date' => $firstReport, 'last_date' => '2026-12-22']);
+    }
+})->with(['раньше чеков' => ['2025-01-01', true], 'не раньше чеков' => ['2026-09-01', false]]);
+
+it('explains every column of every view and keeps the full catalog inside the model budget', function (): void {
+    publishAllDocuments();
+    $catalog = app(SemanticCatalog::class);
+    $text = $catalog->promptText();
+    $views = (new ReflectionProperty(AmidSemanticCatalog::class, 'views'))->getValue($catalog);
+    $unexplained = [];
+
+    foreach ($views as $name => $view) {
+        expect($text)->toContain($name.' — '.$view->title(), $view->description());
+
+        foreach ($view->columns() as $column) {
+            if (! str_contains($text, $column->description)) {
+                $unexplained[] = $name.'.'.$column->name;
             }
         }
-        expect($view->storeColumns())->toBe(AccessScope::storeColumns($name));
-        app(SqlValidator::class)->validate('SELECT '.implode(', ', $view->columnNames())." FROM {$name} LIMIT 2");
     }
-    $catalog = app(SemanticCatalog::class);
-    $scope = new AccessScope(['Хлеб'], ['Склад']);
-    expect($catalog->withClause(['warehouse_orders'], $scope))->toContain('t.warehouse IN', 't.from_warehouse IN', 't.to_warehouse IN', 't.category IN')
-        ->and(fn () => $catalog->withClause(['ledger'], $scope))->toThrow(SqlAccessDeniedException::class)
-        ->and(fn () => $catalog->withClause(['bank_receipts'], $scope))->toThrow(SqlAccessDeniedException::class)
-        ->and(ViewAccess::permissionsFor(['recounts', 'barcodes', 'ledger']))->toBe([ViewAccess::WAREHOUSE, ViewAccess::NOMENCLATURE, ViewAccess::ANALYTICS]);
+
+    expect($unexplained)->toBe([])
+        ->and($views)->toHaveCount(count($catalog->viewNames()))
+        ->and($text)->not->toContain('ledger_entries', 'etl_runs')
+        ->and(mb_strlen($text))->toBeLessThan(62000)
+        // Подсказка одинакова для всех вопросов, иначе её кэш у модели не работает и каждый вопрос оплачивается целиком.
+        ->and($catalog->promptText())->toBe($text);
 });
 
-it('keeps unpublished windows out of live SQL reads', function (): void {
-    Cache::forget('sqlchat.tables.'.Fragments::db());
-    $warehouse = Mockery::mock(ClickHouseService::class);
-    $warehouse->shouldReceive('readQuery')->once()->andReturn([['name' => 'stock_movements'], ['name' => 'job_stock_movements_new']]);
-    $catalog = new AmidSemanticCatalog($warehouse);
-    expect($catalog->dataWindow('stock_movements')['last_date'])->toBeNull()
-        ->and($catalog->dataWindow('accounting_report_goods')['first_date'])->toBeNull();
-    Cache::forget('sqlchat.tables.'.Fragments::db());
+it('matches operational fields to the loader and restricts them by store and category', function (): void {
+    publishAllDocuments();
+    $definitions = app(SqlServerSupplyLoader::class)->definitions();
+
+    foreach (OperationsView::all() as $view) {
+        $name = $view->name();
+        $raw = array_map(fn (string $field): string => explode(' ', $field)[0], explode(', ', $definitions[$name]['columns']));
+        preg_match_all('/\bt\.(\w+)/', $view->definition(null), $used);
+
+        expect(array_values(array_diff($used[1], $raw)))->toBe([], $name)
+            ->and($view->categoryColumn())->toBe(in_array('category', $raw, true) ? 'category' : null, $name)
+            ->and($view->storeColumns())->toBe(AccessScope::storeColumns($name), $name);
+        app(SqlValidator::class)->validate('SELECT '.implode(', ', $view->columnNames())." FROM {$name} LIMIT 2");
+    }
+
+    expect(app(SemanticCatalog::class)->withClause(['warehouse_orders'], new AccessScope(['Хлеб'], ['Склад'])))
+        ->toContain('t.warehouse IN', 't.from_warehouse IN', 't.to_warehouse IN', 't.category IN');
+});
+
+it('opens the ledger, cash desk, bank and tax documents to the administrator only', function (): void {
+    $this->seed(RoleAndPermissionSeeder::class);
+    $analyst = User::factory()->create();
+    $analyst->givePermissionTo(ViewAccess::ANALYTICS, ViewAccess::WAREHOUSE, ViewAccess::NOMENCLATURE);
+    $admin = User::factory()->create();
+    $admin->assignRole('admin');
+
+    foreach (ViewAccess::ADMIN_VIEWS as $view) {
+        expect(ViewAccess::allows($analyst, [$view]))->toBeFalse($view)
+            ->and(fn () => ViewAccess::assert($analyst, ['sales', $view], true))->toThrow(SqlAccessDeniedException::class, 'только администратору')
+            ->and(ViewAccess::allows($admin, [$view]))->toBeTrue($view);
+    }
+
+    expect(ViewAccess::permissionsFor(['recounts', 'barcodes', 'purchases']))->toEqualCanonicalizing([ViewAccess::WAREHOUSE, ViewAccess::NOMENCLATURE, ViewAccess::ANALYTICS])
+        ->and(ViewAccess::allows($analyst, ['transfer_orders', 'barcodes', 'bonus_points']))->toBeTrue();
 });
 
 it('accepts aggregated order and receipt reconciliation on order and product', function (): void {
+    publishAllDocuments();
     $sql = "SELECT a.order_id AS order_key, a.sku AS product_key, a.requested AS requested, b.received AS received FROM (SELECT order_id, sku, sum(amount) AS requested FROM order_lines GROUP BY order_id, sku) AS a LEFT JOIN (SELECT order_id, sku, sum(amount) AS received FROM retail_receipt_lines WHERE order_id != '' GROUP BY order_id, sku) AS b ON a.order_id = b.order_id AND a.sku = b.sku";
     expect(app(SqlValidator::class)->validate($sql)->views)->toContain('order_lines', 'retail_receipt_lines');
 });
 
-it('compiles all detail projections in ClickHouse with one synthetic source row', function (): void {
+it('compiles every document view in ClickHouse with one synthetic source row', function (): void {
     if (! app(ClickHouseHealthCheck::class)->isAvailable()) {
         $this->markTestSkipped('Витрина недоступна.');
     }
@@ -183,7 +261,13 @@ it('compiles all detail projections in ClickHouse with one synthetic source row'
     $tables = array_column($warehouse->readQuery("SHOW TABLES FROM {$db}"), 'name');
     expect($tables)->toContain('nomenclature', 'stores');
     $definitions = app(SqlServerSupplyLoader::class)->definitions();
-    foreach (MartDetailView::all() as $view) {
+    $dictionaries = [];
+
+    foreach ((new ReflectionClassConstant(SqlServerSupplyLoader::class, 'DICTIONARIES'))->getValue() as $table => $columns) {
+        $dictionaries["{$db}.{$table}"] = '(SELECT '.implode(', ', array_map(fn (string $column): string => "'sample' AS {$column}", $columns)).')';
+    }
+
+    foreach ([...MartDetailView::all(), ...OperationsView::all()] as $view) {
         $name = $view->name();
         $definition = $definitions[$name];
         $row = [];
@@ -193,11 +277,15 @@ it('compiles all detail projections in ClickHouse with one synthetic source row'
                 'Date' => "toDate('2026-01-01')",
                 'String' => "'sample'",
                 'UInt8' => 'toUInt8(0)',
+                'UInt32' => 'toUInt32(3)',
                 'Float64' => 'toFloat64(12.5)',
             };
             $row[] = "{$value} AS {$column}";
         }
-        $build = str_replace(["INSERT INTO {$db}.{$name}_new ", "{$db}.xsrc_{$name}"], ['', '(SELECT '.implode(', ', $row).')'], $definition['build']);
+        // Справочники имён живут только во время загрузки: вместо каждого — одна строка с теми же столбцами.
+        $definition['build'] = str_replace(array_keys($dictionaries), array_values($dictionaries), $definition['build']);
+        $build = (string) preg_replace('/^\s*INSERT INTO \S+_new(?: \([^)]*\))?/', '', $definition['build']);
+        $build = str_replace("{$db}.xsrc_{$name}", '(SELECT '.implode(', ', $row).')', $build);
         $projection = [];
         foreach (explode(', ', $definition['columns']) as $index => $declaration) {
             $projection[] = 'source.'.($index + 1).' AS '.explode(' ', $declaration)[0];

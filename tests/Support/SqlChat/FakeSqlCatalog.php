@@ -35,6 +35,11 @@ final class FakeSqlCatalog implements SemanticCatalog
         return ['sales', 'stock'];
     }
 
+    public function hasView(string $view): bool
+    {
+        return in_array($view, $this->viewNames(), true);
+    }
+
     public function viewTitle(string $view): string
     {
         return ['sales' => 'Продажи', 'stock' => 'Остатки'][$view] ?? $view;

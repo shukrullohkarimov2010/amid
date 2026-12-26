@@ -53,6 +53,20 @@ function supplyClickHouse(float $skew = 0.0): object
         /** @var array<string, list<array<int|string, mixed>>> */
         public array $inserted = [];
 
+        /** Что уже лежит в действующей таблице: последний день, строк до окна и в окне. */
+        public ?string $latest = '2026-12-04';
+
+        public int $history = 500;
+
+        public int $replaced = 0;
+
+        /** Сколько строк «потеряется» при переносе истории. */
+        public int $lost = 0;
+
+        public string $sourceUrl = 'sqlsrv://192.168.90.96:1433/BI';
+
+        public ?string $firstReceipt = null;
+
         public function __construct(private float $skew)
         {
             parent::__construct();
@@ -75,6 +89,26 @@ function supplyClickHouse(float $skew = 0.0): object
 
         public function query(string $query, array $params = []): array
         {
+            if (str_contains($query, 'AS first_date')) {
+                return [['first_date' => $this->firstReceipt]];
+            }
+
+            if (str_contains($query, 'SELECT source_base_url')) {
+                return [['source_base_url' => $this->sourceUrl]];
+            }
+
+            if (str_contains($query, 'AS latest_date')) {
+                return [['latest_date' => $this->latest]];
+            }
+
+            if (str_contains($query, 'AS history_rows')) {
+                return [['history_rows' => $this->history, 'replaced_rows' => $this->replaced]];
+            }
+
+            if (str_contains($query, 'AS combined_rows')) {
+                return [['combined_rows' => $this->history - $this->lost + count($this->inserted['xsrc_purchases'] ?? [])]];
+            }
+
             if (preg_match('/FROM \S+\.xsrc_purchases|FROM \S+\.purchases_new/', $query) !== 1) {
                 // Прочие наборы: все итоги нулевые, то есть прочитанное и собранное совпадают.
                 return [array_fill_keys(['c', 'c0', 'c1', 'c2', 'c3', 'c4', 'without_sku', 'without_warehouse', 'without_supplier'], 0)];
@@ -303,4 +337,60 @@ it('keeps the 400-day window guard by default and lets a one-off full-history lo
     expect($report['rows']['purchases'])->toBeGreaterThan(0)
         ->and(fn () => supplyLoader(supplySource(), supplyClickHouse())->load(supplySettings(), 801, $today, ['purchases']))
         ->toThrow(InvalidArgumentException::class, 'от 1 до 800 дней');
+});
+
+it('keeps the documents loaded earlier and replaces only the reread days', function (): void {
+    $clickHouse = supplyClickHouse();
+    $clickHouse->replaced = 8;
+    $source = supplySource();
+
+    supplyLoader($source, $clickHouse)->load(supplySettings(), 31, new DateTimeImmutable('2026-12-05'), ['purchases'], preserveHistory: true);
+
+    $copy = array_values(array_filter($clickHouse->commands, fn (string $c): bool => str_contains($c, 'SELECT * FROM')));
+    $swap = array_key_first(array_filter($clickHouse->commands, fn (string $c): bool => str_starts_with($c, 'EXCHANGE TABLES')));
+
+    expect($copy)->toHaveCount(1)
+        ->and($copy[0])->toMatch("/^INSERT INTO \\S+\\.purchases_new SELECT \\* FROM \\S+\\.purchases WHERE date < '2026-11-05'/")
+        ->and(array_search($copy[0], $clickHouse->commands, true))->toBeLessThan($swap);
+});
+
+it('fills the days missed since the last load and takes the whole window for an empty table', function (?string $latest, string $from): void {
+    $clickHouse = supplyClickHouse();
+    $clickHouse->latest = $latest;
+    $source = supplySource();
+
+    supplyLoader($source, $clickHouse)->load(supplySettings(), 31, new DateTimeImmutable('2026-12-05'), ['purchases'], preserveHistory: true);
+
+    $first = array_values(array_filter($source->queries, fn (string $q): bool => str_contains($q, '_AccumRg17888')))[0];
+
+    expect($first)->toContain("'{$from}'");
+})->with([
+    'загрузка шла каждую ночь' => ['2026-12-04', '4026-11-05'],
+    'перерыв в два месяца' => ['2026-10-03', '4026-10-03'],
+    'таблица пуста' => [null, '4026-09-05'],
+]);
+
+it('never publishes documents when the kept history is short, the fresh window is empty or the base is another one', function (string $property, mixed $value, string $entity, string $message): void {
+    $clickHouse = supplyClickHouse();
+    $clickHouse->$property = $value;
+
+    expect(fn () => supplyLoader(supplySource(), $clickHouse)->load(supplySettings(), 31, new DateTimeImmutable('2026-12-05'), [$entity], preserveHistory: true))
+        ->toThrow(RuntimeException::class, $message)
+        ->and(implode("\n", $clickHouse->commands))->not->toContain('EXCHANGE TABLES');
+})->with([
+    'строки истории потеряны' => ['lost', 1, 'purchases', 'строки вместе с прежними'],
+    'источник вернул пусто' => ['replaced', 20, 'transfer_orders', 'не вернул ни одной строки'],
+    'чужая база' => ['sourceUrl', 'sqlsrv://other:1433/BI', 'purchases', 'Смешивать историю разных баз нельзя'],
+]);
+
+it('rebuilds the last-receipt list from the first day it already covers', function (): void {
+    $clickHouse = supplyClickHouse();
+    $clickHouse->firstReceipt = '2026-03-14';
+    $source = supplySource();
+
+    supplyLoader($source, $clickHouse)->load(supplySettings(), 31, new DateTimeImmutable('2026-12-05'), ['supplier_items'], preserveHistory: true);
+
+    // Поставщик, у которого последняя поставка была весной, не должен исчезнуть из списка из-за короткого окна.
+    expect(implode("\n", $source->queries))->toContain("'4026-03-14'")
+        ->and(implode("\n", $clickHouse->commands))->not->toContain('SELECT * FROM');
 });

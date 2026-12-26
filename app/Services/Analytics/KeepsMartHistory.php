@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Analytics;
 
 use App\Models\OneCSetting;
+use App\Services\Data\ClickHouseService;
 use DateTimeImmutable;
 use RuntimeException;
 
@@ -12,7 +13,7 @@ use RuntimeException;
  * Загрузка с сохранением истории: окно перечитывается из источника, а всё, что было в витрине раньше окна, переносится
  * в таблицу-тень до подмены. Подмена остаётся атомарной: при любом расхождении прежняя таблица не трогается.
  *
- * @property \App\Services\Data\ClickHouseService $clickHouse
+ * @property ClickHouseService $clickHouse
  */
 trait KeepsMartHistory
 {

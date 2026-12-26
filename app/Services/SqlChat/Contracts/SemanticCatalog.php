@@ -26,6 +26,11 @@ interface SemanticCatalog
      */
     public function viewNames(): array;
 
+    /**
+     * Можно ли ссылаться на такое представление: для основных ответ известен без обращения к витрине.
+     */
+    public function hasView(string $view): bool;
+
     public function viewTitle(string $view): string;
 
     /**

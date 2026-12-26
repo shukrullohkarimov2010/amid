@@ -209,7 +209,7 @@ final class MartOrigin
         $connected = $load['connected'] ?? 'подключённая база';
         $loaded = $load['loaded'];
         $stage = $includeProgress && $detailed && $load['stage'] !== null ? "Этап: {$load['stage']}. " : '';
-        $eta = $includeProgress ? $this->etaText($load['minutes'], $detailed).' ' : '';
+        $eta = $this->etaText($load['minutes'], $detailed).' ';
 
         [$title, $detail] = match ($load['state']) {
             'loading' => $detailed

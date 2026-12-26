@@ -648,7 +648,7 @@ final class ClickHouseSqlValidator implements SqlValidator
             }
 
             $position = $end + 1;
-        } elseif (in_array($token, $this->catalog->viewNames(), true)) {
+        } elseif ($this->catalog->hasView($token)) {
             $view = $token;
             $name = $token;
             $text = $token;
@@ -836,7 +836,8 @@ final class ClickHouseSqlValidator implements SqlValidator
     private function alias(string $name): string
     {
         if (! preg_match('/^[a-zA-Z][a-zA-Z0-9_]{0,62}$/D', $name)
-            || in_array(strtolower($name), [...self::WORDS, ...$this->catalog->viewNames(), 'select', 'from', 'join', 'union', 'with', 'array', 'prewhere', 'final', 'sample', 'global', 'except', 'intersect', 'on', 'using', 'inner', 'left', 'right', 'outer', 'cross', 'full'], true)) {
+            || in_array(strtolower($name), [...self::WORDS, 'select', 'from', 'join', 'union', 'with', 'array', 'prewhere', 'final', 'sample', 'global', 'except', 'intersect', 'on', 'using', 'inner', 'left', 'right', 'outer', 'cross', 'full'], true)
+            || $this->catalog->hasView(strtolower($name))) {
             throw new UnsafeSqlException('Выбери простой псевдоним латиницей после AS.');
         }
 

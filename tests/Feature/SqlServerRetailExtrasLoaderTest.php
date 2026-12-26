@@ -81,6 +81,18 @@ function extrasClickHouse(bool $corrupt = false): object
         /** @var array<string, list<array<int|string, mixed>>> */
         public array $inserted = [];
 
+        /** Что уже лежит в действующей таблице: последний день, строк до окна и в окне. */
+        public ?string $latest = '2026-12-04';
+
+        public int $history = 500;
+
+        public int $replaced = 0;
+
+        /** Сколько строк «потеряется» при переносе истории. */
+        public int $lost = 0;
+
+        public string $sourceUrl = 'sqlsrv://192.168.90.96:1433/BI';
+
         public function __construct(private bool $corrupt)
         {
             parent::__construct();
@@ -109,6 +121,24 @@ function extrasClickHouse(bool $corrupt = false): object
 
         public function query(string $query, array $params = []): array
         {
+            if (str_contains($query, 'SELECT source_base_url')) {
+                return [['source_base_url' => $this->sourceUrl]];
+            }
+
+            if (str_contains($query, 'AS latest_date')) {
+                return [['latest_date' => $this->latest]];
+            }
+
+            if (str_contains($query, 'AS history_rows')) {
+                return [['history_rows' => $this->history, 'replaced_rows' => $this->replaced]];
+            }
+
+            if (str_contains($query, 'AS combined_rows')) {
+                return [['combined_rows' => $this->history - $this->lost + count(match (true) {
+                    str_contains($query, 'writeoffs') => $this->inserted['xsrc_writeoffs'] ?? [], str_contains($query, 'cost_history') => $this->inserted['xsrc_cost'] ?? [], str_contains($query, 'price_history') => $this->inserted['xsrc_prices'] ?? [], default => array_filter($this->inserted['xsrc_movements'] ?? [], fn (array $r): bool => (string) $r['is_virtual'] === '0')
+                })]];
+            }
+
             $lines = fn (string $t, string $c): float => array_sum(array_map(fn (array $r): float => (float) $r[$c], $this->inserted[$t] ?? []));
             $skew = $this->corrupt && str_contains($query, '_new') ? 1000.0 : 0.0;
 
@@ -316,3 +346,26 @@ it('rejects a window outside of 1 to 400 days and an unknown set', function (int
     'неизвестный набор' => [5, ['orders']],
     'пустой выбор' => [5, []],
 ]);
+
+it('keeps every earlier row of its four sets; the cost is replaced from the first day of the month it is read by', function (): void {
+    $clickHouse = extrasClickHouse();
+
+    extrasLoader(extrasSource(), $clickHouse)->load(extrasSettings(), 31, new DateTimeImmutable('2026-12-20'), preserveHistory: true);
+
+    $commands = implode("\n", $clickHouse->commands);
+
+    foreach (['writeoffs' => '2026-11-20', 'cost_history' => '2026-11-01', 'price_history' => '2026-11-20', 'stock_movements' => '2026-11-20'] as $table => $day) {
+        expect($commands)->toMatch("/INSERT INTO \\S+\\.{$table}_new SELECT \\* FROM \\S+\\.{$table} WHERE date < '{$day}'/");
+    }
+
+    expect(substr_count($commands, 'EXCHANGE TABLES'))->toBe(4);
+});
+
+it('leaves its tables alone when history cannot be kept safely', function (string $property, mixed $value): void {
+    $clickHouse = extrasClickHouse();
+    $clickHouse->$property = $value;
+
+    expect(fn () => extrasLoader(extrasSource(), $clickHouse)->load(extrasSettings(), 31, new DateTimeImmutable('2026-12-20'), ['writeoffs'], preserveHistory: true))
+        ->toThrow(RuntimeException::class)
+        ->and(implode("\n", $clickHouse->commands))->not->toContain('EXCHANGE TABLES');
+})->with(['потеряна строка' => ['lost', 1], 'чужая база' => ['sourceUrl', 'sqlsrv://other:1433/BI']]);

@@ -36,6 +36,8 @@ use RuntimeException;
  */
 final class SqlServerRetailLoader
 {
+    use KeepsMartHistory;
+
     public const ENTITY_SALES = 'sales';
 
     public const ENTITY_STOCK = 'stock';
@@ -44,8 +46,6 @@ final class SqlServerRetailLoader
     private const STAGE_TABLES = ['src_nomenclature', 'src_categories', 'src_stores', 'src_warehouses', 'src_cost', 'src_sales', 'src_stock', 'src_stock_cost'];
 
     /** Таблицы витрины, которые наполняет выгрузка продаж. */
-    use KeepsMartHistory;
-
     private const SALES_TABLES = ['nomenclature', 'sales', 'stores'];
 
     /** Таблицы витрины, источника для которых здесь нет: при загрузке продаж подменяются пустыми. */
@@ -209,9 +209,9 @@ final class SqlServerRetailLoader
                 [$salesStats, $salesWarnings] = $this->buildSales();
                 if ($preserveHistory) {
                     $salesStats['preserved_rows'] = $this->preserveSales($settings, $from, $salesStats['rows']);
-                    $this->refreshUnitemized($settings, $from, $to);
-                    $tables[] = 'sales_unitemized';
                 }
+                $this->refreshUnitemized($settings, $from, $to, $preserveHistory);
+                $tables[] = 'sales_unitemized';
                 $stats = [...$stats, ...$salesStats];
                 $warnings = [...$warnings, ...$salesWarnings];
             }
@@ -1000,7 +1000,11 @@ final class SqlServerRetailLoader
             ."AND NOT EXISTS (SELECT 1 FROM {$lines} l WHERE h.{$h['id']}=l.{$parent})";
     }
 
-    private function refreshUnitemized(OneCSetting $settings, DateTimeImmutable $from, DateTimeImmutable $to): void
+    /**
+     * Чеки, у которых в 1С нет товарных строк. При замене витрины прежние строки не переносятся: они могли прийти из другой
+     * базы. Чек, дату которого в 1С перенесли в перечитанные дни, остаётся один раз — со свежей датой.
+     */
+    private function refreshUnitemized(OneCSetting $settings, DateTimeImmutable $from, DateTimeImmutable $to, bool $preserveHistory): void
     {
         $db = $this->database();
         $table = "{$db}.sales_unitemized";
@@ -1008,7 +1012,9 @@ final class SqlServerRetailLoader
         $this->clickHouse->command("CREATE TABLE IF NOT EXISTS {$table} (sale_day Date,sale_hour UInt8,doc String,store_ref String,revenue Float64) ENGINE=MergeTree ORDER BY (sale_day,doc)");
         $this->prepareShadows(['sales_unitemized']);
         $expected = $this->stageChunk($settings, 'sales_unitemized_new', ['sale_day', 'sale_hour', 'doc', 'store_ref', 'revenue'], $this->unitemizedQuery($from, $to), null);
-        $this->clickHouse->command("INSERT INTO {$table}_new SELECT * FROM {$table} WHERE sale_day < '{$day}'");
+        if ($preserveHistory) {
+            $this->clickHouse->command("INSERT INTO {$table}_new SELECT * FROM {$table} WHERE sale_day < '{$day}' AND doc NOT IN (SELECT doc FROM {$table}_new)");
+        }
         $row = $this->clickHouse->query("SELECT countIf(sale_day >= '{$day}') AS unitemized_rows, count()-uniqExact(doc) AS duplicates FROM {$table}_new")[0] ?? [];
         $this->assertSame('чеки без товарных строк', $expected, (int) ($row['unitemized_rows'] ?? -1));
         $this->assertSame('повторные чеки без товарных строк', 0, (int) ($row['duplicates'] ?? -1));
@@ -1059,7 +1065,7 @@ final class SqlServerRetailLoader
         if ($freshRows < 1) {
             throw new RuntimeException('Свежая выгрузка чеков пуста. Предыдущие продажи сохранены.');
         }
-        $current = $this->clickHouse->query("SELECT count() AS existing_rows, "
+        $current = $this->clickHouse->query('SELECT count() AS existing_rows, '
             ."uniqExactIf(date,date >= '{$day}' AND date NOT IN (SELECT DISTINCT date FROM {$db}.sales_new)) AS missing_days FROM {$db}.sales")[0] ?? [];
         $this->assertSame('пропущенные дни продаж', 0, (int) ($current['missing_days'] ?? -1));
         if ((int) $current['existing_rows'] > 0) {

@@ -26,6 +26,8 @@ use RuntimeException;
  */
 final class SqlServerSupplyLoader
 {
+    use KeepsMartHistory;
+
     public const ENTITIES = [
         'suppliers',
         'purchases',
@@ -95,8 +97,6 @@ final class SqlServerSupplyLoader
         'xsrc_names' => ['ref', 'name'],
         'xsrc_accounts' => ['ref', 'code', 'name'],
     ];
-
-    use KeepsMartHistory;
 
     /** @var callable(string): void */
     private $log;

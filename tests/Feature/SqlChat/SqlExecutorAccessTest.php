@@ -108,7 +108,7 @@ it('retries only an explicitly fixed readonly profile with the same SQL and reso
     Http::fakeSequence()
         ->push("Code: 164. DB::Exception: Cannot modify 'readonly' setting in readonly mode", 500)
         ->push(['meta' => [['name' => 'total', 'type' => 'UInt64']], 'data' => [['total' => 8]]]);
-    $sql = app(SqlValidator::class)->validate('SELECT count() AS total FROM cash_in_documents');
+    $sql = app(SqlValidator::class)->validate('SELECT count() AS total FROM sales');
     expect(app(SqlExecutor::class)->run($sql, null)->rows[0]['total'])->toBe(8);
     Http::assertSentCount(2);
     $first = Http::recorded()[0][0];
@@ -120,7 +120,7 @@ it('retries only an explicitly fixed readonly profile with the same SQL and reso
 
 it('keeps unrelated read permission failures closed', function (): void {
     Http::fakeSequence()->push('Code: 164. Read denied', 500);
-    $sql = app(SqlValidator::class)->validate('SELECT count() AS total FROM cash_in_documents');
+    $sql = app(SqlValidator::class)->validate('SELECT count() AS total FROM sales');
     expect(fn () => app(SqlExecutor::class)->run($sql, null))->toThrow(SqlExecutionException::class);
     Http::assertSentCount(1);
 });

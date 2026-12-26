@@ -200,7 +200,7 @@ final class EmptyResultDiagnostics implements DiagnosesEmptyResults
      */
     private function sideLabel(array $source): string
     {
-        return in_array($source['text'], $this->catalog->viewNames(), true) ? $this->catalog->viewTitle($source['text']) : 'подзапрос '.$source['alias'];
+        return $this->catalog->hasView($source['text']) ? $this->catalog->viewTitle($source['text']) : 'подзапрос '.$source['alias'];
     }
 
     /**

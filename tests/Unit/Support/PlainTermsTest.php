@@ -1,5 +1,6 @@
 <?php
 
+use App\Services\SqlChat\Catalog\AmidSemanticCatalog;
 use App\Services\SqlChat\Catalog\ViewSpec;
 use App\Support\Measures;
 use App\Support\PlainTerms;
@@ -10,14 +11,18 @@ uses(TestCase::class);
 it('has a Russian title for every column of every data view', function (): void {
     $untitled = [];
 
+    $views = (new ReflectionProperty(AmidSemanticCatalog::class, 'views'))->getValue(app(AmidSemanticCatalog::class));
+
     foreach (glob(app_path('Services/SqlChat/Catalog/Views/*.php')) as $file) {
-        $view = 'App\\Services\\SqlChat\\Catalog\\Views\\'.basename($file, '.php');
+        $class = 'App\\Services\\SqlChat\\Catalog\\Views\\'.basename($file, '.php');
 
-        expect(is_subclass_of($view, ViewSpec::class))->toBeTrue();
+        expect(array_filter($views, fn (ViewSpec $view): bool => $view::class === $class))->not->toBeEmpty("{$class} не подключён к каталогу");
+    }
 
-        foreach ((new $view)->columns() as $column) {
+    foreach ($views as $view) {
+        foreach ($view->columns() as $column) {
             if (Measures::title($column->name) === $column->name) {
-                $untitled[] = $column->name;
+                $untitled[] = $view->name().'.'.$column->name;
             }
         }
     }

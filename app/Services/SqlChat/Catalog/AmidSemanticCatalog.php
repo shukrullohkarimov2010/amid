@@ -231,6 +231,13 @@ final class AmidSemanticCatalog implements SemanticCatalog
         return array_keys($this->available());
     }
 
+    public function hasView(string $view): bool
+    {
+        $spec = $this->views[$view] ?? null;
+
+        return $spec !== null && (! $this->isDocument($spec) || isset($this->documents()['views'][$view]));
+    }
+
     public function viewTitle(string $view): string
     {
         return isset($this->views[$view]) ? $this->views[$view]->title() : $view;

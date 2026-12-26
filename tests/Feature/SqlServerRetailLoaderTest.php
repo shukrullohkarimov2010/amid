@@ -130,6 +130,8 @@ function retailClickHouse(?int $builtRows = null, ?float $builtRevenue = null, i
 
         public ?string $sourceUrl = null;
 
+        public ?string $latestSale = '2026-12-02';
+
         /** @var array<string, list<array<string, mixed>>> */
         public array $inserted = [];
 
@@ -188,7 +190,7 @@ function retailClickHouse(?int $builtRows = null, ?float $builtRevenue = null, i
                 return [['unitemized_rows' => 1, 'duplicates' => 0]];
             }
             if (str_contains($query, 'latest_sale')) {
-                return [['latest_sale' => '2026-12-02']];
+                return [['latest_sale' => $this->latestSale]];
             }
             if (str_contains($query, 'SELECT source_base_url')) {
                 $settings = retailSettings();
@@ -196,10 +198,13 @@ function retailClickHouse(?int $builtRows = null, ?float $builtRevenue = null, i
                 return [['source_base_url' => $this->sourceUrl ?? sprintf('sqlsrv://%s:%d/%s', $settings->mysql_host, $settings->sqlPort(), $settings->mysql_database)]];
             }
             if (str_contains($query, 'AS missing_days')) {
-                return [['existing_rows' => 125, 'history_rows' => 123, 'missing_days' => $this->missingDays]];
+                return [['existing_rows' => 125, 'missing_days' => $this->missingDays]];
+            }
+            if (str_contains($query, 'AS history_rows')) {
+                return [['history_rows' => 123, 'replaced_rows' => 2]];
             }
             if (str_contains($query, 'AS combined_rows')) {
-                return [['combined_rows' => $this->copiedRows + 1, 'history_rows' => $this->copiedRows]];
+                return [['combined_rows' => $this->copiedRows + 1]];
             }
             $sales = $this->inserted['src_sales'] ?? [];
             $stock = $this->inserted['src_stock'] ?? [];
@@ -357,7 +362,8 @@ it('reads check lines in chunks of the configured number of days', function (): 
 
     retailLoader($source, retailClickHouse())->load(retailSettings(), 3, new DateTimeImmutable('2026-12-03'), null, ['sales']);
 
-    $chunks = retailQueriesLike($source, 'AS sale_day');
+    // Чеки без товарных строк читаются отдельным запросом по шапкам за всё окно.
+    $chunks = array_values(array_filter(retailQueriesLike($source, 'AS sale_day'), fn (string $q): bool => ! str_contains($q, 'NOT EXISTS')));
 
     expect($chunks)->toHaveCount(2)
         ->and($chunks[0])->toContain("h._Date_Time >= '4026-12-01T00:00:00'")->toContain("h._Date_Time < '4026-12-03T00:00:00'")
@@ -365,14 +371,50 @@ it('reads check lines in chunks of the configured number of days', function (): 
 });
 
 it('catches up missed days and carries only earlier sales into the verified night snapshot', function (): void {
-    config(['one-c.refresh_days' => 2]);
+    config(['one-c.sqlserver.reread_days' => 2]);
     $ch = retailClickHouse();
     $loader = retailLoader(retailSource(), $ch);
     expect($loader->refreshDays(retailSettings(), new DateTimeImmutable('2026-12-06'), 90))->toBe(6);
     $report = $loader->load(retailSettings(), 3, new DateTimeImmutable('2026-12-03'), null, ['sales'], true);
     expect($report['stats']['preserved_rows'])->toBe(123)
         ->and($ch->origin['etl_runs'][0])->toMatchArray(['sales_rows' => 124, 'full_reload' => 0])
-        ->and(implode("\n", $ch->commands))->toContain("sales WHERE date < '2026-12-01'", 'EXCHANGE TABLES')->not->toContain('orders_new');
+        ->and(implode("\n", $ch->commands))->toContain("sales WHERE date < '2026-12-01'", "sales_unitemized WHERE sale_day < '2026-12-01'", 'EXCHANGE TABLES')->not->toContain('orders_new');
+});
+
+it('replaces receipts without items together with the sales when the mart is loaded anew', function (): void {
+    $ch = retailClickHouse();
+    $report = retailLoader(retailSource(), $ch)->load(retailSettings(), 3, new DateTimeImmutable('2026-12-03'), null, ['sales']);
+    $commands = implode("\n", $ch->commands);
+
+    expect($report['stats'])->not->toHaveKey('preserved_rows')
+        ->and($ch->origin['etl_runs'][0])->toMatchArray(['sales_rows' => 1, 'full_reload' => 1])
+        ->and($commands)->toMatch('/EXCHANGE TABLES \S+\.sales_unitemized_new AND/')
+        // Прежние строки могли прийти из другой базы: ни продажи, ни чеки без товаров не переносятся.
+        ->not->toMatch('/INSERT INTO \S+ SELECT \* FROM/');
+});
+
+it('knows whether the mart already holds the sales of this very base', function (?string $latest, ?string $source, bool $expected): void {
+    $ch = retailClickHouse();
+    $ch->latestSale = $latest;
+    $ch->sourceUrl = $source;
+
+    expect(retailLoader(retailSource(), $ch)->holdsSalesOf(retailSettings()))->toBe($expected);
+})->with([
+    'та же база' => ['2026-12-02', null, true],
+    'другая база' => ['2026-12-02', 'sqlsrv://other:1433/BI', false],
+    'витрина пуста' => [null, null, false],
+]);
+
+it('rereads a month by default, reads an empty mart in full and never more than the allowed window', function (): void {
+    $ch = retailClickHouse();
+    $loader = retailLoader(retailSource(), $ch);
+
+    expect($loader->refreshDays(retailSettings(), new DateTimeImmutable('2026-12-03'), 92))->toBe(32)
+        ->and($loader->refreshDays(retailSettings(), new DateTimeImmutable('2028-12-03'), 92))->toBe(400)
+        ->and(fn () => $loader->refreshDays(retailSettings(), new DateTimeImmutable('2026-12-01'), 92))->toThrow(RuntimeException::class, 'из будущего');
+
+    $ch->latestSale = null;
+    expect($loader->refreshDays(retailSettings(), new DateTimeImmutable('2026-12-03'), 92))->toBe(92);
 });
 
 it('does not publish a nightly snapshot with missing days, lost history or a different source', function (string $fault): void {
@@ -401,7 +443,7 @@ it('loads sales and stock, and swaps the mart only after the check', function ()
     $swaps = array_filter($clickHouse->commands, fn (string $c): bool => str_starts_with($c, 'EXCHANGE TABLES'));
 
     expect(array_key_first($swaps))->toBeGreaterThan($lastBuild)
-        ->and($swaps)->toHaveCount(7);
+        ->and($swaps)->toHaveCount(8);
 });
 
 it('turns a return check into negative quantity and revenue and counts only valid statuses', function (): void {
