@@ -187,13 +187,14 @@ final class MartCoverage
             $database,
         );
         try {
-            $rows = $this->clickHouse->readQuery($firstDate === null ? $base : $base
+            $withReports = $firstDate !== null && $this->hasReports($database);
+            $rows = $this->clickHouse->readQuery(! $withReports ? $base : $base
                 .", (SELECT uniqExactIf(warehouse,warehouse != '') FROM {$database}.sales WHERE date = '{$firstDate}') AS first_check_stores"
                 .", (SELECT uniqExactIf(warehouse,warehouse != '') FROM {$database}.retail_sales_reports WHERE date = '{$firstDate}') AS first_report_stores"
                 .', minOrNull(date) AS report_first, maxOrNull(date) AS report_last, count() AS report_rows, uniqExact(date) AS report_days'
                 ." FROM {$database}.retail_sales_reports WHERE date < '{$firstDate}'");
         } catch (Throwable) {
-            // Витрины без дополнительных документов сохраняют прежние счётчики.
+            // Отчёты не прочитались — основные счётчики всё равно нужны.
             try {
                 $rows = $this->clickHouse->readQuery($base);
             } catch (Throwable) {
@@ -216,6 +217,14 @@ final class MartCoverage
                 'first_report_stores' => (int) $row['first_report_stores'],
             ] : null,
         ];
+    }
+
+    /**
+     * Таблица отчётов загружается отдельно. Запрос к отсутствующей таблице — это ошибка в журнале при каждом опросе страницы.
+     */
+    private function hasReports(string $database): bool
+    {
+        return $this->clickHouse->readQuery("SHOW TABLES FROM {$database} LIKE 'retail_sales_reports'") !== [];
     }
 
     private function loadedAt(): ?string

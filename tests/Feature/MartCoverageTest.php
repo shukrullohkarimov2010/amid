@@ -63,6 +63,7 @@ function coverageWarehouse(array $data = [], ?Throwable $failure = null, ?Throwa
                 str_contains($query, 'min(date)') => [[
                     'first_date' => $data['first_date'], 'last_date' => $data['last_date'], 'rows' => $data['sales_rows'],
                 ]],
+                str_starts_with($query, 'SHOW TABLES') => isset($data['report_counts']) ? [['name' => 'retail_sales_reports']] : [],
                 str_contains($query, 'max(updated_at)') => [['updated_at' => '2026-11-16 03:00:00']],
                 str_contains($query, 'max(period)') => [['balance_date' => $data['balance_date']]],
                 str_contains($query, 'stock_rows') => $countsFailure !== null
@@ -244,8 +245,8 @@ test('the number of queries stays small', function () {
 
     app(MartCoverage::class)->describe();
 
-    // продажи, обновление остатков, дата остатков, счётчики, отметка о загрузке
-    expect($queries->queries)->toBeLessThanOrEqual(5);
+    // продажи, обновление остатков, дата остатков, загружены ли отчёты розницы, счётчики, отметка о загрузке
+    expect($queries->queries)->toBeLessThanOrEqual(6);
 });
 
 // ----------------------------------------------------------- sync-status
@@ -370,6 +371,8 @@ test('the panel has the places the script fills in', function () {
 
     $page->assertSee('Витрина пуста — данных нет, загрузите данные', false)
         ->assertSee('id="mart-cov-reports"', false)
+        // Пока не известно, есть ли отчёты, строка о них скрыта, а не мелькает с прочерком.
+        ->assertSee('<tr hidden>', false)
         ->assertSee('Продажи по чекам')
         ->assertSee('Продажи по отчётам розницы')
         ->assertSee('Витрина недоступна (ClickHouse не отвечает)', false)

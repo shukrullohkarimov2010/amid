@@ -181,6 +181,8 @@ final class SqlServerRetailLoader
 
         $this->clickHouse->ensureTables();
         $this->createStage();
+        $tables = [];
+        $swapped = false;
 
         try {
             $rows = [];
@@ -201,7 +203,6 @@ final class SqlServerRetailLoader
 
             $stats = [];
             $warnings = [];
-            $tables = [];
 
             if ($withSales) {
                 $tables = $preserveHistory ? self::SALES_TABLES : [...self::SALES_TABLES, ...self::EMPTIED_TABLES];
@@ -210,26 +211,31 @@ final class SqlServerRetailLoader
                 if ($preserveHistory) {
                     $salesStats['preserved_rows'] = $this->preserveSales($settings, $from, $salesStats['rows']);
                 }
-                $this->refreshUnitemized($settings, $from, $to, $preserveHistory);
                 $tables[] = 'sales_unitemized';
+                $this->refreshUnitemized($settings, $from, $to, $preserveHistory);
                 $stats = [...$stats, ...$salesStats];
                 $warnings = [...$warnings, ...$salesWarnings];
             }
 
             if ($withStock) {
-                $this->prepareShadows(['stock']);
                 $tables[] = 'stock';
+                $this->prepareShadows(['stock']);
                 [$stockStats, $stockWarnings] = $this->buildStock($withSales);
                 $stats = [...$stats, ...$stockStats];
                 $warnings = [...$warnings, ...$stockWarnings];
             }
 
             $this->swap($tables);
+            $swapped = true;
 
             if ($withSales) {
                 $this->recordOrigin($settings, (int) $stats['rows'] + ($stats['preserved_rows'] ?? 0), ! $preserveHistory);
             }
         } finally {
+            if (! $swapped) {
+                $this->dropShadows($tables);
+            }
+
             $this->dropStage();
         }
 
@@ -1099,6 +1105,18 @@ final class SqlServerRetailLoader
         $this->clickHouse->command("CREATE TABLE {$db}.src_sales (sale_day Date, sale_hour UInt8, doc String, store_ref String, op_ref String, status_ref String, nom_ref String, quantity Float64, revenue Float64) ENGINE = MergeTree ORDER BY (sale_day, doc)");
         $this->clickHouse->command("CREATE TABLE {$db}.src_stock (wh_ref String, nom_ref String, quantity Float64, reserved Float64) ENGINE = MergeTree ORDER BY (wh_ref, nom_ref)");
         $this->clickHouse->command("CREATE TABLE {$db}.src_stock_cost (nom_ref String, store_ref String, cost_from Date, unit_cost Float64) ENGINE = MergeTree ORDER BY (nom_ref, store_ref)");
+    }
+
+    /**
+     * Недособранные копии таблиц после отказа: действующим таблицам они не мешают, но занимают место, как сами продажи.
+     *
+     * @param  list<string>  $tables
+     */
+    private function dropShadows(array $tables): void
+    {
+        foreach ($tables as $table) {
+            $this->clickHouse->command(sprintf('DROP TABLE IF EXISTS %s.%s_new', $this->database(), $table));
+        }
     }
 
     private function dropStage(): void

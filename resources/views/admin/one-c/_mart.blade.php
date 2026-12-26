@@ -27,7 +27,8 @@
                     <h2 class="card-title">Данные в витрине</h2>
                     <p class="mt-1 max-w-2xl text-sm leading-6 text-graphite-600">
                         Чат отвечает по витрине. Загрузка копирует в неё данные подключённой базы, сверяет каждый день с источником и
-                        подменяет таблицы, только когда всё сошлось. Пока она идёт, чат отвечает по прежним данным.
+                        подменяет таблицы, только когда всё сошлось. Пока она идёт, чат отвечает по прежним данным. Более ранняя история
+                        той же розничной базы на SQL Server сохраняется.
                     </p>
                 </div>
             </div>
@@ -52,7 +53,7 @@
         <div class="mt-3 overflow-hidden rounded-control border border-line">
             <table class="w-full text-left text-sm">
                 <tbody class="divide-y divide-line">
-                    <tr>
+                    <tr hidden>
                         <th scope="row" class="w-1/3 bg-graphite-50 px-4 py-2.5 font-medium text-graphite-700">Продажи по отчётам розницы</th>
                         <td id="mart-cov-reports" class="px-4 py-2.5 text-graphite-900">—</td>
                     </tr>
@@ -208,7 +209,7 @@
             const reports = c.retail_reports;
             $('mart-cov-reports').closest('tr').hidden = !reports;
             $('mart-cov-reports').textContent = reports
-                ? `${fmtDate(reports.first_date)} — ${fmtDate(reports.last_date)}, отчётов: ${count(reports.rows)}. Количество чеков и средний чек недоступны.`
+                ? `${fmtDate(reports.first_date)} — ${fmtDate(reports.last_date)}, отчётов: ${count(reports.rows)}. Числа чеков и среднего чека за эти дни в базе нет.`
                 : dash;
             const sales = c.sales || {};
             const first = fmtDate(sales.first_date), last = fmtDate(sales.last_date);

@@ -422,6 +422,8 @@ it('does not publish a nightly snapshot with missing days, lost history or a dif
     $ch->$fault = $fault === 'sourceUrl' ? 'another' : 1;
     expect(fn () => retailLoader(retailSource(), $ch)->load(retailSettings(), 3, new DateTimeImmutable('2026-12-03'), null, ['sales'], true))->toThrow(RuntimeException::class)
         ->and(implode("\n", $ch->commands))->not->toContain('EXCHANGE TABLES')
+        // Недособранная копия продаж не остаётся занимать место до следующей ночи.
+        ->and(array_filter($ch->commands, fn (string $c): bool => preg_match('/^DROP TABLE IF EXISTS \S+\.sales_new$/', $c) === 1))->toHaveCount(2)
         ->and($ch->origin)->toBeEmpty();
 })->with(['missingDays', 'copiedRows', 'sourceUrl']);
 
