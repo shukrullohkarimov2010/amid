@@ -71,8 +71,11 @@ final class CrossCheck
 
                 if ($found === []) {
                     $result = $this->executor->run($validated, $scope);
-
-                    return $result->isEmpty() ? null : ['sql' => (string) $plan->sql, 'result' => $result];
+                    $missing = (new QuestionConstraints($request->question))->missingMeasures(count($result->rows), count($result->columns));
+                    if ($missing === null) {
+                        return $result->isEmpty() ? null : ['sql' => (string) $plan->sql, 'result' => $result];
+                    }
+                    $found[] = $missing;
                 }
 
                 $corrections[] = ['raw' => $raw, 'error' => implode(' ', $found)];
@@ -84,31 +87,43 @@ final class CrossCheck
         return null;
     }
 
-    /**
-     * Сходятся ли числа двух расчётов. Колонки и строки у них называются и идут по-разному, поэтому сравниваются значения:
-     * главная величина одного расчёта должна найтись в другом (или совпасть их итоги) — хотя бы в одну из сторон.
-     */
-    public static function agree(SqlResult $first, SqlResult $second): bool
+    /** null — разные разрезы или неполные данные, подтвердить все значения нельзя. */
+    public static function agree(SqlResult $first, SqlResult $second): ?bool
     {
-        return self::covered($first, $second) || self::covered($second, $first);
-    }
-
-    private static function covered(SqlResult $first, SqlResult $second): bool
-    {
-        $measures = self::measures($first);
-
-        if ($measures === []) {
-            return true;
+        if ($first->truncated || $second->truncated || $first->isEmpty() || $second->isEmpty()
+            || count($first->columns) !== count($second->columns)) {
+            return null;
+        }
+        $left = self::measures($first);
+        $right = self::measures($second);
+        if ($left === [] || count($left) !== count($right)) {
+            return null;
+        }
+        if (count($first->rows) !== count($second->rows)) {
+            return false;
         }
 
-        $others = self::values($second);
-        $totals = array_map(static fn (array $column): float => array_sum($column), self::measures($second));
-        $main = array_values($measures)[0];
-        $checked = array_slice($main, 0, self::COMPARED_ROWS);
-        $found = count(array_filter($checked, static fn (float $value): bool => self::contains($others, $value)));
+        $labels = array_values(array_diff($first->columns, $left));
+        $otherLabels = array_values(array_diff($second->columns, $right));
+        $otherLabels = self::aligned($labels, $otherLabels);
+        $right = self::aligned($left, $right);
+        $a = self::groupedRows($first, $labels, $left);
+        $b = self::groupedRows($second, $otherLabels, $right);
+        foreach ($a as $key => $rows) {
+            if (! isset($b[$key]) || count($rows) !== count($b[$key])) {
+                return false;
+            }
+            foreach ($rows as $index => $values) {
+                foreach ($values as $position => $value) {
+                    $other = $b[$key][$index][$position];
+                    if (($value === null) !== ($other === null) || abs((float) $value - (float) $other) > 0.00500001) {
+                        return false;
+                    }
+                }
+            }
+        }
 
-        return $found >= (int) ceil(0.8 * count($checked))
-            || self::contains([...$others, ...array_values($totals)], array_sum($main));
+        return true;
     }
 
     /**
@@ -127,7 +142,7 @@ final class CrossCheck
     }
 
     /**
-     * @return array<string, list<float>> числовые колонки без номеров и идентификаторов
+     * @return list<string> числовые колонки без номеров и идентификаторов
      */
     private static function measures(SqlResult $result): array
     {
@@ -140,43 +155,44 @@ final class CrossCheck
                 continue;
             }
 
-            $measures[$name] = array_map('floatval', $cells);
+            $measures[] = $name;
         }
 
         return $measures;
     }
 
     /**
-     * @return list<float>
+     * @param  list<string>  $expected
+     * @param  list<string>  $actual
+     * @return list<string>
      */
-    private static function values(SqlResult $result): array
+    private static function aligned(array $expected, array $actual): array
     {
-        $values = [];
-
-        foreach ($result->rows as $row) {
-            foreach ($row as $cell) {
-                if (is_numeric($cell)) {
-                    $values[] = (float) $cell;
-                }
-            }
+        $remaining = array_values(array_diff($actual, $expected));
+        $aligned = [];
+        foreach ($expected as $column) {
+            $aligned[] = in_array($column, $actual, true) ? $column : array_shift($remaining);
         }
 
-        return $values;
+        return $aligned;
     }
 
     /**
-     * @param  list<float>  $values
+     * @param  list<string>  $labels
+     * @param  list<string>  $measures
+     * @return array<string, list<list<float|null>>>
      */
-    private static function contains(array $values, float $wanted): bool
+    private static function groupedRows(SqlResult $result, array $labels, array $measures): array
     {
-        $tolerance = max(0.01, 0.005 * abs($wanted));
-
-        foreach ($values as $value) {
-            if (abs($value - $wanted) <= $tolerance) {
-                return true;
-            }
+        $groups = [];
+        foreach ($result->rows as $row) {
+            $key = serialize(array_map(static fn (string $name): ?string => isset($row[$name]) ? (string) $row[$name] : null, $labels));
+            $groups[$key][] = array_map(static fn (string $name): ?float => isset($row[$name]) ? (float) $row[$name] : null, $measures);
+        }
+        foreach ($groups as $key => $values) {
+            sort($groups[$key]);
         }
 
-        return false;
+        return $groups;
     }
 }

@@ -28,8 +28,7 @@ final class SupplierReturnsView extends ViewSpec
 
     public function description(): string
     {
-        return 'Возврат товара ОТ нас поставщику: одна строка — позиция документа. Возвраты от покупателей — customer_returns. '
-            .'Склад назван как в бухгалтерской базе. Данные за ограниченный период.';
+        return 'Позиция возврата поставщику. Склад по бухгалтерии.';
     }
 
     public function columns(): array
@@ -55,6 +54,10 @@ final class SupplierReturnsView extends ViewSpec
     public function caveats(array $usedColumns): array
     {
         $notes = ['Возвраты поставщикам загружены за ограниченный период: за его пределами данных нет.'];
+
+        if (in_array('retail_amount', $usedColumns, true)) {
+            $notes[] = 'Нулевая розничная сумма может означать, что в документах не заполнена розничная оценка. По ней нельзя установить фактическую стоимость товара в рознице.';
+        }
 
         if (in_array('quantity', $usedColumns, true) && ! in_array('unit', $usedColumns, true)) {
             $notes[] = 'Количество измеряется в штуках у одних товаров и в килограммах у других: суммы разных единиц складывать нельзя.';

@@ -28,8 +28,7 @@ final class StockSurplusesView extends ViewSpec
 
     public function description(): string
     {
-        return 'Проведённые документы «Оприходование товаров» бухгалтерской базы, строка — позиция: товар поставлен на учёт без поставщика, чаще всего излишек '
-            .'после пересчёта. Это ОФОРМЛЕННЫЕ излишки; выявленные при пересчёте — recounts. К закупкам не относится. Зеркало для недостач — writeoffs.';
+        return 'Оформленные излишки без поставщика по документам оприходования бухгалтерии. Выявленные излишки в recounts.';
     }
 
     public function columns(): array
@@ -52,7 +51,7 @@ final class StockSurplusesView extends ViewSpec
 
     public function caveats(array $usedColumns): array
     {
-        return ['Оприходования загружены за ограниченный период: за его пределами данных нет. Это оформленные излишки, а не все выявленные.'];
+        return ['Источник — документы оприходования бухгалтерии за доступный период. Здесь учтены только оформленные излишки.'];
     }
 
     protected function select(string $where): string

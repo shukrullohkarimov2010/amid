@@ -105,6 +105,9 @@ final class MartDetailView extends ViewSpec
             'expected_goods', 'cash_in_transit' => ['Это ожидаемое поступление по учёту, а не фактическое.'],
             'organization_stock' => ['Остатки по юридическим лицам — снимок на дату выгрузки.'],
             'check_gifts' => ['Сумма подарков в выручку не входит.'],
+            'retail_inbound_surplus' => array_intersect($usedColumns, ['amount', 'price']) !== []
+                ? ['В розничных документах оприходования встречаются аномально большие суммы. Сверьте денежные показатели с первичными документами до использования.']
+                : [],
             'supplier_declared_lines' => ['Показано то, что заявил поставщик, а не то, что принято.'],
             default => [],
         };

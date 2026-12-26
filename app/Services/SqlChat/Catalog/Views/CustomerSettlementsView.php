@@ -28,9 +28,7 @@ final class CustomerSettlementsView extends ViewSpec
 
     public function description(): string
     {
-        return 'Регистр расчётов с покупателями по дням и магазинам: charged — начислено за проданный товар, paid — оплачено покупателями. '
-            .'Почти всё — обычная розница, поэтому charged близко к выручке; выручку бери из sales, не отсюда. '
-            .'Имён покупателей и остатка долга НЕТ: разницу paid и charged не называй долгом или переплатой.';
+        return 'Начислено и оплачено в рознице. Разница не показывает долг. Выручка в sales. Имён нет.';
     }
 
     public function columns(): array

@@ -98,8 +98,14 @@ it('adds short caveats without numbers for the columns that need them', function
     $grouped = $catalog->caveatsFor(['sales' => ['quantity', 'unit']]);
     $debt = $catalog->caveatsFor(['supplier_settlements' => ['debt_delta', 'supplier']]);
     $stock = $catalog->caveatsFor(['stock' => ['quantity', 'value_at_price']]);
+    $retail = $catalog->caveatsFor(['supplier_returns' => ['retail_amount']]);
+    $surplus = $catalog->caveatsFor(['retail_inbound_surplus' => ['amount']]);
 
     expect(implode(' ', $margin))->toContain('Себестоимость заведена не во всех строках')
+        ->and(implode(' ', $retail))->toContain('Нулевая розничная сумма')
+        ->and(implode(' ', $surplus))->toContain('аномально большие суммы')
+        ->and(implode(' ', $catalog->caveatsFor(['stock_surpluses' => ['amount']])))->toContain('бухгалтерии')
+        ->and(implode(' ', $catalog->caveatsFor(['supplier_returns' => ['amount']])))->not->toContain('Нулевая розничная сумма')
         ->and(implode(' ', $quantity))->toContain('штуках')
         ->and(implode(' ', $grouped))->not->toContain('штуках')
         ->and(implode(' ', $debt))->toContain('Остатка долга на дату в данных нет')->toContain('Амид РЦ')

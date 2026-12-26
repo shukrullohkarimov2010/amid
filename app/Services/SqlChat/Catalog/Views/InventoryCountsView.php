@@ -29,9 +29,7 @@ final class InventoryCountsView extends ViewSpec
 
     public function description(): string
     {
-        return 'Инвентаризации бухгалтерской базы, строка — позиция. Это часть тех же документов, что и recounts (номера совпадают, пересчётов больше): '
-            .'НЕ складывать с recounts. Бери, только когда спрашивают именно об инвентаризации в бухгалтерии; о недостачах и излишках вообще — recounts. '
-            .'Недостача = sum(shortage_amount), излишек = sum(surplus_amount), итог = sum(amount_diff).';
+        return 'Только для инвентаризации бухгалтерии. НЕ складывать с recounts. Общие вопросы о недостачах направляй в recounts.';
     }
 
     public function columns(): array

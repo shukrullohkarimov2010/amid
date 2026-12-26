@@ -28,8 +28,7 @@ final class CashShiftsView extends ViewSpec
 
     public function description(): string
     {
-        return 'Одна строка — одна кассовая смена: магазин, номер, когда открыта и закрыта, сколько длилась. Число смен = count(); обычная длительность — медиана (quantileExact(0.5)), а не среднее: некоторые смены забыли закрыть, и они тянутся сутками. '
-            .'Кассира, номера кассы, выручки и чеков смены в данных нет; продажи по сменам не разложить (несколько касс работают одновременно) — для этого есть hour в sales.';
+        return 'Смена. Число count(), типичные часы quantileExact(0.5)(shift_hours). Неизвестные часы не заменяй нулём. Кассира, номера кассы, выручки и чеков смены в данных нет.';
     }
 
     public function columns(): array
@@ -40,7 +39,8 @@ final class CashShiftsView extends ViewSpec
             new Column('shift_number', 'Float64', 'номер смены по учёту кассы (у разных касс номера повторяются)'),
             new Column('opened_at', 'Nullable(DateTime)', 'когда открыта'),
             new Column('closed_at', 'Nullable(DateTime)', 'когда закрыта'),
-            new Column('shift_hours', 'Nullable(Float64)', 'длительность смены в часах', 'ч'),
+            new Column('shift_hours', 'Nullable(Float64)', 'часы по отметкам 1С, NULL при ошибке времени', 'ч'),
+            new Column('shift_time_status', 'String', 'время смены: корректно, совпадает, закрытие раньше открытия, нет отметки'),
         ];
     }
 
@@ -56,14 +56,21 @@ final class CashShiftsView extends ViewSpec
 
     public function caveats(array $usedColumns): array
     {
-        return ['Кассовые смены загружены за ограниченный период. Кто работал в смену и на какой кассе, в данных не указано.'];
+        $notes = ['Кассовые смены загружены за ограниченный период. Кто работал в смену и на какой кассе, в данных не указано.'];
+        if (in_array('shift_hours', $usedColumns, true)) {
+            $notes[] = 'При совпадении отметок 1С интервал равен нулю. Если отметки нет или закрытие раньше открытия, длительность неизвестна. Смена учитывается в общем числе смен.';
+        }
+
+        return $notes;
     }
 
     protected function select(string $where): string
     {
         return 'SELECT t.date AS date, '.Fragments::storeName('t.warehouse').' AS store, '.Fragments::storeNumber('t.warehouse').' AS store_number, '
             .'t.shift_number AS shift_number, t.opened_at AS opened_at, t.closed_at AS closed_at, '
-            ."if(t.closed_at > t.opened_at, dateDiff('minute', t.opened_at, t.closed_at) / 60, NULL) AS shift_hours "
+            ."if(t.closed_at >= t.opened_at, dateDiff('second', t.opened_at, t.closed_at) / 3600, NULL) AS shift_hours, "
+            ."multiIf(isNull(t.opened_at) OR isNull(t.closed_at), 'нет отметки', t.closed_at < t.opened_at, 'закрытие раньше открытия', "
+            ."t.closed_at = t.opened_at, 'совпадает', 'корректно') AS shift_time_status "
             .'FROM '.Fragments::table('cash_shifts')." AS t WHERE {$where} AND t.shift_number > 0";
     }
 }

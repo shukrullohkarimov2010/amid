@@ -253,14 +253,16 @@
                     lastText = last.state === 'done' ? `${at}, успешно` : `${at}, завершился ошибкой`;
                 }
                 const next = when(r.next_expected_at, false);
-                textLine = `Автообновление: включено (каждые ${r.interval_minutes} минут, перечитываются последние ${days(r.days)}); последний запуск: ${lastText}`
-                    + (next ? `; ближайший ожидается ≈ ${next}` : '') + '.';
+                textLine = r.nightly_at
+                    ? `Продажи обновляются ежедневно в ${r.nightly_at} (${r.timezone}). Остатки обновляются с ${r.stock_from} до ${r.stock_to} каждые ${r.interval_minutes} мин. Последнее отдельное обновление остатков — ${lastText}.`
+                    : `Автообновление: включено (каждые ${r.interval_minutes} минут, перечитываются последние ${days(r.days)}); последний запуск: ${lastText}`
+                        + (next ? `; ближайший ожидается ≈ ${next}` : '') + '.';
             }
 
             line.textContent = textLine;
             warn.classList.toggle('hidden', !r.stale);
             warn.textContent = r.stale
-                ? 'Автообновление не выполняется: проверьте, что на сервере запущен планировщик задач (раз в минуту) и права подключённой учётной записи.'
+                ? 'Давно не было успешного обновления. Проверьте расписание, подключение к 1С и журнал загрузки.'
                 : '';
 
             ['border-line', 'bg-white', 'border-amber-200', 'bg-amber-50'].forEach((cls) => box.classList.remove(cls));

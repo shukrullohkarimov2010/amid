@@ -29,9 +29,7 @@ final class PendingDifferencesView extends ViewSpec
 
     public function description(): string
     {
-        return 'Что после пересчёта ещё не оформлено оприходованием или списанием. Сложи quantity по товару и магазину за весь загруженный период: '
-            .'плюс — излишек ждёт оприходования, минус — недостача ждёт списания, ноль — всё оформлено. Отдельные строки смысла не имеют, поэтому сначала '
-            .'round(sum(quantity), 3) с GROUP BY store, sku, unit, и только потом считай плюсы и минусы раздельно. Только количество, сумм нет. Выявленное в деньгах — recounts.';
+        return 'За весь период round(sum(quantity),3) GROUP BY store,sku,unit. Плюс ждёт оприходования, минус ждёт списания. Считай отдельно. Сумм нет.';
     }
 
     public function columns(): array

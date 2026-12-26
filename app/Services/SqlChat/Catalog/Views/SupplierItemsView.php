@@ -28,9 +28,7 @@ final class SupplierItemsView extends ViewSpec
 
     public function description(): string
     {
-        return 'Одна строка на товар, поставщика и магазин: last_price — цена последней поставки, last_receipt_date — когда она была. Для вопросов «кто возит товар», '
-            .'«у кого дешевле», «сколько поставщиков у товара», «кто давно не привозил». Цены по строкам не складывать: min, max, argMax(last_price, last_receipt_date). '
-            .'Период не нужен (period = null), отбор по дате — только если спросили, когда привозили. supplier = \'\' — поставщик не указан. Объём закупок — purchases.';
+        return 'Последняя поставка товара по поставщику и магазину, без периода. Цены не складывай. Объёмы в purchases.';
     }
 
     public function columns(): array

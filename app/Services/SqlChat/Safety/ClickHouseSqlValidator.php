@@ -323,6 +323,7 @@ final class ClickHouseSqlValidator implements SqlValidator
         $selectsUnit = false;
         $insideGroup = false;
         $aggregates = [];
+        $conditional = [];
         $aliasExpression = [];
         $itemStart = ($words[1] ?? '') === 'distinct' ? 2 : 1;
         for ($i = 1; $i < count($tokens); $i++) {
@@ -338,9 +339,15 @@ final class ClickHouseSqlValidator implements SqlValidator
             }
             if ($word === '(') {
                 $level++;
+                $conditional[$level] = in_array($words[$i - 1], ['sumif', 'avgif'], true);
                 $aggregates[$level] = in_array($words[$i - 1], ['sum', 'sumif', 'sumornull', 'avg', 'avgif'], true);
             }
+            // У sumIf и avgIf проверяем единицы значения. Второй аргумент только отбирает строки.
+            if ($word === ',' && ($conditional[$level] ?? false)) {
+                $aggregates[$level] = false;
+            }
             if ($word === ')') {
+                unset($conditional[$level]);
                 unset($aggregates[$level--]);
             }
             $field = str_contains($word, '.') ? explode('.', $word, 2)[1] : $word;

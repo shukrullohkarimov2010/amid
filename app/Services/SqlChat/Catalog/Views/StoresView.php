@@ -25,10 +25,7 @@ final class StoresView extends ViewSpec
 
     public function description(): string
     {
-        return 'Одна строка — магазин или склад. У магазинов store_number (номер из названия «Магазин Амид-5»), у складов (РЦС1, '
-            .'Центральный склад) он NULL и store_kind = \'склад\'. first_sale_date / last_sale_date — первая и последняя продажа в данных: '
-            .'у магазина, который не торгует с какой-то даты, last_sale_date раньше конца данных; у новых магазинов first_sale_date поздний. '
-            .'Города и формата в данных нет.';
+        return 'Магазин или склад. Даты первой и последней продажи в данных не равны датам открытия и закрытия. Города и формата нет.';
     }
 
     public function columns(): array

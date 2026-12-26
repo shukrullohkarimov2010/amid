@@ -28,8 +28,7 @@ final class SupplierContractsView extends ViewSpec
 
     public function description(): string
     {
-        return 'Договоры с контрагентами на сегодня (не оборот за период). Срок оплаты payment_term_days известен только там, где '
-            .'payment_term_set = 1; у остальных он NULL — не называй его нулём дней.';
+        return 'Договоры на сегодня. Срок оплаты известен при payment_term_set=1, иначе NULL.';
     }
 
     public function columns(): array

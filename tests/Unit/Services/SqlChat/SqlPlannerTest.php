@@ -51,6 +51,16 @@ final class SqlPlannerTest extends TestCase
         $this->assertCount(3, $plan->followups);
     }
 
+    public function test_a_list_of_output_aliases_is_checked_as_individual_columns(): void
+    {
+        $plan = SqlPlanner::parse(json_encode([
+            'interpretation' => 'Платежи за квартал.',
+            'sql' => 'SELECT count() AS docs, sum(payment_amount) AS amount FROM supplier_payments',
+            'parts' => [['what' => 'Итоги', 'column' => 'docs, amount'], ['what' => 'Дни', 'column' => ['day', 'day_sum']]],
+        ], JSON_THROW_ON_ERROR));
+        $this->assertSame(['docs', 'amount', 'day', 'day_sum'], array_column($plan->parts, 'column'));
+    }
+
     public function test_planner_and_catalog_agree_on_margin_joins_and_currency(): void
     {
         $planner = new SqlPlanner(new ScriptedLlm);
@@ -65,6 +75,40 @@ final class SqlPlannerTest extends TestCase
         $this->assertStringNotContainsString('Без JOIN', $prompt);
         $this->assertStringNotContainsString('Маржу и себестоимость считай только', $prompt);
         $this->assertStringNotContainsString('в рублях и в процентах', $prompt);
+    }
+
+    public function test_the_planner_gives_aggregation_hints_only_for_relevant_questions(): void
+    {
+        $planner = new SqlPlanner(new ScriptedLlm);
+        $block = static fn (string $question): string => $planner->messages(new SqlPlanRequest($question, '2026-12-19', 'sales'))[1]['content'];
+
+        $this->assertStringContainsString('grand_total', $block('Покажи топ магазинов и общий итог'));
+        $this->assertStringContainsString('grand_total', $block('Общая сумма платежей и три крупнейших дня'));
+        $this->assertStringContainsString('argMax', $block('Себестоимость на первую и последнюю даты'));
+        $this->assertStringContainsString('до LIMIT', $block('Топ категорий и доля в выручке'));
+        $this->assertStringContainsString('критерию', $block('Наибольшее падение в сомони и процент'));
+        $this->assertStringContainsString('countIf', $block('Какова доля чеков не менее 500 сомони?'));
+        $this->assertStringContainsString('sum(lines - distinct_items)', $block('Сколько повторных строк в чеках по товарам?'));
+        $this->assertStringNotContainsString('sum(lines - distinct_items)', $block('Сколько чеков в магазине?'));
+        $this->assertStringContainsString('четыре числа', $block('Продажи Амид-2 и Амид-3 в обоих магазинах, только в каждом и в объединении'));
+        $this->assertStringContainsString('HAVING', $block('Магазины с минимум 300 чеками'));
+        $this->assertStringContainsString('debit_account', $block('Оборот по дебету счёта'));
+        $this->assertStringContainsString('min(quantity_real)', $block('Товары с отрицательным остатком и в плюсе в другом магазине'));
+        $this->assertStringContainsString('countIf', $block('Смены по времени открытия'));
+        $this->assertStringContainsString('GROUP BY supplier', $block('Рейтинг поставщиков'));
+        $this->assertStringContainsString('store_number', $block('Продажи Амид- 11'));
+        $this->assertStringNotContainsString('store_number', $block('Закупки у Амид РЦ'));
+        $this->assertStringNotContainsString('debit_account', $block('Покажи выручку за ноябрь'));
+    }
+
+    public function test_brand_counts_use_positive_retail_stock_and_distinct_recognized_brands(): void
+    {
+        $planner = new SqlPlanner(new ScriptedLlm);
+        $request = $this->request(['question' => 'нет я говорю про сколько брендов товара в магазинах']);
+        $prompt = $planner->messages($request)[0]['content'];
+
+        $this->assertStringContainsString('uniqExactIf(p.brand, p.brand_known = 1)', $prompt);
+        $this->assertStringContainsString('s.store_number IS NOT NULL AND s.quantity_real > 0', $prompt);
     }
 
     public function test_json_inside_a_markdown_fence_and_text_is_still_read(): void

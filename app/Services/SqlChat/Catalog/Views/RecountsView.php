@@ -29,10 +29,7 @@ final class RecountsView extends ViewSpec
 
     public function description(): string
     {
-        return 'Проведённые документы «Пересчёт товаров» в магазинах, строка — позиция: сколько числилось (book) и сколько насчитали (fact). Основной источник о том, '
-            .'что ВЫЯВИЛИ: недостача = sum(shortage_amount), излишек = sum(surplus_amount), итог = sum(amount_diff) (минус — не хватает). '
-            .'Недостачу и излишек показывай раздельно, они не взаимозачёт. Списанная недостача — writeoffs. '
-            .'inventory_counts — те же документы в бухгалтерии: не складывать.';
+        return 'Выявлено при пересчёте. Недостачу и излишек показывай отдельно, итог sum(amount_diff). Списанное в writeoffs.';
     }
 
     public function columns(): array

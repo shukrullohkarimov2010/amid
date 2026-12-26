@@ -31,4 +31,9 @@ final readonly class SqlPlanRequest
         public string $language = 'ru',
         public array $candidates = [],
     ) {}
+
+    public function asksForWholeNetwork(): bool
+    {
+        return preg_match('/\b(?:по всей сети|во всей сети|по сети в целом|вся сеть)\b/iu', $this->question) === 1;
+    }
 }

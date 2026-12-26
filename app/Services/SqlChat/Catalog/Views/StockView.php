@@ -28,11 +28,7 @@ final class StockView extends ViewSpec
 
     public function description(): string
     {
-        return 'Снимок остатков на дату as_of (истории остатков нет). Одна строка — товар на складе или в магазине. '
-            .'1С держит под товары собственного производства условный слой остатка (около 10 000 ед. в каждом магазине) — это не товар '
-            .'на полке: у таких строк is_virtual_layer = 1. Для настоящего остатка бери quantity_real / quantity_real_pcs / '
-            .'quantity_real_kg / available_real (у условных строк там 0). Отрицательные остатки бывают (списание в минус) и входят в суммы. '
-            .'Стоимость запаса — value_at_cost (по себестоимости 1С) или value_at_price (по цене последней продажи).';
+        return 'Снимок as_of по товару и складу без истории. Бери *_real с отрицательными остатками. Запас по себестоимости value_at_cost, по последней цене value_at_price.';
     }
 
     public function columns(): array
@@ -79,7 +75,7 @@ final class StockView extends ViewSpec
         }
 
         if (array_intersect($usedColumns, ['quantity', 'quantity_real', 'quantity_real_pcs', 'quantity_real_kg', 'available_real'])) {
-            $notes[] = 'В остатках бывают отрицательные значения (списание в минус): они входят в итог и уменьшают его.';
+            $notes[] = 'В остатках бывают отрицательные значения (списание в минус). Они уменьшают итог, если их не исключили при отборе.';
         }
 
         if (in_array('value_at_cost', $usedColumns, true) || in_array('unit_cost', $usedColumns, true)) {

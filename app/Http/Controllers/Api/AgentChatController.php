@@ -91,7 +91,9 @@ final class AgentChatController extends Controller
         // 1С, поисковой строкой служил весь текст вопроса, и ответ не проходил
         // ни планировщика, ни разбора периода: «сколько выручка за июль»
         // получала «нет данных» при полной витрине.
+        $previousLimit = (int) ini_get('max_execution_time');
         try {
+            set_time_limit(config('chat.request_timeout_seconds'));
             $response = $this->agent->processQuery(
                 query: $query,
                 user: $user,
@@ -180,6 +182,8 @@ final class AgentChatController extends Controller
                 'status' => AnswerStatus::TechnicalError->value,
                 'message' => config('app.debug') ? $e->getMessage() : null,
             ], 500);
+        } finally {
+            set_time_limit($previousLimit);
         }
     }
 
@@ -352,7 +356,9 @@ final class AgentChatController extends Controller
                 'title' => $conversation->title,
             ], JSON_UNESCAPED_UNICODE)."\n\n";
 
+            $previousLimit = (int) ini_get('max_execution_time');
             try {
+                set_time_limit(config('chat.request_timeout_seconds'));
                 // Flush every write straight to the client. We deliberately do
                 // NOT call ob_end_flush() here: destroying the caller's output
                 // buffer would swallow the whole stream for anyone who wrapped
@@ -597,6 +603,7 @@ data: '.json_encode($clientFrame === null ? $metadata : $metadata + ['frame' => 
                     'message' => config('app.debug') ? $e->getMessage() : null,
                 ], JSON_UNESCAPED_UNICODE)."\n\n";
             } finally {
+                set_time_limit($previousLimit);
                 $lock->release();
             }
         }, 200, [

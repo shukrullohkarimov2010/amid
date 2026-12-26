@@ -16,6 +16,15 @@ use Throwable;
 
 final class AmidSemanticCatalog implements SemanticCatalog
 {
+    private const FIELD_GROUPS = [
+        '@док' => 'document_id,document_number,organization',
+        '@товар' => 'sku,product_name,category,unit',
+        '@кол' => 'quantity,quantity_pcs,quantity_kg',
+        '@точка' => 'store,store_number',
+        '@поставщик' => 'supplier,supplier_family,is_internal_supplier',
+        '@учёт' => 'accounting_code,acc_product,accounting_quantity',
+    ];
+
     /** @var array<string, ViewSpec> */
     private array $views = [];
 
@@ -50,37 +59,27 @@ final class AmidSemanticCatalog implements SemanticCatalog
     public function promptText(): string
     {
         $lines = [
-            'ФОРМА ЗАПРОСА (ClickHouse): один SELECT к представлениям ниже. Без имён баз и «analytics.», '
-                .'без комментариев и точки с запятой; подзапрос допустим в FROM и в IN (…). Колонки только из описания. '
-                .'Каждому вычисляемому столбцу давай псевдоним через AS, не равный имени колонки. Без LIMIT результат режется до '.config('sqlchat.row_limit').' строк.',
-            'Разрешённые функции: '.implode(', ', ClickHouseSqlValidator::FUNCTIONS).'. Оконные функции — с OVER (…), фильтр по ним — QUALIFY.',
-            'ВАЛЮТА: все деньги в данных — сомони. Валюту рубль не называть и знак рубля не ставить.',
-            'ПЕРИОД: всегда ограничивай дату: date >= \'2026-11-01\' AND date < \'2026-12-01\' (полуоткрытый интервал). Данные за ограниченный период; '
-                .'за его пределами данных нет — это не нули.',
-            'ПРАВИЛА:',
-            '1. Количество: у товара единица шт или кг. sum(quantity) без GROUP BY unit запрещён — бери quantity_pcs (штуки) и quantity_kg (килограммы) отдельными колонками либо группируй по unit.',
-            '2. Маржа — по строкам с известной себестоимостью: sum(margin_known), процент = 100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0). Колонка margin (как в учёте, по всем строкам) завышена там, где cost_known = 0, — бери её только по просьбе «как в учёте». Долю выручки без себестоимости приложение проверит само и добавит оговорку с числами — не пиши оговорку.',
-            '3. Неполный день: day_complete = 0 — последний день данных загружен частично, его итоги занижены; не сравнивай его с полными днями.',
-            '4. Магазин: «магазин 5» пишется store_number = 5; склады (РЦС1, Центральный склад) — не магазины (store_number IS NULL).',
-            '5. Остатки: настоящий остаток — колонки *_real; is_virtual_layer = 1 — условный слой 1С под собственное производство, это не товар.',
-            '6. Продажи — это состоявшиеся чеки; возвраты покупателей — только customer_returns. Закупки (purchases) и поступления по накладным (supplier_receipts) — разные источники, не смешивай. Общий вопрос о выручке, марже, закупках — sales и purchases, а не ledger, customer_settlements или store_supplies.',
-            '7. Долг перед поставщиком: остатка на дату в данных нет, есть только начислено и погашено за период (supplier_settlements: accrued, repaid, debt_delta). Поставщика ищи по supplier_family или positionCaseInsensitiveUTF8(supplier, \'часть имени\') > 0.',
-            '8. Нет строк — не значит «нет данных»: проверяй окно данных и отбор; не придумывай значения.',
-            '10. Час продажи — колонка hour (0–23, местное время чека) в sales и checks; минут нет. «Утром» — 6–11, «днём» — 12–17, «вечером» — 18–23, «ночью» — 0–5: взятые часы называй в assumptions. «По часам», «пиковые часы» — GROUP BY hour ORDER BY hour; обычный день по часам — сумма за час, делённая на uniqExact(date). Канала продаж, типа оплаты и смены в продажах нет; платежи по картам и продажи по дисконтным картам — представления card_payments и discount_card_sales, сами кассовые смены — cash_shifts.',
-            '11. «Что покупают вместе с X»: sales с sales не соединяй — отбери чеки с X подзапросом document_id IN (SELECT document_id FROM sales WHERE …), считай остальные товары uniqExact(document_id), сам X и категорию «Пакет Майка» исключи и назови это. Период не назван — последний полный месяц, назови его.',
-            '12. Сравнение двух периодов («почему изменилась», «что выросло и упало»): подзапросы не соединяй — sumIf по датам каждого периода в одном SELECT, ORDER BY abs(after - before) DESC; общий итог — sum(…) OVER ().',
-            '13. Итог по списку сам не складывай и не пиши a + b + c: приложение добавит его.',
+            'ClickHouse. Один SELECT по указанным колонкам, без баз, комментариев и точки с запятой. Подзапросы в FROM и IN. Выражениям давай AS с новым именем. Лимит '.config('sqlchat.row_limit').' строк.',
+            'Функции: '.implode(',', ClickHouseSqlValidator::FUNCTIONS).'. Окна OVER, отбор QUALIFY.',
+            "Валюта — сомони. Период: date >= '2026-11-01' AND date < '2026-12-01'. За границами данных нет, не считай их нулями. day_complete=0 — неполный день.",
+            'Штуки и кг раздельно: quantity_pcs и quantity_kg или GROUP BY unit. Маржа sum(margin_known), процент 100*sum(margin_known)/nullIf(sum(revenue_with_cost),0). margin завышена при cost_known = 0, только по просьбе «как в учёте».',
+            'Магазин 5: store_number = 5, склад: store_number IS NULL. Остатки *_real исключают условный слой is_virtual_layer=1.',
+            'Выручка и маржа по позициям — sales, чеки целиком — checks, закупки — purchases. Не смешивай с ledger, customer_settlements, store_supplies и supplier_receipts. Отдельные поставщики и их рейтинг — supplier. supplier_family объединяет разные названия, используй только для запрошенных семейств.',
+            'Часы продаж hour в sales и checks. Утро 6–11, день 12–17, вечер 18–23, ночь 0–5, укажи выбор. Среднее за час по дням: дели на uniqExact(date). В чеках нет типа оплаты и смены.',
+            'Вместе с X: отбор по document_id IN (SELECT document_id FROM sales WHERE …), исключи X и «Пакет Майка», укажи это. По умолчанию последний полный месяц. Сравнения через sumIf по периодам. Итоги добавит приложение.',
             'ПРИМЕРЫ:',
-            "SELECT toStartOfMonth(date) AS month, round(sum(revenue), 2) AS total_revenue FROM sales WHERE date >= '2026-09-01' AND date < '2026-12-01' GROUP BY month ORDER BY month",
-            "SELECT store, round(sum(revenue), 2) AS total_revenue, round(100 * sum(margin_known) / nullIf(sum(revenue_with_cost), 0), 2) AS margin_percent FROM sales WHERE store_number = 5 AND date >= '2026-11-01' AND date < '2026-12-01' GROUP BY store",
-            "SELECT unit, round(sum(quantity), 1) AS total_quantity FROM sales WHERE category = 'Молоко' AND date >= '2026-11-01' AND date < '2026-12-01' GROUP BY unit",
-            "SELECT s.product_name, uniqExact(s.document_id) AS receipts FROM sales AS s WHERE s.date >= '2026-11-01' AND s.date < '2026-12-01' AND s.document_id IN (SELECT document_id FROM sales WHERE date >= '2026-11-01' AND date < '2026-12-01' AND category = 'Молоко') AND s.category != 'Молоко' GROUP BY s.product_name ORDER BY receipts DESC LIMIT 20",
-            "SELECT category, round(sumIf(revenue, date < '2026-11-01'), 2) AS before, round(sumIf(revenue, date >= '2026-11-01'), 2) AS after, round(after - before, 2) AS change FROM sales WHERE date >= '2026-10-01' AND date < '2026-12-01' GROUP BY category ORDER BY abs(change) DESC LIMIT 30",
-            "SELECT supplier, round(sum(accrued), 2) AS accrued, round(sum(repaid), 2) AS repaid, round(sum(debt_delta), 2) AS debt_change FROM supplier_settlements WHERE supplier_family = 'Таджеро' AND date >= '2026-09-01' AND date < '2026-12-01' GROUP BY supplier ORDER BY debt_change DESC",
+            "SELECT store,round(sum(revenue),2) AS total_revenue FROM sales WHERE store_number = 5 AND date >= '2026-11-01' AND date < '2026-12-01' GROUP BY store",
+            "SELECT category,unit,sum(quantity) AS qty FROM sales WHERE date >= '2026-11-01' AND date < '2026-12-01' GROUP BY category,unit",
+            'Обозначения полей: S текст, N число, D дата, T дата и время, ? допускает NULL, M сумма в сомони. Повторные поля имеют прежний смысл.',
             'ПРЕДСТАВЛЕНИЯ:',
         ];
         $seen = [];
         $available = $this->available();
+        $lines[] = 'Группы полей (в SQL раскрывай имена): '.implode(' / ', array_map(
+            static fn (string $key, string $fields): string => $key.'='.$fields,
+            array_keys(self::FIELD_GROUPS),
+            self::FIELD_GROUPS,
+        ));
         $extra = false;
         foreach ($available as $name => $view) {
             if (! $extra && $this->isDocument($view)) {
@@ -94,7 +93,7 @@ final class AmidSemanticCatalog implements SemanticCatalog
                 $fields[] = isset($seen[$detail]) ? $column->name : $detail;
                 $seen[$detail] = true;
             }
-            $lines[] = implode(', ', $fields);
+            $lines[] = $this->compactFields($fields);
         }
 
         $columnsByView = [];
@@ -104,6 +103,27 @@ final class AmidSemanticCatalog implements SemanticCatalog
         $lines[] = JoinGraph::describe($columnsByView);
 
         return implode("\n", $lines);
+    }
+
+    /** @param list<string> $fields */
+    private function compactFields(array $fields): string
+    {
+        $result = [];
+        for ($i = 0; $i < count($fields);) {
+            foreach (self::FIELD_GROUPS as $key => $group) {
+                $names = explode(',', $group);
+                if (array_slice($fields, $i, count($names)) === $names) {
+                    $result[] = $key;
+                    $i += count($names);
+
+                    continue 2;
+                }
+            }
+
+            $result[] = $fields[$i++];
+        }
+
+        return implode(',', $result);
     }
 
     /**

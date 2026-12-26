@@ -26,12 +26,7 @@ final class StockCoverageView extends ViewSpec
 
     public function description(): string
     {
-        return 'Снимок, period=null. Одна позиция на магазин и артикул, без условных слоёв. '
-            .'Запас в днях = доступное количество / среднесуточные продажи за последние 30 полных дней. '
-            .'Дефицит: is_shortage = 1 (товар продавался, сейчас закончился или запаса меньше чем на '.InventoryAnalyticsTool::STOCKOUT_DAYS_THRESHOLD.' дней). '
-            .'Неликвид N дней: available_real > 0 AND days_without_sales >= N. Без спроса days_of_supply = NULL, это отдельная группа от избытка в днях. '
-            .'Склады не продают: у строки склада дни без продаж идут от продажи артикула в любом магазине. По товару в целом — min(days_without_sales). '
-            .'Указывай базу расчёта. Вопрос о другом периоде спроса требует отдельного расчёта.';
+        return 'Снимок без условных слоёв. Запас в днях по спросу за 30 полных дней. Дефицит is_shortage=1, неликвид available_real>0 AND days_without_sales>=N. Без спроса запас в днях NULL. Для склада спрос по сети, для артикула min(days_without_sales).';
     }
 
     public function sourceTable(): string

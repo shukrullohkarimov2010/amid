@@ -25,13 +25,16 @@ final readonly class Column
         return $this->isMoney ? (string) config('sqlchat.currency', 'сомони') : null;
     }
 
-    /**
-     * Строка для подсказки модели: «revenue (Float64, сомони) — выручка».
-     */
     public function promptLine(): string
     {
-        $facts = array_filter([$this->type, $this->currency(), $this->unit]);
+        $nullable = str_starts_with($this->type, 'Nullable(');
+        $type = match ($nullable ? substr($this->type, 9, -1) : $this->type) {
+            'String' => 'S',
+            'Date' => 'D',
+            'DateTime' => 'T',
+            default => $this->isMoney ? 'M' : 'N',
+        };
 
-        return sprintf('%s (%s) — %s', $this->name, implode(', ', $facts), $this->description);
+        return $this->name.':'.$type.($nullable ? '?' : '').($this->unit ?? '').' '.$this->description;
     }
 }

@@ -43,7 +43,9 @@ final class StoreCohort
         $period = $plan->period;
 
         if ($period === null || ! in_array('sales', $validated->views, true) || substr($period['start'], 0, 7) === substr($period['end'], 0, 7)
-            || ($plan->comparison === null && preg_match(self::COMPARES, $validated->sql) !== 1) || StoreActivity::numbersIn($validated->sql) !== []) {
+            || ($plan->comparison === null && preg_match(self::COMPARES, $validated->sql) !== 1) || StoreActivity::numbersIn($validated->sql) !== []
+            || preg_match('/\bGROUP\s+BY\s+(?:(?!\b(?:HAVING|ORDER|LIMIT|SELECT|WHERE)\b)[^()])*?\bstore(?:_number)?\b/i', $validated->sql)
+            || preg_match_all("/'\d{4}-\d{2}-\d{2}'/", $validated->sql, $dates) && count(array_unique($dates[0])) > 3) {
             return null;
         }
 

@@ -152,17 +152,29 @@ final class SqlAnswerComposer
             unset($known['matches_total']);
         }
         $meanings = array_diff_key($meanings, $repeated);
-        $useTable = $hasTotal || $empty || $zero || $unknownTotal || $weekNotes !== [] || count($result->rows) > min(self::RETELLING_ROWS, max(1, (int) config('chat.sql.composer_rows', 50)));
+        // В коротком рейтинге порядок задан одним показателем. Не переносим его на остальные при пересказе.
+        $winner = count($result->rows) === 1 && preg_match('/\bORDER\s+BY\b[^;]*\bLIMIT\s+1\s*;?\s*$/is', (string) $run->plan->sql);
+        $thresholdShares = count($result->rows) === 1 && preg_match('/дол[яюи]/iu', $question)
+            && preg_match('/не менее|не более|от \d+|свыше/iu', $question);
+        $rankedTable = ($winner || (count($result->rows) >= 2 && self::limitedTo($run, $result) !== null))
+            && count($result->rows) <= self::SHORT_TABLE && preg_match('/\bORDER\s+BY\b/i', (string) $run->plan->sql)
+            && count(array_filter($meanings, static fn (ColumnMeaning $column): bool => $column->isNumeric())) >= 2;
+        $detail = count($result->rows) > self::RETELLING_ROWS
+            && preg_match('/\b(?:(?:по|для)\s+кажд\p{L}*|все\s+(?:строки|типы|группы|позиции|магазины|товары|категории)|полный\s+(?:список|перечень)|целиком)\b/iu', $question);
+        $preview = $result->truncated || (self::groupColumn($run, $result) === null
+            && count($this->textRows($run, $result, $detail)) < count($result->rows));
+        $useTable = $thresholdShares || $detail || $rankedTable || $hasTotal || $empty || $zero || $unknownTotal || $weekNotes !== [] || count($result->rows) > min(self::RETELLING_ROWS, max(1, (int) config('chat.sql.composer_rows', 50)));
         $prose = $useTable || $forecast !== null ? null : $this->prose($question, $run, $result, $meanings, $known, $language, $toolCall, $shown, implode("\n", $totalLines));
         // Таблице из двух и более строк нужен прямой ответ перед ней: кодовая подпись «что посчитано» на вопрос не отвечает.
-        $summary = $prose === null && $forecast === null && ! $empty && ! $zero && count($result->rows) >= 2 && config('chat.sql.summary', true)
+        $summary = ! $detail && ! $preview && ! $rankedTable && $prose === null && $forecast === null && ! $empty && ! $zero && count($result->rows) >= 2 && config('chat.sql.summary', true)
             ? $this->prose($question, $run, $result, $meanings, $known, $language, $toolCall, [...$shown, ...$weekNotes], implode("\n", $totalLines), summary: true)
             : null;
-        $retold = $forecast?->text ?? ($prose === null ? $this->retelling($run, $result, $meanings, $language, $empty, $zero, captioned: $summary === null) : null);
+        $retold = $forecast?->text ?? ($prose === null ? $this->retelling($run, $result, $meanings, $language, $empty, $zero, captioned: $summary === null, detail: $detail) : null);
         // Подпись про знак изменения имеет смысл, только когда колонка изменения есть.
         $changes = array_filter($all, static fn (ColumnMeaning $column): bool => $column->kind === ColumnMeaning::PERCENT
             || preg_match('/change|diff|delta|growth|изменени|прирост|разниц/iu', $column->name.' '.$column->title) === 1) !== [];
-        $comparison = $run->plan->comparison === null || $empty || ! $changes ? null : __('База сравнения — :base; сравнивается :current. Изменение показано относительно базы: рост — со знаком плюс, снижение — со знаком минус.', ['base' => $run->plan->comparison['base'], 'current' => $run->plan->comparison['current']], $language);
+        $magnitude = preg_match('/абсолютн\p{L}*\s+(?:величин\p{L}*\s+)?(?:падени|снижен)/iu', $question);
+        $comparison = $run->plan->comparison === null || $empty || ! $changes || $magnitude ? null : __('База сравнения — :base; сравнивается :current. Изменение показано относительно базы: рост — со знаком плюс, снижение — со знаком минус.', ['base' => $run->plan->comparison['base'], 'current' => $run->plan->comparison['current']], $language);
 
         // Сначала ответ, потом период и способ; без ответа словами вперёд идёт сама таблица.
         $answer = $summary ?? $prose;
@@ -176,7 +188,7 @@ final class SqlAnswerComposer
         $parts = array_filter([
             ...$before,
             ...$body,
-            $forecast === null ? $this->rowNote($run, $result, $language) : null,
+            $forecast === null ? $this->rowNote($run, $result, $language, $detail) : null,
             $comparison,
             ...$run->notes,
             $this->reversalNote($run, $result, $all, $language),
@@ -265,7 +277,8 @@ final class SqlAnswerComposer
 
         // «Взял ноябрь, потому что период не назван» повторило бы строку о взятом периоде.
         $repeatsPeriod = $plan->periodAssumed && $leads !== [] && preg_match('/период|взял|беру|принял/iu', (string) $plan->lead) === 1;
-        if ($plan->lead !== null && ! $repeatsPeriod && $this->provenance->statesMaterialNumbers($plan->lead, $question) === [] && ! $this->looksLikeSql($plan->lead)) {
+        if ($plan->lead !== null && ! $repeatsPeriod && ! self::claimsExclusiveSource($plan->lead)
+            && $this->provenance->statesMaterialNumbers($plan->lead, $question) === [] && ! $this->looksLikeSql($plan->lead)) {
             $leads[] = $plan->lead;
         }
 
@@ -468,6 +481,11 @@ final class SqlAnswerComposer
     /**
      * Условия и имена колонок запроса в тексте для человека: так пишут «LIKE», «lower(…)» и `product_name`.
      */
+    private static function claimsExclusiveSource(string $text): bool
+    {
+        return preg_match('/единственн\p{L}*\s+источник|только\s+в\s+(?:этом\s+источнике|sales|checks)\b/iu', $text) === 1;
+    }
+
     private function looksLikeSql(string $text): bool
     {
         return preg_match('/\b(?:SELECT|WHERE|GROUP BY|ORDER BY|HAVING|LIKE|ILIKE)\b|(?:lower|lowerUTF8|positionCaseInsensitive\w*|match)\s*\(|`[^`]+`|\b[a-z]+_[a-z_]+\b/iu', $text) === 1;
@@ -646,7 +664,7 @@ final class SqlAnswerComposer
     {
         $items = array_map(static fn (string $item): string => rtrim(trim((string) preg_replace('/\s*\((?:[a-z]+_)+[a-z]+\)/iu', '', $item)), '. '), $assumptions);
 
-        return array_values(array_filter($items, static fn (string $item): bool => $item !== ''
+        return array_values(array_filter($items, static fn (string $item): bool => $item !== '' && ! self::claimsExclusiveSource($item)
             && preg_match('/\bSQL\b|\bperiod\b|\bdate\s*[<>]|(?<![\p{L}\d])[a-z]+_[a-z_]+/iu', $item) !== 1));
     }
 
@@ -729,6 +747,10 @@ final class SqlAnswerComposer
             return null;
         }
 
+        if (! $summary && ! self::includesMeasures($text, $result, $meanings, $language)) {
+            return null;
+        }
+
         if (preg_match('/₽|руб(?:\.|л)|\bRUB\b|\bUSD\b|\$|€|доллар|евро/iu', $text) === 1 && preg_match('/₽|руб|\$|€|доллар|евро|usd|rub/iu', $question) !== 1) {
             Log::warning('SQL-чат: в тексте модели названа чужая валюта, ответ заменён пересказом таблицы');
 
@@ -736,6 +758,36 @@ final class SqlAnswerComposer
         }
 
         return $text;
+    }
+
+    /**
+     * Если пересказ потерял показатель короткой таблицы, показываем все значения прямо из результата.
+     *
+     * @param  array<string, ColumnMeaning>  $meanings
+     */
+    private static function includesMeasures(string $text, SqlResult $result, array $meanings, string $language): bool
+    {
+        $measures = array_filter($meanings, static fn (ColumnMeaning $column): bool => $column->isNumeric());
+        if (count($measures) < 2 || count($result->rows) > self::SHORT_TABLE) {
+            return true;
+        }
+
+        $normalized = static fn (string $value): string => str_replace(["\u{00A0}", "\u{202F}", ' ', '−', ','], ['', '', '', '-', '.'], $value);
+        $body = $normalized($text);
+        foreach ($result->rows as $row) {
+            foreach ($measures as $name => $column) {
+                $value = $row[$name] ?? null;
+                if (! is_numeric($value)) {
+                    continue;
+                }
+                $number = $normalized(SqlValueFormat::display($value, $column, $language));
+                if (! preg_match('/(?<!\d)(?<!\d\.)'.preg_quote($number, '/').'(?!\d|\.\d)/u', $body)) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -900,6 +952,7 @@ PROMPT;
             ."Колонки:\n- ".implode("\n- ", $columns)."\n\n"
             ."Всего строк в результате: {$total}. Количества в тексте («N позиций», «из N магазинов») бери только из этого числа и из колонок таблицы; строки таблицы сам не пересчитывай.\n"
             .($limited === null ? '' : "Это только первые {$limited} строк по сортировке запроса, а не все: по другим столбцам крайние значения могут быть вне списка — про них пиши «среди этих {$limited}», а не «всех».\n")
+            .($total > $shown ? "Видна только часть строк. Не делай выводов о суммах или экстремумах за пределами показанной части.\n" : '')
             ."Таблица (показано строк {$shown} из {$total}".($total > $shown ? ', остальные не показаны' : '')."):\n"
             .implode(' | ', array_keys($meanings))."\n".implode("\n", $rows);
 
@@ -1013,7 +1066,7 @@ PROMPT;
      *
      * @param  array<string, ColumnMeaning>  $meanings
      */
-    private function retelling(SqlRun $run, SqlResult $result, array $meanings, string $language, bool $empty, bool $zero, bool $captioned = true): string
+    private function retelling(SqlRun $run, SqlResult $result, array $meanings, string $language, bool $empty, bool $zero, bool $captioned = true, bool $detail = false): string
     {
         $interpretation = rtrim($run->plan->interpretation, '. ');
 
@@ -1045,7 +1098,7 @@ PROMPT;
         $divider = '|'.implode('|', array_map(static fn (ColumnMeaning $meaning): string => $meaning->isNumeric() ? '---:' : '---', $meanings)).'|';
         $lines = [];
 
-        foreach ($this->textRows($run, $result) as $row) {
+        foreach ($this->textRows($run, $result, $detail) as $row) {
             $cells = [];
 
             foreach ($meanings as $name => $meaning) {
@@ -1065,8 +1118,12 @@ PROMPT;
      *
      * @return list<array<string, scalar|null>>
      */
-    private function textRows(SqlRun $run, SqlResult $result): array
+    private function textRows(SqlRun $run, SqlResult $result, bool $detail = false): array
     {
+        if ($detail) {
+            return array_slice($result->rows, 0, self::STORED_ROWS);
+        }
+
         $total = max(count($result->rows), $run->totalRows ?? 0);
         $limit = (int) config('chat.sql.table_rows', 25);
         $group = self::groupColumn($run, $result);
@@ -1132,9 +1189,9 @@ PROMPT;
         return $meaning->title.($unit !== '' && ! str_contains(mb_strtolower($meaning->title), mb_strtolower($unit)) ? ', '.$unit : '');
     }
 
-    private function rowNote(SqlRun $run, SqlResult $result, string $language): ?string
+    private function rowNote(SqlRun $run, SqlResult $result, string $language, bool $detail): ?string
     {
-        $shown = count($this->textRows($run, $result));
+        $shown = count($this->textRows($run, $result, $detail));
         if ($result->truncated && $run->totalRows === null) {
             return __('Показаны первые строки. Точное число строк определить не удалось.', [], $language);
         }

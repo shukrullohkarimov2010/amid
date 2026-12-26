@@ -158,10 +158,11 @@ final class SqlChatEngine
             return $this->missingStore($missing, $question);
         }
 
+        $catalog = $this->catalog->promptText();
         $request = new SqlPlanRequest(
             question: $question->text,
             today: now()->companyTime()->format('Y-m-d'),
-            catalogText: $this->catalog->promptText().$this->categoryList($scope),
+            catalogText: $catalog.$this->categoryList($scope, $question->text, 40999 - mb_strlen($catalog)),
             windows: $this->windows(),
             history: $question->history,
             turns: $question->turns,
@@ -384,10 +385,9 @@ final class SqlChatEngine
     }
 
     /**
-     * Все категории точными названиями. Без списка модель угадывает их («Конфеты», которых в базе нет) или ищет слово
-     * в названиях товаров — и в «косметику» попадает автомобильный полироль.
+     * Передаём точные названия в пределах роли. Если справочник велик, приоритет у распознанных групп и слов вопроса.
      */
-    private function categoryList(AccessScope $scope): string
+    private function categoryList(AccessScope $scope, string $question = '', int $budget = 40999): string
     {
         $names = $this->catalog->categoryNames();
         if ($scope->categories !== null) {
@@ -395,7 +395,35 @@ final class SqlChatEngine
         }
         sort($names);
 
-        return $names === [] ? '' : "\n\nКАТЕГОРИИ ТОВАРОВ — все, точными названиями. Группу из вопроса («косметика», «сладости», «бытовая химия») набирай из этого списка по смыслу, а не словом в названии товара:\n".implode('; ', $names);
+        $full = "\n\nКАТЕГОРИИ ТОВАРОВ — все доступные названия. Собирай группу по смыслу категории.\n".implode('; ', $names);
+        if ($names === [] || mb_strlen($full) <= $budget) {
+            return $names === [] ? '' : $full;
+        }
+
+        $prefix = "\n\nКАТЕГОРИИ ТОВАРОВ. Список неполный. Не считай его всей группой. Уточняй состав через SELECT DISTINCT category FROM products.\n";
+        $terms = array_map('mb_strtolower', $this->hints->candidates());
+        preg_match_all('/[\p{L}\d]{4,}/u', mb_strtolower($question), $words);
+        $stems = array_unique(array_map(static fn (string $word): string => mb_substr($word, 0, max(4, mb_strlen($word) - 2)), $words[0]));
+        $preferred = [];
+        $matches = [];
+        foreach ($names as $name) {
+            $lower = mb_strtolower($name);
+            if (in_array($lower, $terms, true) || str_contains(mb_strtolower($question), $lower)) {
+                $preferred[] = $name;
+            } elseif (array_filter($stems, static fn (string $stem): bool => str_contains($lower, $stem))) {
+                $matches[] = $name;
+            }
+        }
+
+        $text = $prefix;
+        foreach ([...$preferred, ...$matches] as $name) {
+            $next = $text.($text === $prefix ? '' : '; ').$name;
+            if (mb_strlen($next) <= $budget) {
+                $text = $next;
+            }
+        }
+
+        return $text === $prefix ? '' : $text;
     }
 
     private function roleNote(AccessScope $scope, ?User $user): string

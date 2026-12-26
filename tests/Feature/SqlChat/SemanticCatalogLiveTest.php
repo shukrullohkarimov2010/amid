@@ -116,11 +116,18 @@ it('splits the quantity by unit without losing any', function (): void {
         ->and(array_column($units->rows, 'unit'))->toBe(['кг', 'шт']);
 });
 
-it('counts checks the same way as the sales lines', function (): void {
-    $row = sqlChatRow('SELECT count() AS checks_total, round(sum(revenue), 2) AS revenue_total FROM checks WHERE '.SQLCHAT_NOVEMBER);
+it('counts each receipt once including receipts without sales lines', function (): void {
+    $row = sqlChatRow('SELECT count() AS checks_total, countIf(lines > 0) AS itemized, round(sum(revenue), 2) AS revenue_total FROM checks WHERE '.SQLCHAT_NOVEMBER);
+    $warehouse = app(ClickHouseService::class);
+    $receipts = 'SELECT document_id, revenue FROM analytics.sales WHERE '.SQLCHAT_NOVEMBER;
+    if (in_array('sales_unitemized', array_column($warehouse->readQuery('SHOW TABLES FROM analytics'), 'name'), true)) {
+        $receipts .= ' UNION ALL SELECT doc AS document_id, revenue FROM analytics.sales_unitemized WHERE '.str_replace('date', 'sale_day', SQLCHAT_NOVEMBER);
+    }
+    $raw = $warehouse->readQuery("SELECT uniqExact(document_id) AS docs, round(sum(revenue), 2) AS total FROM ({$receipts})")[0];
 
-    expect((float) $row['checks_total'])->toBe(sqlChatRaw('SELECT uniqExact(document_id) FROM analytics.sales WHERE '.SQLCHAT_NOVEMBER))
-        ->and((float) $row['revenue_total'])->toEqualWithDelta(sqlChatRaw('SELECT round(sum(revenue), 2) FROM analytics.sales WHERE '.SQLCHAT_NOVEMBER), 0.01);
+    expect((float) $row['itemized'])->toBe(sqlChatRaw('SELECT uniqExact(document_id) FROM analytics.sales WHERE '.SQLCHAT_NOVEMBER))
+        ->and((int) $row['checks_total'])->toBe((int) $raw['docs'])
+        ->and((float) $row['revenue_total'])->toEqualWithDelta((float) $raw['total'], 0.01);
 });
 
 it('marks the unfinished last day of the data and only it', function (): void {
@@ -211,10 +218,18 @@ it('keeps the transfers direction and the write-off reasons', function (): void 
 });
 
 it('counts a cash shift once although the source keeps a twin with number zero', function (): void {
-    $row = sqlChatRow('SELECT count() AS shifts, countIf(shift_number = 0) AS twins, countIf(shift_hours IS NULL) AS unknown_hours FROM cash_shifts');
+    $row = sqlChatRow('SELECT count() AS shifts, countIf(shift_number = 0) AS twins, countIf(shift_hours IS NULL) AS unknown_hours, '
+        ."countIf(shift_time_status = 'совпадает' AND shift_hours = 0) AS zero_hours, "
+        ."countIf(shift_time_status = 'закрытие раньше открытия' AND shift_hours IS NULL) AS reversed_times, "
+        .'sum(shift_hours) AS hours_total FROM cash_shifts');
+    $source = ' FROM analytics.cash_shifts WHERE shift_number > 0';
 
     expect((float) $row['shifts'])->toBe(sqlChatRaw('SELECT countIf(shift_number > 0) FROM analytics.cash_shifts'))
-        ->and((int) $row['twins'])->toBe(0)->and((int) $row['unknown_hours'])->toBe(0);
+        ->and((int) $row['twins'])->toBe(0)
+        ->and((float) $row['zero_hours'])->toBe(sqlChatRaw('SELECT countIf(closed_at = opened_at)'.$source))
+        ->and((float) $row['reversed_times'])->toBe(sqlChatRaw('SELECT countIf(closed_at < opened_at)'.$source))
+        ->and((float) $row['unknown_hours'])->toBe(sqlChatRaw('SELECT countIf(closed_at < opened_at OR opened_at IS NULL OR closed_at IS NULL)'.$source))
+        ->and((float) $row['hours_total'])->toEqualWithDelta(sqlChatRaw('SELECT sumIf(toInt64(closed_at) - toInt64(opened_at), closed_at > opened_at) / 3600'.$source), 0.00001);
 });
 
 it('names the movement kinds as the known tables confirm them', function (): void {
@@ -239,6 +254,18 @@ it('takes the ledger expenses once and joins an account written in two ways', fu
     expect((float) $row['spent'])->toEqualWithDelta($spent, 0.01)->and($spent)->toBeGreaterThan(0.0)
         ->and((float) $row['sold'])->toEqualWithDelta(sqlChatRaw("SELECT round(sumIf(amount, startsWith(credit_account, '90.01')) - sumIf(amount, startsWith(debit_account, '90.01')), 2) FROM analytics.ledger"), 0.01)
         ->and($names->rows)->toBe([]);
+});
+
+it('reconciles expenses for each month including transfers and reversals', function (): void {
+    $expected = app(ClickHouseService::class)->readQuery('SELECT toStartOfMonth(date) AS period_start, '
+        ."round(sumIf(amount, match(debit_account, '^(44|26)')) - sumIf(amount, match(credit_account, '^(44|26)') AND NOT match(debit_account, '^90')), 2) AS spent "
+        .'FROM analytics.ledger GROUP BY period_start ORDER BY period_start');
+    $actual = sqlChatResult('SELECT toStartOfMonth(date) AS period_start, round(sum(expense_net), 2) AS spent FROM ledger GROUP BY period_start ORDER BY period_start')->rows;
+
+    expect(array_column($actual, 'period_start'))->toBe(array_column($expected, 'period_start'));
+    foreach ($expected as $index => $month) {
+        expect((float) $actual[$index]['spent'])->toEqualWithDelta((float) $month['spent'], 0.005);
+    }
 });
 
 it('drops price placeholders and flags the price lists shops sell by', function (): void {

@@ -24,6 +24,8 @@ use Throwable;
  */
 final class EntityHints
 {
+    private const NUMBERED_STORE = '/\bамид\s*[-–—№]?\s*(\d{1,3})\b/iu';
+
     /** @var list<string> слова и названия, которые подтвердили справочники при последнем разборе вопроса */
     private array $candidates = [];
 
@@ -247,7 +249,7 @@ final class EntityHints
     {
         $words = [];
 
-        foreach (NameFilters::words($question) as $word) {
+        foreach (NameFilters::words(self::withoutStoreNumbers($question)) as $word) {
             if (mb_strlen($word) < 4 || preg_match('/\d/', $word) === 1 || NameFilters::isNotName($word)) {
                 continue;
             }
@@ -309,6 +311,19 @@ final class EntityHints
         }
 
         return $lines === [] ? null : implode("\n- ", $lines);
+    }
+
+    public static function withoutStoreNumbers(string $question): string
+    {
+        return (string) preg_replace(self::NUMBERED_STORE, ' ', $question);
+    }
+
+    /** @return list<int> */
+    public static function storeNumbers(string $question): array
+    {
+        preg_match_all(self::NUMBERED_STORE, $question, $matches);
+
+        return array_values(array_unique(array_map('intval', $matches[1])));
     }
 
     /**

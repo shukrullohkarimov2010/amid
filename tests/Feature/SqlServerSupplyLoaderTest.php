@@ -195,6 +195,14 @@ it('keeps each entity consistent: stage columns are selected, built and checked'
         $this->assertStringContainsString("{$entity}_new", $definition['build'], $entity);
         $this->assertNotEmpty($definition['checks'], $entity);
 
+        if (preg_match('/ORDER BY \(([\w, ]+)\)/', $definition['storage'], $sortKey)) {
+            $columns = array_map(fn (string $column): string => explode(' ', trim($column))[0], explode(',', $definition['columns']));
+
+            foreach (explode(',', $sortKey[1]) as $column) {
+                $this->assertContains(trim($column), $columns, "{$entity}: неизвестный столбец сортировки {$column}");
+            }
+        }
+
         if ($definition['chunk'] === 'dictionary') {
             continue;
         }
@@ -291,6 +299,15 @@ it('reads the shared name dictionaries and the chart of accounts with read-only 
     }
 
     expect($loader->dictionaryQuery('xsrc_accounts'))->toContain('ПланСчетов_Хозрасчетный');
+});
+
+it('identifies active accounting returns by recorder type in the turnover register', function (): void {
+    $returns = supplyLoader(supplySource(), supplyClickHouse())->definitions()['accounting_returns'];
+    $query = $returns['query'](new DateTimeImmutable('2025-01-01'), new DateTimeImmutable('2025-01-31'));
+
+    expect($query)->toContain('_AccumRg53964', '_Active = 0x01', 'CONVERT(int, _RecorderTRef) AS recorder_type')
+        ->not->toContain('_RecordKind');
+    expect($returns['build'])->toContain("if(x.recorder_type = 777, 'Возврат от покупателя', 'Не определено')");
 });
 
 it('keeps people and card numbers out of the ledger and the bonus points', function (): void {

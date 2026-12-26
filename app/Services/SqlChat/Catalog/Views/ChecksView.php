@@ -30,9 +30,7 @@ final class ChecksView extends ViewSpec
 
     public function description(): string
     {
-        return 'Одна строка — один чек (не путать с поступлениями от поставщиков supplier_receipts). Число чеков — count(), '
-            .'средний чек — sum(revenue) / count() (или avg(revenue)). Чек принадлежит одному магазину и одному дню. '
-            .'При ограничении роли по категориям в чек входят только позиции разрешённых категорий.';
+        return 'Чек магазина. Количество count(), средний чек avg(revenue). При ограничении категорий учтены только доступные позиции.';
     }
 
     public function columns(): array

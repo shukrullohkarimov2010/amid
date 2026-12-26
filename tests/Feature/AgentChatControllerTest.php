@@ -15,6 +15,32 @@ class AgentChatControllerTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_both_chat_modes_allow_140_seconds_only_while_processing_the_answer(): void
+    {
+        $this->actingAs(User::factory()->create());
+        $previousLimit = ini_get('max_execution_time');
+        $limits = [];
+        $agent = $this->mock(AgentService::class);
+
+        foreach (['ask' => 'processQuery', 'stream' => 'streamQuery'] as $route => $method) {
+            $agent->shouldReceive($method)->once()->andReturnUsing(function () use (&$limits): never {
+                $limits[] = (int) ini_get('max_execution_time');
+                throw new LlmConnectionException('Connection refused');
+            });
+
+            $response = $this->postJson('/api/v1/chat/'.$route, ['query' => 'Сколько брендов товара в магазинах?']);
+            if ($route === 'stream') {
+                $response->assertOk()->streamedContent();
+            } else {
+                $response->assertStatus(503);
+            }
+
+            $this->assertSame($previousLimit, ini_get('max_execution_time'));
+        }
+
+        $this->assertSame([140, 140], $limits);
+    }
+
     public function test_stream_returns_llm_unavailable_error_on_connection_failure(): void
     {
         $user = User::factory()->create();

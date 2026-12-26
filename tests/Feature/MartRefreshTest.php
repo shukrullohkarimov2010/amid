@@ -9,6 +9,7 @@ use App\Models\OneCSetting;
 use App\Services\Analytics\ConnectedSource;
 use App\Services\Analytics\MartOrigin;
 use App\Services\Analytics\MartRefresher;
+use App\Services\Analytics\MartRefreshStatus;
 use App\Services\Analytics\MartSync;
 use App\Services\Data\ClickHouseService;
 use Illuminate\Console\Scheduling\Event;
@@ -315,6 +316,24 @@ class MartRefreshTest extends TestCase
         $this->app->instance(MartRefresher::class, $this->refresher());
         $this->assertSame(1, Artisan::call('mart:refresh', ['--days' => 2]));
         $this->assertStringContainsString('failed', Artisan::output());
+    }
+
+    public function test_sql_server_schedule_distinguishes_hourly_stock_from_nightly_sales(): void
+    {
+        $this->connectSqlServer();
+        config(['one-c.auto_refresh' => true, 'one-c.sqlserver.stock_every_minutes' => 60, 'one-c.sqlserver.full_load_at' => '02:00']);
+        $this->travelTo(now('Asia/Dushanbe')->setTime(13, 0));
+        Cache::put(MartRefresher::LAST_KEY, ['state' => 'done', 'at' => now()->subMinutes(40)->toIso8601String()], 86400);
+        $status = app(MartRefreshStatus::class);
+        $current = $status->describe();
+        $this->assertSame('02:00', $current['nightly_at']);
+        $this->assertSame(60, $current['interval_minutes']);
+        $this->assertNull($current['next_expected_at']);
+        $this->assertFalse($current['stale']);
+        $this->travel(45)->minutes();
+        $this->assertTrue($status->describe()['stale']);
+        $this->travelTo(now('Asia/Dushanbe')->setTime(23, 30));
+        $this->assertFalse($status->describe()['stale']);
     }
 
     public function test_a_sql_server_base_gets_its_stock_reread_during_the_day(): void

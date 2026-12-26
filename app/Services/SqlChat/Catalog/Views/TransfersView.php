@@ -28,9 +28,7 @@ final class TransfersView extends ViewSpec
 
     public function description(): string
     {
-        return 'Проведённые документы «Перемещение товаров»: одна строка — позиция документа; откуда — from_store, куда — to_store. '
-            .'Центральный склад и РЦ тоже склады, магазинами они не являются (у них store_number = NULL). Для перемещений между магазинами нужны оба номера и from_store_number != to_store_number (есть движения внутри одного магазина). Сумма — по цене документа. '
-            .'Это внутреннее перемещение, к выручке и закупкам не относится. Данные за ограниченный период.';
+        return 'Перемещение из from_store в to_store. Между магазинами отбирай по from_store_number != to_store_number, без складов и внутренних перемещений.';
     }
 
     public function columns(): array

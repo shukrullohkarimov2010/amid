@@ -551,7 +551,9 @@ test('the panel carries the live hour button the refresh line and the warning te
     $page->assertSee('data-live-url="'.route('one-c.live-hour').'"', false)
         ->assertSee('Данные за последний час (из источника)', false)
         ->assertSee('Данные читаются напрямую из базы-источника, минуя витрину.', false)
-        ->assertSee('Автообновление не выполняется: проверьте, что на сервере запущен планировщик задач (раз в минуту) и права подключённой учётной записи.', false)
+        ->assertSee('Давно не было успешного обновления. Проверьте расписание, подключение к 1С и журнал загрузки.', false)
+        ->assertSee('Продажи обновляются ежедневно в ${r.nightly_at}', false)
+        ->assertSee('Остатки обновляются с ${r.stock_from} до ${r.stock_to}', false)
         ->assertSee('Автообновление: включено', false)
         ->assertSee('Автообновление: выключено', false);
 });

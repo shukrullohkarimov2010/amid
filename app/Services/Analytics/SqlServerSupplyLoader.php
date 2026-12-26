@@ -925,15 +925,15 @@ final class SqlServerSupplyLoader
             // Возвраты товаров по бухгалтерскому регистру: товар и количество по датам.
             'accounting_returns' => [
                 'columns' => "date Date, movement String, {$goodsMart}, quantity Float64",
-                'storage' => $byMonth,
-                'stage' => 'd Date, kind UInt8, nom_ref String, quantity Float64',
-                'stage_columns' => ['d', 'kind', 'nom_ref', 'quantity'],
+                'storage' => 'ENGINE = MergeTree PARTITION BY toYYYYMM(date) ORDER BY (date, sku, movement)',
+                'stage' => 'd Date, recorder_type UInt32, nom_ref String, quantity Float64',
+                'stage_columns' => ['d', 'recorder_type', 'nom_ref', 'quantity'],
                 'chunk' => 'month',
                 'date_column' => 'd',
-                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('_Period')} AS d, _RecordKind AS kind, {$ref('_Fld53966RRef')} AS nom_ref, _Fld53970 AS quantity "
-                    ."FROM {$a}_AccumRg53964 WHERE ".$period('_Period', $from, $to),
+                'query' => fn (DateTimeImmutable $from, DateTimeImmutable $to): string => "SELECT {$day('_Period')} AS d, CONVERT(int, _RecorderTRef) AS recorder_type, {$ref('_Fld53966RRef')} AS nom_ref, _Fld53970 AS quantity "
+                    ."FROM {$a}_AccumRg53964 WHERE _Active = 0x01 AND ".$period('_Period', $from, $to),
                 'build' => "INSERT INTO {$db}.accounting_returns_new (date, movement, sku, product_name, category, quantity) "
-                    ."SELECT x.d, if(x.kind = 0, 'Приход', 'Расход'), {$goods}, x.quantity FROM {$db}.xsrc_accounting_returns AS x {$goodsJoin}",
+                    ."SELECT x.d, if(x.recorder_type = 777, 'Возврат от покупателя', 'Не определено'), {$goods}, x.quantity FROM {$db}.xsrc_accounting_returns AS x {$goodsJoin}",
                 'checks' => [['строки', 'count()', 'count()'], ['количество', 'sum(quantity)', 'sum(quantity)']],
                 'keys' => ['sku'],
             ],

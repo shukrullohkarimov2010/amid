@@ -13,7 +13,8 @@ use App\Services\SqlChat\Catalog\ViewSpec;
  *
  * Название счёта в источнике записано то с кодом («50.01 Касса организации»), то без него: код из названия убирается, чтобы
  * один счёт не распадался на две строки. Общехозяйственные расходы (26) центр через внутренние расчёты (79) переносит на
- * коммерческие расходы магазинов (44.02): в expense_net эта сумма берётся один раз.
+ * коммерческие расходы магазинов (44.02). Из дебета 44 и 26 вычитаем все кредитовые обороты этих счетов
+ * за исключением закрытия на 90. Переносы и их корректировки учитываются на дату проводки.
  */
 final class LedgerView extends ViewSpec
 {
@@ -29,13 +30,7 @@ final class LedgerView extends ViewSpec
 
     public function description(): string
     {
-        return 'Только для вопросов о бухгалтерии: проводки, счета, касса и банк, расходы компании, налоги, оплата труда, прибыль «по бухгалтерии». Строка — сумма за день между счётом дебета и счётом кредита. '
-            .'Готовые показатели: выручка sum(revenue_net), себестоимость sum(cost_net), расходы sum(expense_net), прибыль = выручка − себестоимость − расходы. Расходы сам по счетам 44 и 26 не складывай: общие расходы центра проходят там дважды. '
-            .'На что потрачено, видно только по credit_name (70 оплата труда, 68 налоги, 02 амортизация, 41 товар на свои нужды, 50 и 51 оплачено деньгами, 79 оплатил центр); статей расходов (аренда, свет, реклама) нет. '
-            .'Оборот счёта X: дебет — startsWith(debit_account, \'X\'), кредит — startsWith(credit_account, \'X\'). Счета: 41 товары, 50 касса, 51 банк, 57.03 платёжные карты, 56 оплата по QR, 60 поставщики, 62 покупатели, 68 налоги, '
-            .'70 оплата труда, 71 подотчёт, 76.03 дивиденды, 79 внутренние расчёты, 90 продажи, 91 прочие доходы и расходы; счёта 69 (страховые взносы) в данных нет. '
-            .'Сколько потратили на зарплату или налоги: начислено — кредит 70 или 68, выплачено — их дебет с кредита 50, 51 и 79 (заплатил центр); назови обе суммы. '
-            .'Все проводки подряд не складывай: одна операция проходит несколько счетов. С выручкой sales не совпадает, не смешивай. Контрагентов, документов, людей и остатков на счетах нет.';
+        return 'Бухгалтерские обороты за день по паре счетов. Прибыль=sum(revenue_net)-sum(cost_net)-sum(expense_net). По 44 и 26 общие расходы центра проходят там дважды, используй expense_net. Счета ищи по префиксу. Зарплата 70, налоги 68, счёта 69 (страховые взносы) в данных нет. Начислено по кредиту, выплачено по дебету с кредита 50, 51 или 79. Покажи оба. 57.03 карты, 56 QR. Статей затрат, лиц, контрагентов и остатков нет. Не складывай все проводки или обороты с sales.';
     }
 
     public function columns(): array
@@ -51,7 +46,7 @@ final class LedgerView extends ViewSpec
             new Column('amount', 'Float64', 'сумма оборота (отрицательная — сторно)', isMoney: true),
             new Column('revenue_net', 'Float64', 'выручка по бухгалтерии: кредит счёта 90.01 за вычетом сторно, иначе 0', isMoney: true),
             new Column('cost_net', 'Float64', 'себестоимость продаж по бухгалтерии: дебет счёта 90.02 за вычетом сторно, иначе 0', isMoney: true),
-            new Column('expense_net', 'Float64', 'расходы компании (издержки обращения и общехозяйственные) без повторов, иначе 0; общие расходы стоят у «Центральный»', isMoney: true),
+            new Column('expense_net', 'Float64', 'расходы 44 и 26 за вычетом переносов и корректировок, без закрытия на 90', isMoney: true),
             new Column('entries', 'UInt64', 'сколько проводок сложено в строке'),
         ];
     }
@@ -91,8 +86,8 @@ final class LedgerView extends ViewSpec
             .'t.debit_account AS debit_account, '.$name('debit').' AS debit_name, t.credit_account AS credit_account, '.$name('credit').' AS credit_name, t.amount AS amount, '
             ."if(startsWith(t.credit_account, '90.01'), t.amount, 0) - if(startsWith(t.debit_account, '90.01'), t.amount, 0) AS revenue_net, "
             ."if(startsWith(t.debit_account, '90.02'), t.amount, 0) - if(startsWith(t.credit_account, '90.02'), t.amount, 0) AS cost_net, "
-            ."if((startsWith(t.debit_account, '44') OR startsWith(t.debit_account, '26')) AND NOT (startsWith(t.credit_account, '44') OR startsWith(t.credit_account, '26')) "
-            ."AND NOT (startsWith(t.debit_account, '44.02') AND startsWith(t.credit_account, '79')), t.amount, 0) AS expense_net, t.entries AS entries "
+            ."if(startsWith(t.debit_account, '44') OR startsWith(t.debit_account, '26'), t.amount, 0) "
+            ."- if((startsWith(t.credit_account, '44') OR startsWith(t.credit_account, '26')) AND NOT startsWith(t.debit_account, '90'), t.amount, 0) AS expense_net, t.entries AS entries "
             .'FROM '.Fragments::table('ledger')." AS t WHERE {$where}";
     }
 }

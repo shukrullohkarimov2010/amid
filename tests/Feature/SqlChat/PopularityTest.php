@@ -315,3 +315,13 @@ it('gives the model every category name it may choose from, within the role', fu
     'все категории' => [null, "\nКолы; Крема для лица; Шампуни"],
     'роль с одной категорией' => [['Шампуни'], "\nШампуни"],
 ]);
+
+it('fits category hints into the remaining budget and keeps exact names within the role', function (): void {
+    $allowed = [...array_map(static fn (int $id): string => "Категория {$id}", range(1, 150)), 'Шампуни'];
+    app()->instance(SemanticCatalog::class, new FakeSqlCatalog(categories: [...$allowed, 'Шампуни для детей']));
+    $engine = app(SqlChatEngine::class);
+    $text = (fn (): string => $this->categoryList(new AccessScope(categories: $allowed), 'Какие шампуни продавались?', 200))->call($engine);
+
+    expect(mb_strlen($text))->toBeLessThanOrEqual(200)
+        ->and($text)->toContain('неполный', 'Шампуни')->not->toContain('Шампуни для детей');
+});

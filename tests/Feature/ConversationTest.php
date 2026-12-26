@@ -24,7 +24,8 @@ class ConversationTest extends TestCase
         $this->actingAs(User::factory()->create())
             ->get('/chat')
             ->assertOk()
-            ->assertSee('id="history-list"', false);
+            ->assertSee('id="history-list"', false)
+            ->assertSee('const STREAM_CONNECT_TIMEOUT_MS = 150000;', false);
     }
 
     public function test_index_lists_only_own_conversations_newest_first(): void

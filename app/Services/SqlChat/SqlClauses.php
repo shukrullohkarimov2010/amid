@@ -237,7 +237,8 @@ final class SqlClauses
      */
     public static function predicateColumns(string $sql): array
     {
-        $tokens = array_map('strtolower', SqlTokens::split($sql));
+        $original = SqlTokens::split($sql);
+        $tokens = array_map('strtolower', $original);
         $columns = [];
         $depth = 0;
         $predicates = [];
@@ -264,6 +265,26 @@ final class SqlClauses
                 unset($predicates[$depth]);
             } elseif ($predicates !== [] && preg_match('/^(?:[a-z_]\w*\.)?([a-z_]\w*)$/D', $token, $match) && ($tokens[$index + 1] ?? '') !== '(') {
                 $columns[] = $match[1];
+            }
+        }
+
+        // HAVING может повторять выражение из SELECT вместо его псевдонима.
+        if (in_array('having', $tokens, true) && ($having = self::havingText($sql)) !== null) {
+            $predicate = SqlTokens::split($having);
+            foreach (self::selectItemsFromTokens($original) as $name => $item) {
+                if (! preg_match('/^(.+)\s+AS\s+[a-z_]\w*$/iD', $item, $match)) {
+                    continue;
+                }
+                $expression = SqlTokens::split($match[1]);
+                if (! in_array('(', $expression, true)) {
+                    continue;
+                }
+                foreach (array_keys($predicate, $expression[0], true) as $start) {
+                    if (array_slice($predicate, $start, count($expression)) === $expression) {
+                        $columns[] = strtolower($name);
+                        break;
+                    }
+                }
             }
         }
 
@@ -743,7 +764,16 @@ final class SqlClauses
     {
         // Свой простой разбор: запрос уже проверен, а строка с запятой или скобкой остаётся одним словом.
         preg_match_all('/\'(?:[^\'\\\\]|\\\\.)*\'|[A-Za-z_]\w*|[(),]|[^\s\'A-Za-z_(),]+/u', $sql, $found);
-        $tokens = $found[0];
+
+        return self::selectItemsFromTokens($found[0]);
+    }
+
+    /**
+     * @param  list<string>  $tokens
+     * @return array<string, string>
+     */
+    private static function selectItemsFromTokens(array $tokens): array
+    {
         $depth = 0;
         $inList = false;
         $item = [];

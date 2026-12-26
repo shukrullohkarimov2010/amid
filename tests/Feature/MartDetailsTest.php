@@ -205,7 +205,7 @@ it('explains every column of every view and keeps the full catalog inside the mo
     expect($unexplained)->toBe([])
         ->and($views)->toHaveCount(count($catalog->viewNames()))
         ->and($text)->not->toContain('ledger_entries', 'etl_runs')
-        ->and(mb_strlen($text))->toBeLessThan(62000)
+        ->and(mb_strlen($text))->toBeLessThan(41000)
         // Подсказка одинакова для всех вопросов, иначе её кэш у модели не работает и каждый вопрос оплачивается целиком.
         ->and($catalog->promptText())->toBe($text);
 });
@@ -216,6 +216,9 @@ it('matches operational fields to the loader and restricts them by store and cat
 
     foreach (OperationsView::all() as $view) {
         $name = $view->name();
+        if ($name === 'accounting_returns') {
+            expect($view->column('movement')?->description)->toContain('Возврат от покупателя')->not->toContain('Расход');
+        }
         $raw = array_map(fn (string $field): string => explode(' ', $field)[0], explode(', ', $definitions[$name]['columns']));
         preg_match_all('/\bt\.(\w+)/', $view->definition(null), $used);
 

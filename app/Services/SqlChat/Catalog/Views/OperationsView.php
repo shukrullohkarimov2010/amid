@@ -38,7 +38,7 @@ final class OperationsView extends ViewSpec
         'store_schedules' => ['График работы магазинов', 'Рабочий ли день у магазина: working_day = 1. Часов открытия нет.', ['date', 'store', 'working_day']],
         'accounting_writeoffs' => ['Списания по бухгалтерии', 'Списания, проведённые в бухгалтерии: сумма в ценах учёта и себестоимость. Общий вопрос о списаниях — writeoffs, с ним не складывать. Названия складов бухгалтерские и могут отличаться от розничных.', ['date', 'document_id', 'store', 'reason', 'goods', 'quantity', 'price', 'amount', 'cost']],
         'vat_sales_book' => ['Книга продаж (НДС)', 'Сумма без НДС и налог по покупателям и кодам операций. Это налоговый учёт, а не выручка магазинов.', ['date', 'buyer', 'operation_code', 'amount_without_vat', 'vat']],
-        'accounting_returns' => ['Возвраты товаров по бухгалтерскому регистру', 'Только количество по товарам и дням, без суммы и магазина. Общий вопрос о возвратах покупателей — customer_returns.', ['date', 'movement', 'goods', 'quantity']],
+        'accounting_returns' => ['Возвраты товаров по бухгалтерскому регистру', 'Только количество по товарам и дням, без суммы и магазина. Не складывать с accounting_customer_returns. Общий вопрос о возвратах покупателей — customer_returns.', ['date', 'movement', 'goods', 'quantity']],
     ];
 
     private const TYPES = [
@@ -121,6 +121,7 @@ final class OperationsView extends ViewSpec
                 'to_store' => $this->storeColumnsFor('to_'),
                 'goods' => $this->goodsColumns(),
                 'quantity' => $this->quantityColumns(),
+                'movement' => [new Column($field, 'String', $this->table === 'accounting_returns' ? 'тип документа: Возврат от покупателя или Не определено' : self::LABELS[$field])],
                 default => [new Column($field, self::TYPES[$field] ?? 'String', self::LABELS[$field], isMoney: in_array($field, self::MONEY, true))],
             });
         }

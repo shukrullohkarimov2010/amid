@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Tests\Unit\Services\SqlChat;
 
 use App\Services\SqlChat\Contracts\SqlResult;
+use App\Services\SqlChat\Contracts\ValidatedSql;
 use App\Services\SqlChat\CostProbe;
 use App\Services\SqlChat\CrossCheck;
 use App\Services\SqlChat\FilterProbes;
+use App\Services\SqlChat\QuestionConstraints;
 use App\Services\SqlChat\SqlClauses;
 use App\Services\SqlChat\SqlExecutionException;
 use App\Services\SqlChat\SqlPlanner;
@@ -246,6 +248,22 @@ final class SqlRunLoopMechanismsTest extends TestCase
         $this->assertNull($run->result);
     }
 
+    public function test_whole_network_scope_is_not_a_dimension_but_a_named_network_stays_required(): void
+    {
+        $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES;
+        $reply = $this->reply($sql, ['filters' => [
+            ['column' => 'network', 'op' => '=', 'value' => 'вся сеть'],
+            ['column' => 'по всей сети', 'op' => '=', 'value' => true],
+        ]]);
+        $run = $this->answer('Выручка по всей сети за ноябрь', new ScriptedLlm([$reply]), new FakeSqlExecutor([$this->revenue()]));
+        $this->assertSame([], $run->plan->filters);
+        $this->assertNotNull($run->result);
+
+        $named = $this->reply($sql, ['filters' => [['column' => 'network', 'op' => '=', 'value' => 'Север']]]);
+        $run = $this->answer('Выручка по всей сети Север за ноябрь', new ScriptedLlm([$named, $named, $named]), new FakeSqlExecutor);
+        $this->assertSame([['column' => 'network', 'exists' => false]], $run->missingDimensions);
+    }
+
     public function test_a_condition_the_model_applies_under_another_name_is_not_a_false_alarm(): void
     {
         $sql = 'SELECT sum(revenue) AS revenue FROM sales WHERE store_number = 5 AND '.self::DATES;
@@ -356,6 +374,102 @@ final class SqlRunLoopMechanismsTest extends TestCase
         $this->assertStringContainsString('revenue_with_cost', (string) $run->plan->sql);
     }
 
+    public function test_having_matches_only_the_alias_of_the_filtered_expression(): void
+    {
+        $sql = 'SELECT store, uniqExact(document_id) AS receipts_count, sum(revenue) AS total FROM checks GROUP BY store HAVING uniqExact(document_id) >= 500';
+        $this->assertContains('receipts_count', SqlClauses::predicateColumns($sql));
+        $this->assertNotContains('total', SqlClauses::predicateColumns($sql));
+        $this->assertNotContains('receipts_count', SqlClauses::predicateColumns(str_replace('HAVING uniqExact(document_id)', 'HAVING uniqExact(store)', $sql)));
+    }
+
+    public function test_failed_cartesian_join_gets_a_scalar_total_correction(): void
+    {
+        $this->validator = new FakeSqlValidator(forbidden: ['CROSS JOIN']);
+        $llm = new ScriptedLlm([
+            $this->reply('SELECT store, total FROM sales CROSS JOIN totals WHERE '.self::DATES),
+            $this->reply('SELECT sum(revenue) AS revenue FROM sales WHERE '.self::DATES),
+        ]);
+        $this->answer('Выручка за ноябрь', $llm, new FakeSqlExecutor([$this->revenue()]));
+        $this->assertStringContainsString('скалярным подзапросом', $llm->calls[1][3]['content']);
+    }
+
+    public function test_store_totals_do_not_require_an_operation_breakdown(): void
+    {
+        $this->validator = new FakeSqlValidator(views: ['writeoffs']);
+        $llm = new ScriptedLlm([
+            $this->reply('SELECT store, operation, sum(amount) AS total FROM writeoffs WHERE '.self::DATES.' GROUP BY store, operation'),
+            $this->reply('SELECT store, sum(amount) AS total FROM writeoffs WHERE '.self::DATES.' GROUP BY store ORDER BY total DESC'),
+        ]);
+        $rows = FakeSqlExecutor::result(['store', 'total'], ['String', 'Float64'], [['store' => 'Амид-1', 'total' => 500]]);
+        $run = $this->answer('Покажи итоговую сумму списаний по магазинам за ноябрь', $llm, new FakeSqlExecutor([$rows]));
+
+        $this->assertSame('parts', $run->problems[0]['kind']);
+        $this->assertSame($rows, $run->result);
+        $this->assertStringNotContainsString('operation', $run->plan->sql);
+    }
+
+    public function test_numbered_stores_are_not_supplier_names_or_prefixes(): void
+    {
+        $this->validator = new FakeSqlValidator(views: ['supplier_orders']);
+        $base = 'SELECT sum(ordered) AS revenue FROM supplier_orders WHERE '.self::DATES.' AND ';
+        foreach (["store_number = 5 AND positionCaseInsensitiveUTF8(supplier, 'амид') > 0", "store LIKE 'Амид-5%'", 'store_number = 8', 'ordered > 0'] as $predicate) {
+            $llm = new ScriptedLlm([$this->reply($base.$predicate), $this->reply($base.'store_number = 5')]);
+            $run = $this->answer('Сколько заказано поставщикам в Амид-5 за ноябрь?', $llm, new FakeSqlExecutor([$this->revenue()]));
+            $this->assertSame('parts', $run->problems[0]['kind']);
+            $this->assertSame($base.'store_number = 5', $run->plan->sql);
+        }
+    }
+
+    public function test_supplier_ranking_respects_the_requested_grouping(): void
+    {
+        $this->validator = new FakeSqlValidator(views: ['supplier_returns']);
+        $individual = 'SELECT supplier, sum(amount) AS revenue FROM supplier_returns WHERE '.self::DATES.' GROUP BY supplier';
+        $family = str_replace(['SELECT supplier,', 'GROUP BY supplier'], ['SELECT supplier_family,', 'GROUP BY supplier_family'], $individual);
+        $llm = new ScriptedLlm([$this->reply($family), $this->reply($individual)]);
+        $run = $this->answer('Рейтинг отдельных поставщиков за ноябрь', $llm, new FakeSqlExecutor([$this->revenue()]));
+        $this->assertSame($individual, $run->plan->sql);
+        $llm = new ScriptedLlm([$this->reply($family)]);
+        $run = $this->answer('Рейтинг семейств поставщиков за ноябрь', $llm, new FakeSqlExecutor([$this->revenue()]));
+        $this->assertSame($family, $run->plan->sql);
+    }
+
+    public function test_an_enumerated_shift_breakdown_keeps_missing_statuses(): void
+    {
+        $this->validator = new FakeSqlValidator(views: ['cash_shifts']);
+        $counts = "SELECT countIf(shift_time_status = 'корректно') AS valid, countIf(shift_time_status = 'совпадает') AS same, countIf(shift_time_status = 'закрытие раньше открытия') AS early, countIf(shift_time_status = 'нет отметки') AS missing FROM cash_shifts WHERE ".self::DATES;
+        $llm = new ScriptedLlm([
+            $this->reply('SELECT shift_time_status, count() FROM cash_shifts WHERE '.self::DATES.' GROUP BY shift_time_status'),
+            $this->reply($counts),
+        ]);
+        $run = $this->answer('Смены за ноябрь, закрытие позже, совпадает, раньше, отсутствует', $llm, new FakeSqlExecutor([$this->revenue()]));
+        $this->assertSame($counts, $run->plan->sql);
+    }
+
+    public function test_mixed_payments_require_a_receipt_level_calculation(): void
+    {
+        $this->validator = new FakeSqlValidator(views: ['check_payments']);
+        $llm = new ScriptedLlm([
+            $this->reply('SELECT payment_method, sum(amount) AS total FROM check_payments WHERE '.self::DATES.' GROUP BY payment_method'),
+            $this->reply("SELECT countIf(cash > 0 AND card > 0) AS receipts FROM (SELECT document_id, sumIf(amount, payment_method = 'Наличные') AS cash, sumIf(amount, payment_method = 'Банковская карта') AS card FROM check_payments WHERE ".self::DATES.' GROUP BY document_id) AS t'),
+        ]);
+        $rows = FakeSqlExecutor::result(['receipts'], ['UInt64'], [['receipts' => 34]]);
+        $run = $this->answer('Сколько чеков за ноябрь оплатили частично наличными и картой?', $llm, new FakeSqlExecutor([$rows]));
+
+        $this->assertSame('parts', $run->problems[0]['kind']);
+        $this->assertSame($rows, $run->result);
+    }
+
+    public function test_a_one_sided_cash_report_is_rejected_even_on_the_last_attempt(): void
+    {
+        config(['chat.sql.max_fixes' => 0]);
+        $this->validator = new FakeSqlValidator(views: ['cash_in_documents']);
+        $llm = new ScriptedLlm([$this->reply('SELECT sum(amount) AS total FROM cash_in_documents WHERE '.self::DATES)]);
+        $run = $this->answer('Каковы приход и расход по кассовым ордерам в ноябре?', $llm, new FakeSqlExecutor([]));
+
+        $this->assertNull($run->result);
+        $this->assertStringContainsString('cash_out_documents', $run->failure);
+    }
+
     public function test_write_offs_are_never_one_sum_of_all_kinds(): void
     {
         $this->validator = new FakeSqlValidator(views: ['writeoffs']);
@@ -398,6 +512,10 @@ final class SqlRunLoopMechanismsTest extends TestCase
         // Новый магазин меняет ответ с «упала» на «выросла»: об этом говорят первыми строками.
         $this->assertStringContainsString('«Амид-19» (октябрь — 10 из 31 дней)', $run->headlines[0]);
         $this->assertStringContainsString('работавшим весь отрезок, −10,0 %, по всей сети +25,0 %', $run->headlines[0]);
+
+        $byStore = str_replace(['SELECT toStart', 'GROUP BY month'], ['SELECT store, toStart', 'GROUP BY store, month'], $sql);
+        $run = $this->answer('Сравни выручку по каждому магазину', new ScriptedLlm([$this->reply($byStore, ['period' => $period])]), new FakeSqlExecutor([$months, $cohort]));
+        $this->assertSame([], $run->headlines);
     }
 
     public function test_goods_that_sell_but_have_no_stock_record_are_named_with_a_shortage_list(): void
@@ -466,8 +584,107 @@ final class SqlRunLoopMechanismsTest extends TestCase
         $ranking = FakeSqlExecutor::result(['product', 'revenue'], ['String', 'Float64'], [['product' => 'А', 'revenue' => 900], ['product' => 'Б', 'revenue' => 100]]);
 
         $this->assertTrue(CrossCheck::agree($ranking, FakeSqlExecutor::result(['name', 'total'], ['String', 'Float64'], [['name' => 'А', 'total' => 900.001], ['name' => 'Б', 'total' => 100]])));
-        $this->assertTrue(CrossCheck::agree($ranking, FakeSqlExecutor::result(['total'], ['Float64'], [['total' => 1000]])), 'один итог равен сумме строк');
+        $this->assertNull(CrossCheck::agree($ranking, FakeSqlExecutor::result(['total'], ['Float64'], [['total' => 1000]])), 'Один общий итог не подтверждает разбивку по товарам.');
         $this->assertFalse(CrossCheck::agree($ranking, FakeSqlExecutor::result(['name', 'total'], ['String', 'Float64'], [['name' => 'А', 'total' => 1200], ['name' => 'Б', 'total' => 150]])));
+    }
+
+    public function test_cross_check_checks_each_measure_and_its_group_even_after_row_five(): void
+    {
+        $rows = array_map(static fn (int $i): array => ['category' => 'C'.$i, 'amount' => 1000000, 'pieces' => $i], range(1, 8));
+        $result = static fn (array $values): SqlResult => FakeSqlExecutor::result(['category', 'amount', 'pieces'], ['String', 'Float64', 'UInt64'], $values);
+        $first = $result($rows);
+        $this->assertTrue(CrossCheck::agree($first, $result(array_reverse($rows))));
+        $rows[6]['pieces'] = 8;
+        $rows[7]['pieces'] = 7;
+        $this->assertFalse(CrossCheck::agree($first, $result($rows)));
+        $rows = $first->rows;
+        $rows[0]['amount'] += 0.01;
+        $this->assertFalse(CrossCheck::agree($first, $result($rows)));
+        $rows = $first->rows;
+        $rows[1]['pieces'] = null;
+        $this->assertFalse(CrossCheck::agree($first, $result($rows)));
+    }
+
+    public function test_an_explanation_in_parentheses_is_not_part_of_a_filter_column(): void
+    {
+        $sql = 'SELECT count() AS revenue FROM (SELECT document_id, sum(revenue) AS receipt_revenue FROM sales WHERE '.self::DATES.' GROUP BY document_id) WHERE receipt_revenue >= 500';
+        $reply = $this->reply($sql, ['filters' => [['column' => 'receipt_revenue (сумма по document_id)', 'op' => '>=', 'value' => 500]]]);
+        $run = $this->answer('Чеки от 500 сомони за ноябрь', new ScriptedLlm([$reply]), new FakeSqlExecutor([$this->revenue()]));
+        $this->assertNotNull($run->result);
+        $this->assertSame('receipt_revenue', $run->plan->filters[0]['column']);
+    }
+
+    public function test_overlap_requires_the_union_and_exclusive_counts_only_when_requested(): void
+    {
+        $question = 'Продажи Амид-2 и Амид-3 в обоих магазинах';
+        $this->assertNull((new QuestionConstraints($question))->missingMeasures(1, 1));
+        $rules = new QuestionConstraints($question.', только в каждом и в объединении');
+        $this->assertNotNull($rules->missingMeasures(1, 1));
+        $this->assertNull($rules->missingMeasures(1, 4));
+    }
+
+    public function test_unit_conversions_do_not_filter_skus_and_fractional_pieces_survive(): void
+    {
+        $rules = new QuestionConstraints('Количество и число разных товаров только для штучных товаров');
+        $query = static fn (string $amount, string $filter): ValidatedSql => new ValidatedSql("SELECT uniqExact(sku), {$amount} FROM store_supplies WHERE {$filter}", ['store_supplies'], [], 200);
+        $this->assertNotNull($rules->objection($query('sum(quantity_pcs)', 'quantity_pcs IS NOT NULL')));
+        $this->assertNotNull($rules->objection($query('round(sum(quantity_pcs), 0)', "unit = 'шт'")));
+        $this->assertNull($rules->objection($query('round(sum(quantity_pcs), 3)', "unit = 'шт'")));
+    }
+
+    public function test_all_movements_and_turnover_are_distinct_requests(): void
+    {
+        $query = new ValidatedSql("SELECT sum(issued_kg) FROM stock_movements WHERE document_kind != 'внутри магазина'", ['stock_movements'], [], 200);
+        $this->assertNotNull((new QuestionConstraints('Расход по регистру всех движений'))->objection($query));
+        $this->assertNull((new QuestionConstraints('Оборот без внутренних перемещений'))->objection($query));
+        $positive = new QuestionConstraints('Категории с положительным превышением прихода над расходом');
+        $this->assertNotNull($positive->objection($query));
+        $this->assertNull($positive->objection(new ValidatedSql('SELECT category, sum(received_kg-issued_kg) AS diff FROM stock_movements GROUP BY category HAVING diff > 0', ['stock_movements'], [], 200)));
+    }
+
+    public function test_booked_surplus_is_not_silently_replaced_with_retail_documents(): void
+    {
+        $rules = new QuestionConstraints('Покажи сумму по документам оприходования излишков');
+        $retail = new ValidatedSql('SELECT sum(amount) FROM retail_inbound_surplus', ['retail_inbound_surplus'], [], 200);
+        $this->assertNotNull($rules->objection($retail));
+        $this->assertNull($rules->objection(new ValidatedSql('SELECT sum(amount) FROM stock_surpluses', ['stock_surpluses'], [], 200)));
+        $this->assertNull((new QuestionConstraints('Покажи оприходование излишков розницы'))->objection($retail));
+    }
+
+    public function test_warehouse_receipts_are_distinguished_from_other_stores(): void
+    {
+        $rules = new QuestionConstraints('Поступления по источникам от поставщиков и со складов');
+        $this->assertNotNull($rules->objection(new ValidatedSql('SELECT is_from_supplier, count() FROM store_supplies GROUP BY is_from_supplier', ['store_supplies'], [], 200)));
+        $this->assertNull($rules->objection(new ValidatedSql('SELECT is_from_supplier, from_store_number, count() FROM store_supplies GROUP BY is_from_supplier, from_store_number', ['store_supplies'], [], 200)));
+    }
+
+    public function test_a_single_ranking_cannot_expand_to_the_entire_catalogue(): void
+    {
+        $rules = new QuestionConstraints('Назови три категории с наибольшей суммой. Для каждой покажи сумму.');
+        $this->assertNotNull($rules->missingMeasures(200, 3));
+        $this->assertNull($rules->missingMeasures(3, 3));
+        $this->assertNull((new QuestionConstraints('Три категории с наибольшей суммой в каждом магазине'))->missingMeasures(60, 3));
+        $this->assertNull((new QuestionConstraints('Топ за 3 дня по видам операций'))->missingMeasures(10, 3));
+    }
+
+    public function test_a_previous_day_join_must_not_match_the_date_to_itself(): void
+    {
+        $rules = new QuestionConstraints('Сравни продажи с предыдущим календарным днём');
+        $sql = 'SELECT d.date FROM daily AS d INNER JOIN daily AS p ON d.date = p.date';
+        $this->assertNotNull($rules->objection(new ValidatedSql($sql, ['sales'], [], 200)));
+        $this->assertNull($rules->objection(new ValidatedSql($sql.' + 1', ['sales'], [], 200)));
+    }
+
+    public function test_two_groups_cannot_replace_three_even_after_the_last_retry(): void
+    {
+        $this->validator = new FakeSqlValidator(views: ['inventory_counts']);
+        $question = 'Раздели строки на три группы по сумме: ниже учёта, выше или равна';
+        $bad = $this->reply('SELECT countIf(amount_diff < 0), countIf(amount_diff >= 0) FROM inventory_counts WHERE '.self::DATES);
+        $executor = new FakeSqlExecutor;
+        $run = $this->answer($question, new ScriptedLlm([$bad, $bad, $bad]), $executor);
+        $this->assertSame(0, $executor->runs);
+        $this->assertSame('parts', $run->problems[0]['kind']);
+        $this->assertNull($run->result);
     }
 
     private function checked(ScriptedLlm $llm, FakeSqlExecutor $executor, string $question): SqlRun

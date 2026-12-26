@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Feature;
 
 use App\Exceptions\DataSourceUnavailableException;
+use App\Models\OneCSetting;
 use App\Services\Analytics\AnalyticsSchema;
 use App\Services\Analytics\TableGroups;
 use App\Services\Data\ClickHouseService;
@@ -115,6 +116,20 @@ class TableGroupsTest extends TestCase
         $this->assertSame(1, $sales['present']);
         $this->assertSame(7, $sales['total']);
         $this->assertSame(TableGroups::ABSENT, collect($snapshot['groups'])->firstWhere('id', 'accounting')['state']);
+    }
+
+    public function test_the_panel_explains_empty_customer_orders_for_sql_server_only(): void
+    {
+        $tableGroups = $this->tableGroups($this->warehouse(['sales' => 12, 'orders' => 0]))->snapshot(fresh: true);
+        $settings = new OneCSetting(['sql_driver' => 'sqlsrv']);
+
+        $this->view('admin.one-c._groups', compact('tableGroups', 'settings'))
+            ->assertSee('Суммы и статусы заказов клиентов не подключены к загрузке из SQL Server')
+            ->assertSee('Движения товаров по заказам учитываются отдельно.');
+
+        $this->view('admin.one-c._groups', compact('tableGroups'))
+            ->assertDontSee('не подключены к загрузке из SQL Server')
+            ->assertSee('пока нет строк');
     }
 
     public function test_an_unreachable_source_is_not_reported_as_a_missing_table_and_probing_stops(): void

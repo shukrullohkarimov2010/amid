@@ -28,9 +28,7 @@ final class SuppliersView extends ViewSpec
 
     public function description(): string
     {
-        return 'Контрагенты бухгалтерской базы (все, без периода): нужен, чтобы найти точное название поставщика по части слова '
-            .'(positionCaseInsensitiveUTF8(supplier, \'текст\') > 0). Оборотов и долгов здесь нет — они в purchases, supplier_receipts, supplier_settlements. '
-            .'В справочнике много физических лиц; наличие записи не значит, что с контрагентом были закупки.';
+        return 'Справочник контрагентов, включая физлиц. Оборотов нет, наличие закупок проверяй отдельно.';
     }
 
     public function columns(): array

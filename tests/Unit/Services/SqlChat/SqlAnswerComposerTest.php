@@ -101,11 +101,50 @@ final class SqlAnswerComposerTest extends TestCase
             'Количество только в штуках (quantity_pcs)',
             'в SQL правая граница строгая (date < 2026-12-01)',
             'Наборы не включены',
+            'Чеки доступны только в этом источнике',
         ]]);
 
         $appendix = $this->compose(new ScriptedLlm, $run)->toolCall->result['data']['answer_appendix'];
 
         $this->assertStringContainsString('Допущения: Количество только в штуках; Наборы не включены.', $appendix);
+    }
+
+    public function test_an_explicit_breakdown_includes_all_available_rows_up_to_the_storage_limit(): void
+    {
+        $rows = array_map(static fn (int $n): array => ['store' => 'Точка-'.$n, 'revenue' => 100 + $n], range(1, 26));
+        $result = new SqlResult(['store', 'revenue'], ['String', 'Float64'], $rows, 0.1, false);
+        $run = $this->makeRun($result, ['sql' => 'SELECT store, sum(revenue) AS revenue FROM sales GROUP BY store']);
+        $answer = $this->compose(new ScriptedLlm, $run, 'Покажи выручку по каждому магазину');
+
+        $this->assertStringContainsString('Точка-26', $answer->content);
+        $this->assertStringNotContainsString('Показано строк', $answer->content);
+    }
+
+    public function test_a_single_ranked_winner_with_several_measures_does_not_get_an_unverified_summary(): void
+    {
+        $result = new SqlResult(['store', 'revenue', 'tickets'], ['String', 'Float64', 'UInt64'], [['store' => 'Амид-2', 'revenue' => 500, 'tickets' => 30]], 0.1, false);
+        $run = $this->makeRun($result, [
+            'sql' => 'SELECT store, sum(revenue) AS revenue, count() AS tickets FROM checks GROUP BY store ORDER BY revenue DESC LIMIT 1',
+            'resultColumns' => [
+                ['name' => 'store', 'title' => 'Магазин', 'kind' => 'label'],
+                ['name' => 'revenue', 'title' => 'Выручка', 'kind' => 'money'],
+                ['name' => 'tickets', 'title' => 'Чеки', 'kind' => 'number'],
+            ],
+        ]);
+        $llm = new ScriptedLlm;
+        $answer = $this->compose($llm, $run, 'Магазин с наибольшей выручкой и его число чеков');
+        $this->assertSame([], $llm->calls);
+        $this->assertStringContainsString('Амид-2', $answer->content);
+        $this->assertStringContainsString('30', $answer->content);
+    }
+
+    public function test_threshold_shares_are_reported_without_inventing_a_missing_threshold(): void
+    {
+        $llm = new ScriptedLlm;
+        $run = $this->makeRun($this->oneNumber('42'), ['interpretation' => 'Доля чеков от 500 сомони']);
+        $answer = $this->compose($llm, $run, 'Какова доля чеков от 500 сомони?');
+        $this->assertSame([], $llm->calls);
+        $this->assertStringContainsString('от 500 сомони', $answer->content);
     }
 
     public function test_a_growth_question_gets_percentages_counted_by_code(): void
@@ -286,6 +325,43 @@ final class SqlAnswerComposerTest extends TestCase
 
         $this->assertStringContainsString('возврат поставщику или сторно', $explained->content);
         $this->assertStringNotContainsString('возврат поставщику или сторно', $plain->content);
+    }
+
+    public function test_short_rankings_keep_each_measure_attached_to_its_row(): void
+    {
+        config(['chat.sql.summary' => true]);
+        $llm = new ScriptedLlm(['У первого магазина больше чеков.']);
+        $result = new SqlResult(['store', 'revenue', 'checks'], ['String', 'Float64', 'UInt64'], [
+            ['store' => 'Центр', 'revenue' => 500, 'checks' => 4],
+            ['store' => 'Юг', 'revenue' => 400, 'checks' => 8],
+        ], 0.1, false);
+        $run = $this->makeRun($result, [
+            'sql' => 'SELECT store, sum(revenue) AS revenue, uniqExact(document_id) AS checks FROM sales GROUP BY store ORDER BY revenue DESC LIMIT 2',
+            'resultColumns' => [
+                ['name' => 'store', 'title' => 'Магазин', 'kind' => 'label'],
+                ['name' => 'revenue', 'title' => 'Выручка', 'kind' => 'money'],
+                ['name' => 'checks', 'title' => 'Чеки', 'kind' => 'count'],
+            ],
+        ]);
+        $answer = $this->compose($llm, $run, 'Покажи топ-2 магазинов по выручке и число чеков');
+
+        $this->assertSame([], $llm->calls);
+        $this->assertStringContainsString('| Центр | 500,00 | 4 |', $answer->content);
+        $this->assertStringContainsString('| Юг | 400,00 | 8 |', $answer->content);
+    }
+
+    public function test_a_missing_measure_restores_the_complete_result(): void
+    {
+        $result = new SqlResult(['revenue', 'checks'], ['Float64', 'UInt64'], [['revenue' => 725.25, 'checks' => 42]], 0.1, false);
+        $run = $this->makeRun($result, ['resultColumns' => [
+            ['name' => 'revenue', 'title' => 'Выручка', 'source' => 'sales.revenue', 'kind' => 'money'],
+            ['name' => 'checks', 'title' => 'Число чеков', 'source' => null, 'kind' => 'count'],
+        ]]);
+        $answer = $this->compose(new ScriptedLlm(['Выручка за ноябрь составила 725,25 сомони.']), $run, 'Выручка и число чеков за ноябрь');
+
+        $this->assertFalse($answer->modelText);
+        $this->assertStringContainsString('725,25', $answer->content);
+        $this->assertStringContainsString('42', $answer->content);
     }
 
     public function test_the_text_of_the_model_is_kept_when_its_numbers_come_from_the_table(): void

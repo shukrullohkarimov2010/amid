@@ -403,7 +403,9 @@ final class SqlRunLoop
             $errors[] = ['kind' => 'share', 'error' => 'Показатель группы делится на общий итог другого представления без той же разбивки: выходит доля от всей сети, а читается как доля внутри группы. Сверни обе стороны подзапросами по ключу группы, соедини и дели на значение той же группы; если нужна именно доля от всей сети, так и назови это в подписи колонки («от выручки всей сети»).'];
         }
 
-        if (in_array('writeoffs', $validated->views, true) && preg_match('/\boperation\b/i', $sql) !== 1) {
+        if (in_array('writeoffs', $validated->views, true) && preg_match('/\boperation\b/i', $sql) !== 1
+            && (preg_match('/причин|видам|типам|брак|просроч|недостач/iu', $question)
+                || ! preg_match('/\b(?:магазин\p{L}*|склад\p{L}*|товар\p{L}*|категори\p{L}*|итого|всего|сумм\p{L}*|общ\p{L}*|документ\p{L}*)\b/iu', $question))) {
             $errors[] = ['kind' => 'writeoffs', 'error' => 'Списания бывают разных видов (operation): брак, просрочка, питание, недостача по инвентаризации — это разные вещи, одной суммой их давать нельзя. Добавь operation в группировку или отбор по смыслу вопроса; «чаще» — это число документов, а не сумма.'];
         }
 
@@ -433,6 +435,7 @@ final class SqlRunLoop
 
         return array_values(array_filter([
             ...array_column($this->meaningErrors($plan, $validated, $request->question), 'error'),
+            self::incompleteBreakdown($validated, $request->question),
             self::groupSearchError($plan, $request->question),
             $period !== null && $period['hard'] ? $period['message'] : null,
             SqlClauses::ranksDifferentUnitsTogether($sql) ? 'В одном рейтинге смешаны кг и шт: ранжируй их отдельно или по числу чеков.' : null,
@@ -441,6 +444,89 @@ final class SqlRunLoop
             $this->joinCheck?->multiplication($validated, $scope) !== null ? 'Соединение размножает строки: сначала агрегируй каждую сторону до ключа соединения.' : null,
             $picked !== null && $picked['homeMade'] ? 'Категории отобраны шаблоном из нескольких корней: перепиши отбор как category IN (точные названия).' : null,
         ]));
+    }
+
+    /** Проверяем и последнюю попытку: сверка по отдельным способам оплаты не подтверждает их пересечение. */
+    private static function incompleteBreakdown(ValidatedSql $validated, string $question): ?string
+    {
+        $objection = (new QuestionConstraints($question))->objection($validated);
+        if ($objection !== null) {
+            return $objection;
+        }
+        $sql = $validated->sql;
+        $withoutStores = EntityHints::withoutStoreNumbers($question);
+        if ($withoutStores !== $question && ! preg_match('/кроме|исключ\p{L}*\s+(?:магазин\p{L}*\s+)?амид|\bбез\s+(?:магазин\p{L}*\s+)?амид/iu', $question)) {
+            $expected = EntityHints::storeNumbers($question);
+            $actual = StoreActivity::numbersIn($sql);
+            if (($actual !== [] && array_diff($expected, $actual) !== [])
+                || ($actual === [] && ! preg_match('/\b(?:store|store_number)\b/i', $sql))) {
+                return 'В вопросе явно указаны номера магазинов Амид: '.implode(', ', $expected).'. Примени их через store_number в SQL и filters. Числа из диапазонов показателей не являются номерами магазинов.';
+            }
+        }
+        if ($withoutStores !== $question
+            && preg_match("/\bstore\b\s*\)?\s*(?:,|=|I?LIKE|IN\s*\()\s*'%?амид\s*[-–—№]?\s*\d{1,3}%?'/iu", $sql)) {
+            return 'Для магазина с номером используй store_number = номер (или IN для списка) во всех частях SQL и в filters. Краткое имя не совпадает с полным, а поиск по части номера захватывает другие магазины.';
+        }
+        if ($withoutStores !== $question && ! preg_match('/\bамид\b/iu', $withoutStores)
+            && preg_match("/\bsupplier(?:_family)?\b\s*\)?\s*(?:,|=|I?LIKE|IN\s*\()\s*'%?амид(?:\s*[-–—№]?\s*\d+)?%?'/iu", $sql)) {
+            return 'Амид с номером обозначает магазин. Оставь отбор по store_number, убери ошибочное условие по названию поставщика из SQL и filters.';
+        }
+        if (preg_match('/поставщик|контрагент/iu', $question) && ! preg_match('/семейств|групп\p{L}*\s+(?:поставщик|контрагент)|перв\p{L}*\s+слов/iu', $question)
+            && preg_match('/\bGROUP\s+BY\s+(?:(?!\b(?:HAVING|ORDER|LIMIT|SELECT|WHERE)\b)[^()])*?\bsupplier_family\b/i', $sql)
+            && ! preg_match('/\bGROUP\s+BY\s+(?:\w+\.)?supplier\b/i', $sql)) {
+            return 'Нужны отдельные поставщики. Используй supplier в SELECT и GROUP BY. supplier_family объединяет разные названия и меняет рейтинг.';
+        }
+        if (in_array('cash_shifts', $validated->views, true)
+            && preg_match('/совпад/iu', $question) && preg_match('/раньше/iu', $question)
+            && preg_match('/позже/iu', $question) && preg_match('/отсутств|нет отметк/iu', $question)
+            && preg_match('/\bGROUP\s+BY\b/i', $sql) && ! preg_match('/\b(?:countIf|sumIf|UNION)\b/i', $sql)) {
+            return 'GROUP BY пропустит отсутствующие статусы. Выведи четыре отдельных countIf по shift_time_status в одной строке без группировки по статусу. Для средней длительности используй avgIf.';
+        }
+
+        if (preg_match('/\bчек\p{L}*/iu', $question) && preg_match('/наличн/iu', $question)
+            && preg_match('/\bкарт(?:а|ой|ами|у|е|ы)?\b/iu', $question)
+            && preg_match('/одновременн|смешанн|в одном чеке|частично/iu', $question)
+            && (! in_array('check_payments', $validated->views, true)
+                || ! preg_match('/\bGROUP\s+BY\b[^()]*?\bdocument_id\b/i', $sql)
+                || ! preg_match('/\bpayment_method\b/i', $sql))) {
+            return 'Нужны оба способа в одном чеке. Внутри запроса сгруппируй check_payments по document_id и получи две суммы через sumIf по payment_method. Снаружи посчитай смешанные чеки через countIf и сохрани остальные запрошенные суммы.';
+        }
+
+        if (preg_match('/кассов\p{L}*\s+ордер/iu', $question) && preg_match('/приход/iu', $question) && preg_match('/расход/iu', $question)
+            && ! preg_match('/розниц|розничн/iu', $question)
+            && array_diff(['cash_in_documents', 'cash_out_documents'], $validated->views) !== []) {
+            return 'Для прихода и расхода по ордерам нужны оба источника cash_in_documents и cash_out_documents. Используй UNION ALL с признаком направления и общим отбором по дате.';
+        }
+
+        if (in_array('writeoffs', $validated->views, true)
+            && preg_match('/магазин/iu', $question) && preg_match('/лидир|рейтинг|топ|наибольш|наименьш|по каждому|для каждого|по магазинам/iu', $question)
+            && ! preg_match('/причин|вид[ауыеовм]*\s+списан|типам|брак|просроч|недостач/iu', $question)
+            && preg_match('/\bGROUP\s+BY\b[^()]*?\boperation\b/i', $sql)) {
+            return 'Нужен итог по магазину, одна строка на магазин. Убери operation из группировки. Сумма — sum(amount), число документов — uniqExact(document_id).';
+        }
+
+        return null;
+    }
+
+    /** @param  array{column:string,op:string,value:mixed}  $filter */
+    private static function isNetworkScope(array $filter): bool
+    {
+        $column = mb_strtolower(trim($filter['column']));
+        $phrases = ['по всей сети', 'вся сеть', 'во всей сети', 'по сети в целом'];
+        if (! in_array($column, ['network', 'сеть', ...$phrases], true)
+            || ! in_array(mb_strtolower(trim($filter['op'])), ['=', '==', 'in', 'is'], true)) {
+            return false;
+        }
+
+        $values = is_array($filter['value']) ? array_values($filter['value']) : [$filter['value']];
+        if (count($values) !== 1) {
+            return false;
+        }
+
+        $value = mb_strtolower(trim((string) $values[0]));
+
+        return in_array($value, ['all', 'all stores', 'entire network', 'все', 'все магазины', ...$phrases], true)
+            || (in_array($column, $phrases, true) && in_array($value, ['', '1', 'true', 'да'], true));
     }
 
     private function reachesUnfinishedDay(SqlPlan $plan, ValidatedSql $validated): bool
@@ -592,7 +678,11 @@ final class SqlRunLoop
             try {
                 $validated = $this->validator->validate((string) $plan->sql);
             } catch (UnsafeSqlException $e) {
-                $errors[] = ['kind' => 'validation', 'error' => $e->getMessage(), 'sql' => mb_substr((string) $plan->sql, 0, 900)];
+                $message = $e->getMessage();
+                if (preg_match('/\bCROSS\s+JOIN\b|\bON\s+1\s*=\s*1\b/i', (string) $plan->sql)) {
+                    $message .= ' Для однострочного итога оставь его отдельным блоком и подставь значение скалярным подзапросом: SELECT b.store AS store, b.n AS n, (SELECT n_total FROM totals) AS total_count FROM ranked AS b ORDER BY n DESC. Замени имена своими. Не соединяй итог с рейтингом через JOIN и не придумывай фиктивный ключ.';
+                }
+                $errors[] = ['kind' => 'validation', 'error' => $message, 'sql' => mb_substr((string) $plan->sql, 0, 900)];
             }
 
             $periodError = SqlPeriod::mismatch($plan, $request->periodOverride);
@@ -615,6 +705,9 @@ final class SqlRunLoop
             $unresolved = [];
 
             if ($errors === [] && $validated !== null) {
+                if ($request->asksForWholeNetwork()) {
+                    $plan = $plan->withFilters(array_values(array_filter($plan->filters, static fn (array $filter): bool => ! self::isNetworkScope($filter))));
+                }
                 $grounded = $this->ground($plan, $request, $final);
                 $plan = $grounded['plan'];
                 $dropped = $grounded['dropped'];
@@ -647,6 +740,10 @@ final class SqlRunLoop
                 $errors[] = ['kind' => 'filters', 'error' => "В filters названы условия {$names}, но в SQL их нет"
                     .(array_filter($unapplied, static fn (array $item): bool => ! $item['exists']) === [] ? '' : ', а колонки для них нет в представлениях')
                     .'. Не подменяй условие общим итогом: примени его в WHERE по подходящей колонке; если такого разреза в данных нет — верни refusal kind=no_data и назови, что в данных есть вместо него.'];
+            }
+
+            if ($errors === [] && $validated !== null && ($incomplete = self::incompleteBreakdown($validated, $request->question)) !== null) {
+                $errors[] = ['kind' => 'parts', 'error' => $incomplete];
             }
 
             if ($errors === [] && $validated !== null && ($partsError = $this->partsError($plan, $request->question, null)) !== null) {
@@ -793,7 +890,11 @@ final class SqlRunLoop
                                 return $run;
                             }
 
-                            if (CrossCheck::agree($result, $second['result'])) {
+                            $agreement = CrossCheck::agree($result, $second['result']);
+                            if ($agreement === null) {
+                                return $run;
+                            }
+                            if ($agreement) {
                                 // Если запрос уже переписан по второму расчёту, совпадение с ним — не независимое подтверждение.
                                 return self::noted($run, in_array('cross', $reviews, true)
                                     ? __('Два расчёта разошлись: запрос уточнён после их сравнения, и числа в ответе совпадают со вторым расчётом.', [], $request->language)
@@ -1049,6 +1150,10 @@ final class SqlRunLoop
             return null;
         }
 
+        $missing = (new QuestionConstraints($question))->missingMeasures(count($result->rows), count($result->columns));
+        if ($missing !== null) {
+            return $missing;
+        }
         $columns = array_map('mb_strtolower', $result->columns);
 
         foreach ($plan->parts as $part) {
